@@ -183,7 +183,9 @@ secrets are set.
 
 Without a Developer ID the macOS bundle has an ad-hoc signature (`build.py` signs it again
 after it added `LICENSES/`, which PyInstaller's own ad-hoc signature did not cover: macOS
-refused such a download as "damaged"; `--archive` verifies the unpacked archive): Gatekeeper asks
+refused such a download as "damaged"; `--archive` verifies the unpacked archive; a link to a
+file that is not in the bundle fails the build, because the signature does not verify with
+one): Gatekeeper asks
 on the first start of a browser download, and the Local Network permission (the card) may be
 asked again after an update, because an ad-hoc identity changes with every build (what users do:
 [README](../README.md#from-a-release), [RELEASE.md](../docs/dev/RELEASE.md#release-page)). A

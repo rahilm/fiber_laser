@@ -71,6 +71,24 @@ def test_prune_binaries_removes_only_orphans():
     assert {r[0] for r in removed} >= {"libgtk-3.so.0", "libcairo.so.2", "cairo_link.so.2"}
 
 
+def test_links_to_pruned_libraries_are_dropped():
+    """PyInstaller keeps its top-level links to package libraries in ``datas``: the links to
+    pruned libraries stayed in the bundle and pointed nowhere (macOS: the .app's signature did
+    not verify, a downloaded build was "damaged")."""
+    removed = [("PIL/.dylibs/libavif.16.4.2.dylib", "/s/libavif.dylib", "BINARY"),
+               ("PySide6/Qt/lib/libQt6EglFsKmsSupport.so.6", "/s/kms.so", "BINARY")]
+    datas = [("libavif.16.4.2.dylib", "PIL/.dylibs/libavif.16.4.2.dylib", "SYMLINK"),
+             ("libQt6EglFsKmsSupport.so.6", "PySide6/Qt/lib/libQt6EglFsKmsSupport.so.6", "SYMLINK"),
+             ("sub/again.dylib", "../libavif.16.4.2.dylib", "SYMLINK"),          # a link to a dropped link
+             ("libz.1.dylib", "PIL/.dylibs/libz.1.dylib", "SYMLINK"),             # its target stays
+             ("PIL/.dylibs/notes.txt", "/s/notes.txt", "DATA"),
+             ("Python", "Python.framework/Versions/3.12/Python", "SYMLINK")]
+    kept, dropped = cfg.drop_links_to_removed(datas, removed)
+    assert [d[0] for d in dropped] == ["libavif.16.4.2.dylib", "libQt6EglFsKmsSupport.so.6", "sub/again.dylib"]
+    assert [k[0] for k in kept] == ["libz.1.dylib", "PIL/.dylibs/notes.txt", "Python"]
+    assert cfg.drop_links_to_removed(datas, []) == (datas, [])
+
+
 def test_review2_trims():
     """Review 2 P2-8: the unused Qt plugins, translations, opengl32sw, the second OpenSSL and
     Pillow's AVIF codec stay out; what the app needs stays in."""

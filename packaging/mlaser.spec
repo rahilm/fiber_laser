@@ -112,6 +112,9 @@ def _imports(src):
 # Linux: also the build host's system libraries (bundle_config.is_host_system_lib)
 a.binaries, _removed = cfg.prune_binaries(list(a.binaries), _imports)
 print(f"mlaser.spec: removed {len(_removed)} unused binaries")
+# the top-level links to the libraries just removed (PyInstaller keeps SYMLINK entries in datas)
+a.datas, _links = cfg.drop_links_to_removed(list(a.datas), _removed)
+print(f"mlaser.spec: removed {len(_links)} links to them: {sorted(b[0] for b in _links)}")
 if IS_WIN:
     a.binaries, _dupes = cfg.dedupe_package_libs(list(a.binaries))
     print(f"mlaser.spec: removed {len(_dupes)} top-level copies of package DLLs: "

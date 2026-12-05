@@ -341,7 +341,14 @@ def main(argv: Optional[list[str]] = None) -> int:
             print("BUNDLE CHECK:", p, file=sys.stderr)
         info["linux_problems"] = linux_problems
     info["files"] = sum(1 for f in (lay["app"] or lay["folder"]).rglob("*") if not f.is_dir())
-    rc = 1 if problems or linux_problems else 0
+    # a link to a file the spec pruned (bundle_config.drop_links_to_removed): dead weight, and
+    # on macOS the .app's signature does not verify with one
+    root = lay["app"] or lay["folder"]
+    info["dangling_links"] = dangling = sorted(str(f.relative_to(root)) for f in root.rglob("*")
+                                               if f.is_symlink() and not f.exists())
+    for d in dangling:
+        print("BUNDLE CHECK: link to a missing file:", d, file=sys.stderr)
+    rc = 1 if problems or linux_problems or dangling else 0
     if signature is not None:
         info["signature"] = signature
         if not signature["valid"]:

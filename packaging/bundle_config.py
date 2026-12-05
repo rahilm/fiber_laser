@@ -6,6 +6,7 @@ without running PyInstaller.
 from __future__ import annotations
 
 import os
+import posixpath
 import re
 import sys
 from pathlib import Path
@@ -212,6 +213,28 @@ def ortools_dlls(pkg_dir: str) -> list[tuple[str, str]]:
     bundle had no ortools.dll and sort mode 20 fell back silently (Review 2, P2-8)."""
     libs = Path(pkg_dir) / ".libs"
     return [(str(f), "ortools/.libs") for f in sorted(libs.glob("*.dll"))]
+
+
+def drop_links_to_removed(entries: list, removed: list) -> tuple[list, list]:
+    """Drop the SYMLINK entries of ``entries`` whose target is one of the ``removed`` entries
+    (or such a link).  PyInstaller links every library it collects into a package folder from
+    the top level, and keeps those entries in ``datas``, not in ``binaries``: after
+    :func:`prune_binaries` the links to the pruned libraries pointed nowhere (libavif, two Qt
+    EGLFS libraries), and on macOS ``codesign --verify --strict`` then fails on the .app ("No
+    such file or directory").  Returns (kept, dropped)."""
+    def norm(name: str) -> str:
+        return posixpath.normpath(name.replace("\\", "/"))
+
+    gone = {norm(b[0]) for b in removed}
+    kept, dropped = list(entries), []
+    while True:
+        bad = [e for e in kept if e[2] == "SYMLINK"
+               and norm(posixpath.join(posixpath.dirname(norm(e[0])), e[1].replace("\\", "/"))) in gone]
+        if not bad:
+            return kept, dropped
+        kept = [e for e in kept if e not in bad]
+        dropped += bad
+        gone |= {norm(e[0]) for e in bad}
 
 
 def dedupe_package_libs(binaries: list) -> tuple[list, list]:
