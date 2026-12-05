@@ -951,6 +951,7 @@
   "home.select_parts": "Select the parts whose cut settings you want to change. The layer defaults are in Process › Layers.",
   "home.settings": "Settings",
   "import.log.cleanup_on_open": "{title}: {before} -> {after} contours (Settings > Import: clean up on open)",
+  "import.log.dxf_units": "{file}: {note}",
   "import.progress.cancel": "Cancel",
   "import.progress.opening": "Opening...",
   "import.progress.opening_file": "Opening {name}...",
@@ -3961,6 +3962,7 @@
   "settings.help.import.cleanup_on_open": "Run the clean-up below on every opened DXF, SVG or G-code drawing (one undo step). Off: use Optimize when you need it; the drawing then stays exactly as it was drawn.",
   "settings.help.import.close_gap": "Close open contours whose ends are at most this far apart (0 = never).",
   "settings.help.import.connect_gate": "Ends closer than this are joined.",
+  "settings.help.import.dxf_unit": "What one unit of a DXF drawing is. Automatic: the unit the file names (inches, millimetres, ...), scaled to millimetres; a file that names none is read as millimetres, or as inches when it is an imperial drawing. Choose a unit only for files whose own unit is wrong: every DXF is then read in it.",
   "settings.help.import.merge_type": "Join lines and arcs that touch into contours; the rule decides which neighbour wins at a branch.",
   "settings.help.import.overlap_gate": "Lines closer than this count as the same line.",
   "settings.help.import.remove_overlap": "Delete lines drawn twice on top of each other; a double line would be cut twice.",
@@ -4101,6 +4103,7 @@
   "settings.key.import.cleanup_on_open": "Clean up a drawing when it is opened",
   "settings.key.import.close_gap": "Close gaps up to",
   "settings.key.import.connect_gate": "Join tolerance",
+  "settings.key.import.dxf_unit": "DXF drawing unit",
   "settings.key.import.merge_type": "Join connected lines",
   "settings.key.import.overlap_gate": "Duplicate tolerance",
   "settings.key.import.remove_overlap": "Remove duplicate lines",
@@ -4145,6 +4148,12 @@
   "settings.no_match": "No setting matches the search.",
   "settings.off": "Off",
   "settings.on": "On",
+  "settings.opt.dxf_unit.auto": "Automatic (from the file)",
+  "settings.opt.dxf_unit.cm": "Centimetres",
+  "settings.opt.dxf_unit.ft": "Feet",
+  "settings.opt.dxf_unit.in": "Inches",
+  "settings.opt.dxf_unit.m": "Metres",
+  "settings.opt.dxf_unit.mm": "Millimetres",
   "settings.opt.follow": "Follow the unit system",
   "settings.opt.islands.keep": "Keep with the part",
   "settings.opt.islands.parts": "Make separate parts",
@@ -5209,6 +5218,25 @@
   "shell.redo.done": "Redone: {action}",
   "clip.paste_failed": "Paste: the clipboard data could not be read ({error})",
   "clip.paste_unreadable": "The clipboard holds no drawing mlaser can read",
+  "dxf.units.assumed": "the file names no drawing unit but is marked as an imperial drawing: read as {unit}, scaled ×{factor} to mm (Settings > Import and export > DXF drawing unit if that is wrong)",
+  "dxf.units.forced": "read as {unit} (Settings > Import and export > DXF drawing unit); the file says {said}",
+  "dxf.units.forced_scaled": "read as {unit}, scaled ×{factor} to mm (Settings > Import and export > DXF drawing unit); the file says {said}",
+  "dxf.units.forced_unnamed": "read as {unit}, scaled ×{factor} to mm (Settings > Import and export > DXF drawing unit); the file names no unit",
+  "dxf.units.name.cm": "centimetres",
+  "dxf.units.name.dm": "decimetres",
+  "dxf.units.name.ft": "feet",
+  "dxf.units.name.in": "inches",
+  "dxf.units.name.m": "metres",
+  "dxf.units.name.mil": "mils",
+  "dxf.units.name.mm": "mm",
+  "dxf.units.name.survey_ft": "US survey feet",
+  "dxf.units.name.survey_in": "US survey inches",
+  "dxf.units.name.survey_yd": "US survey yards",
+  "dxf.units.name.uin": "microinches",
+  "dxf.units.name.um": "micrometres",
+  "dxf.units.name.yd": "yards",
+  "dxf.units.scaled": "drawn in {unit}, scaled ×{factor} to mm",
+  "dxf.units.unsupported": "the drawing unit of the file (unit code {code}) is not one a sheet is drawn in: read as mm",
   "run.reason.homing": "Homing: the axes are moving to their reference switches",
   "run.reason.moving": "Moving: the axes are moving to a position",
   "run.state.homing": "HOMING",
@@ -5703,6 +5731,10 @@
    "title",
    "before",
    "after"
+  ],
+  "import.log.dxf_units": [
+   "file",
+   "note"
   ],
   "import.progress.opening_file": [
    "name"
@@ -8068,6 +8100,30 @@
   ],
   "busy.copy.other": [
    "n"
+  ],
+  "dxf.units.assumed": [
+   "unit",
+   "factor"
+  ],
+  "dxf.units.forced": [
+   "unit",
+   "said"
+  ],
+  "dxf.units.forced_scaled": [
+   "unit",
+   "factor",
+   "said"
+  ],
+  "dxf.units.forced_unnamed": [
+   "unit",
+   "factor"
+  ],
+  "dxf.units.scaled": [
+   "unit",
+   "factor"
+  ],
+  "dxf.units.unsupported": [
+   "code"
   ],
   "update.latest": [
    "version"

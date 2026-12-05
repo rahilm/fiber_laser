@@ -5,8 +5,9 @@ bounding box of every INSERT in model space.  It does not touch the DxfParse-fai
 (:mod:`mlaser.io.dxf_import`, :mod:`mlaser.parity_ports.dxfparse`), whose output stays exactly
 the original program's.
 
-The boxes are in DXF coordinates; the importer moves the drawing (``doc.extra
-["placement_offset"]``), :func:`insert_boxes` applies that offset when it is given.
+The boxes are in DXF coordinates; the importer scales the drawing to mm (``doc.extra
+["dxf_units"]["scale"]``, :mod:`mlaser.io.dxf_units`) and moves it (``doc.extra
+["placement_offset"]``): :func:`insert_boxes` applies that factor and offset when they are given.
 """
 from __future__ import annotations
 
@@ -29,8 +30,9 @@ class InsertBox:
 
 
 def insert_boxes(path: str, offset: Optional[tuple[float, float]] = None,
-                 max_inserts: int = 100_000) -> list[InsertBox]:
-    """The model-space INSERTs of ``path`` with their extents (empty blocks are skipped).
+                 max_inserts: int = 100_000, scale: float = 1.0) -> list[InsertBox]:
+    """The model-space INSERTs of ``path`` with their extents (empty blocks are skipped),
+    times ``scale`` (the import's drawing-unit factor) and moved by ``offset``.
 
     Untrusted input: the same expansion limits as the import apply (``io.limits``), and at most
     ``max_inserts`` references are measured."""
@@ -53,8 +55,8 @@ def insert_boxes(path: str, offset: Optional[tuple[float, float]] = None,
             continue
         if not ext.has_data:
             continue
-        x0, y0 = ext.extmin.x + dx, ext.extmin.y + dy
-        x1, y1 = ext.extmax.x + dx, ext.extmax.y + dy
+        x0, y0 = ext.extmin.x * scale + dx, ext.extmin.y * scale + dy
+        x1, y1 = ext.extmax.x * scale + dx, ext.extmax.y * scale + dy
         out.append(InsertBox(str(e.dxf.name), (x0, y0, x1, y1), str(e.dxf.get("layer", "")),
                              str(e.dxf.get("handle", ""))))
     return out

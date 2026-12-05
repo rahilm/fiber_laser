@@ -24,6 +24,7 @@ SAMPLES = ["basic_r2000", "dxfTemplate", "extrusion", "gear", "inserts", "insert
 
 
 def _save(doc, tmp_path, name="t.dxf"):
+    doc.units = 4               # the drawings here are in mm (ezdxf.new() says metres: $INSUNITS 6)
     p = tmp_path / name
     doc.saveas(p)
     return str(p)
@@ -140,7 +141,7 @@ def test_same_bytes_as_mainapp_all_samples(name):
     raw = orig.read_bytes()
     diffs = None
     for seed in range(0, 40):          # the original shuffles with srand(time()) (0x1003d300)
-        diffs = chf_line_diff(raw, dumps_chf(import_dxf(str(dxf), sort_seed=seed)))
+        diffs = chf_line_diff(raw, dumps_chf(import_dxf(str(dxf), sort_seed=seed, units="mm")))   # as the original
         if not diffs:
             break
     assert diffs == []

@@ -23,6 +23,7 @@ PARITY = Path(os.environ.get("MLASER_WORKSPACE") or Path(__file__).resolve().par
 
 
 def _save(doc, tmp_path, name="t.dxf"):
+    doc.units = 4               # the drawings here are in mm (ezdxf.new() says metres: $INSUNITS 6)
     p = tmp_path / name
     doc.saveas(p)
     return str(p)
@@ -112,7 +113,7 @@ def test_spline_weights_in_autocad_order(tmp_path):
     src = PARITY / "samples" / "spline_rational_acad.dxf"
     if not src.exists():
         pytest.skip("parity samples not generated")
-    doc = import_dxf(str(src))
+    doc = import_dxf(str(src), units="mm")          # as the original: $INSUNITS ignored
     g = doc.parts[0].contours[0].source_glyphs()[0]
     assert g.data["ctrl"][1] == pytest.approx((20, 11.024501), abs=1e-6)       # orig, weight honoured
 
@@ -233,7 +234,7 @@ def test_same_file_as_mainapp(name):
     if not (orig.exists() and dxf.exists()):
         pytest.skip("parity outputs not available")
     a = orig.read_bytes().decode("gbk").split("\r\n")
-    b = dumps_chf(import_dxf(str(dxf))).decode("gbk").split("\r\n")
+    b = dumps_chf(import_dxf(str(dxf), units="mm")).decode("gbk").split("\r\n")   # $INSUNITS ignored, as there
     assert len(a) == len(b)
     # +0x354 (uninitialised in the original) is the int two lines before "<Vision Feature>";
     # a spline glyph's first int (u0, CEditableSpline +0xc4, discarded by the loader) is garbage too

@@ -107,6 +107,8 @@ ENTRIES: tuple[Entry, ...] = tuple(
     + _e("import", "cleanup", SA, "import.cleanup_on_open", "import.remove_small", "import.small_gate",
          "import.remove_overlap", "import.overlap_gate", "import.merge_type", "import.connect_gate",
          "import.smooth", "import.smooth_accuracy", "import.close_gap")
+    + _e("import", "dxf", SA, "import.dxf_unit", min_mode=OPERATOR,
+         choices=tuple((v, f"settings.opt.dxf_unit.{v}") for v in ("auto", "mm", "in", "cm", "m", "ft")))
     + _e("import", "dxf", "mlaser/ui/ext_options.py", "plugin.ext_options.dxf_modern")
     + _e("import", "orders", "mlaser/ui/workspaces/orders.py", "plugin.orders.review_after_import",
          "plugin.orders.join_tol", "plugin.orders.close_gap")
@@ -277,6 +279,9 @@ LEGACY: tuple[tuple[str, str, Callable[[Any], Any]], ...] = (
     ("IGP.ConnectGate", "import.connect_gate", _same),
     ("IGP.IsAutoSmoothGraph", "import.smooth", _same),
     ("IGP.SmoothAccuracy", "import.smooth_accuracy", _same),
+    # Diagram unit: Metric (the original's default: nothing to take, the header of the file
+    # decides), Imperial, Read DXF unit format
+    ("SP.DxfReadUnit", "import.dxf_unit", _index((None, "in", "auto"))),
     ("IGP.KeyboardMoveStepLength", "design.nudge_step", _same),
     ("SP.KeyboardMoveStep", "design.nudge_step", _same),     # the key the rebuild's fine-tune stored
     ("IGP.AutoCalcKeyboardMoveStepLength", "design.nudge_auto", _same),

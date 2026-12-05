@@ -233,7 +233,7 @@ def test_parse_original_output_nc():
 def test_dxf_import(tmp_path):
     ezdxf = pytest.importorskip("ezdxf")
     from mlaser.io.dxf_import import import_dxf
-    d = ezdxf.new()
+    d = ezdxf.new(units=4)                          # mm (ezdxf's own default is metres)
     m = d.modelspace()
     # square from loose lines, drawn in shuffled directions
     m.add_line((0, 0), (10, 0)); m.add_line((10, 10), (10, 0)); m.add_line((10, 10), (0, 10.01))

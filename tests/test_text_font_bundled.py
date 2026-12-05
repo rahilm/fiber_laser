@@ -11,7 +11,7 @@ pytestmark = pytest.mark.skipif(F.bundled_font() is None, reason="bundled fonts 
 
 
 def _text_dxf(tmp_path, text="Ag8& 中文"):
-    d = ezdxf.new("R2010")
+    d = ezdxf.new("R2010", units=4)                 # mm (ezdxf's own default is metres)
     d.modelspace().add_text(text, dxfattribs={"height": 5.0, "insert": (1.0, 2.0)})
     p = str(tmp_path / "t.dxf")
     d.saveas(p)

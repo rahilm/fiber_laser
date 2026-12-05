@@ -18,6 +18,7 @@ from mlaser.parity_ports import get_profile, use_profile  # noqa: E402
 
 
 def _save(d, tmp_path, name="t.dxf"):
+    d.units = 4                 # the drawings here are in mm (ezdxf.new() says metres: $INSUNITS 6)
     p = str(tmp_path / name)
     d.saveas(p)
     return p

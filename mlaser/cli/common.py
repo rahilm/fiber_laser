@@ -45,8 +45,33 @@ class CliError(Exception):
 
 
 # ------------------------------------------------------------------------------ documents
+#: the values of ``--dxf-unit`` (mlaser.io.dxf_units.POLICIES)
+DXF_UNITS = ("auto", "mm", "in", "cm", "m", "ft")
+_DXF: dict[str, Any] = {"unit": None, "config": None}
+
+
+def set_dxf_unit(unit: Optional[str], config_path: Optional[str] = None) -> None:
+    """The drawing unit of the DXF files of this run: ``--dxf-unit``, else the config's
+    ``import.dxf_unit`` (resolved when the first DXF is read), else automatic."""
+    _DXF.update(unit=unit, config=config_path)
+
+
+def dxf_unit() -> str:
+    """The DXF unit policy of this run (:mod:`mlaser.io.dxf_units`); like the output units it
+    depends only on the arguments and the config file, never on the process-wide policy."""
+    from mlaser.io import dxf_units
+    if _DXF["unit"] is None:
+        try:
+            unit = str(config_service(_DXF["config"]).get("import.dxf_unit", "auto") or "auto")
+        except Exception:  # noqa: BLE001 - an unreadable config: automatic
+            unit = "auto"
+        _DXF["unit"] = unit if unit in dxf_units.POLICIES else "auto"
+    return str(_DXF["unit"])
+
+
 def load_document(path: str) -> Document:
-    """A Document from ``.dxf`` / ``.svg`` / ``.chf`` / ``.mlz`` (the GUI's importers)."""
+    """A Document from ``.dxf`` / ``.svg`` / ``.chf`` / ``.mlz`` (the GUI's importers).  A DXF is
+    scaled from its drawing unit to mm (:func:`dxf_unit`)."""
     if not os.path.isfile(path):
         raise CliError(f"{path}: file not found", EXIT_INPUT, "not_found", path=path)
     ext = os.path.splitext(path)[1].lower()
@@ -56,7 +81,7 @@ def load_document(path: str) -> Document:
     try:
         if ext == ".dxf":
             from mlaser.io.dxf_import import import_dxf
-            doc = import_dxf(path)
+            doc = import_dxf(path, units=dxf_unit())
         elif ext == ".svg":
             from mlaser.io.svg_import import import_svg
             doc = import_svg(path)
@@ -291,5 +316,5 @@ def parse_length(text: Any, what: str = "length") -> float:
 
 __all__ = ["CliError", "EXIT_OK", "EXIT_CHECK", "EXIT_USAGE", "EXIT_INPUT", "EXIT_FAILED", "EXIT_OUTPUT",
            "EXIT_REFUSED", "load_document", "save_document", "parse_tech", "open_store", "find_technology",
-           "apply_technology", "technology_ref", "config_service", "make_request", "plan", "plan_summary",
+           "apply_technology", "technology_ref", "config_service", "DXF_UNITS", "set_dxf_unit", "dxf_unit", "make_request", "plan", "plan_summary",
            "document_summary", "used_layers", "r", "JSON_UNITS", "set_output_units", "out_units", "parse_length"]

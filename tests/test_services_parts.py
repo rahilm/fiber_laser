@@ -167,7 +167,7 @@ def test_nest_parts_carry_order_refs_and_are_copies():
 
 def test_block_mode(tmp_path):
     import ezdxf
-    d = ezdxf.new()
+    d = ezdxf.new(units=4)                          # mm (ezdxf's own default is metres)
     blk = d.blocks.new("TAB")
     blk.add_lwpolyline([(0, 0), (30, 0), (30, 20), (0, 20)], close=True)
     blk.add_circle((15, 10), 4)

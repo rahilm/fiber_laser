@@ -38,7 +38,7 @@ def _tool():
 @pytest.fixture(scope="module")
 def setup(tmp_path_factory):
     d = tmp_path_factory.mktemp("cap")
-    doc = ezdxf.new()
+    doc = ezdxf.new(units=4)                        # mm (ezdxf's own default is metres)
     msp = doc.modelspace()
     msp.add_lwpolyline([(0, 0), (30, 0), (30, 20), (0, 20)], close=True)
     msp.add_circle((15, 10), 4)

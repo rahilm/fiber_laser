@@ -69,7 +69,7 @@ def wait(app, pred, timeout=20.0):
 
 def gap_dxf(path, gap=0.2):
     import ezdxf
-    d = ezdxf.new()
+    d = ezdxf.new(units=4)                          # mm (ezdxf's own default is metres)
     msp = d.modelspace()
     msp.add_lwpolyline([(0, 0), (60, 0), (60, 40), (0, 40), (0, gap)])      # open by ``gap``
     msp.add_circle((30, 20), 5)
@@ -190,6 +190,51 @@ def test_nest_imports_several_files_and_a_parts_list(win, tmp_path):
     legacy = win.extension("ext_nest")
     legacy = legacy[0] if isinstance(legacy, tuple) else legacy
     assert not legacy.panel.isVisible() if hasattr(legacy, "panel") else True   # no legacy dock
+
+
+def inch_plate(path, w=4.0, h=2.0):
+    import ezdxf
+    d = ezdxf.new(units=1)                          # inches: the import scales the drawing to mm
+    d.modelspace().add_lwpolyline([(0, 0), (w, 0), (w, h), (0, h)], close=True)
+    d.saveas(path)
+    return str(path)
+
+
+def test_nest_tells_the_operator_that_an_inch_drawing_was_scaled(win, tmp_path):
+    nest = win.extension("nest")
+    nest.job.parts.clear()
+    log0 = len(win.log_panel.text.toPlainText())
+    assert nest.import_part([inch_plate(tmp_path / "plate.dxf"), str(DXF / "gear.dxf")]) == 2
+    note = "plate.dxf: drawn in inches, scaled ×25.4 to mm"
+    assert note in nest.status.text().splitlines()
+    assert "gear.dxf" not in nest.status.text()                 # a mm drawing: nothing to say
+    assert f"nest: {note}" in win.log_panel.text.toPlainText()[log0:].lower()   # (the log capitalises a line)
+    plate = next(p for p in nest.job.parts if p.name == "plate")
+    x0, y0, x1, y1 = Document(parts=plate.parts).bbox()
+    assert (x1 - x0, y1 - y0) == pytest.approx((101.6, 50.8))   # 4 x 2 in
+
+
+def test_dxf_unit_setting_is_the_import_policy_and_open_logs_the_unit(win, tmp_path):
+    from mlaser.io import dxf_units
+    assert dxf_units.policy() == "auto"
+    path = inch_plate(tmp_path / "plate.dxf")
+    log0 = len(win.log_panel.text.toPlainText())
+    assert win.load_path(path)
+    x0, y0, x1, y1 = win.document.bbox()
+    assert (x1 - x0, y1 - y0) == pytest.approx((101.6, 50.8))
+    assert "plate.dxf: drawn in inches, scaled ×25.4 to mm" in win.log_panel.text.toPlainText()[log0:].lower()
+    try:
+        win.config.set("import.dxf_unit", "mm")                 # Settings > Import and export
+        assert dxf_units.policy() == "mm"
+        log0 = len(win.log_panel.text.toPlainText())
+        assert win.load_path(path, confirm=False)
+        x0, y0, x1, y1 = win.document.bbox()
+        assert (x1 - x0, y1 - y0) == pytest.approx((4.0, 2.0))  # the plain numbers
+        assert "plate.dxf: read as mm" in win.log_panel.text.toPlainText()[log0:].lower()
+        win.config.reset("import.dxf_unit")
+        assert dxf_units.policy() == "auto"
+    finally:
+        dxf_units.set_policy("auto")
 
 
 def test_template_download(win, tmp_path):

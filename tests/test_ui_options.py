@@ -61,7 +61,7 @@ def test_dxf_mode_and_kerf_fallback(win, tmp_path):
     assert win.cam_params.kerf_fallback is None
     import ezdxf
 
-    dx = ezdxf.new()
+    dx = ezdxf.new(units=4)                         # mm (ezdxf's own default is metres)
     dx.modelspace().add_lwpolyline([(0, 0), (10, 0), (10, 10), (0, 10)], close=True)
     p = tmp_path / "sq.dxf"
     dx.saveas(p)

@@ -25,7 +25,7 @@ PERIMETER = 2 * (100 + 60) + 2 * math.pi * 8 + 2 * math.pi * 15
 @pytest.fixture
 def dxf_path(tmp_path):
     """A plate (rectangle) with a round hole, plus a separate disc."""
-    d = ezdxf.new()
+    d = ezdxf.new(units=4)                          # mm (ezdxf's own default is metres)
     msp = d.modelspace()
     msp.add_lwpolyline([(10, 10), (110, 10), (110, 70), (10, 70)], close=True)
     msp.add_circle((40, 40), 8)

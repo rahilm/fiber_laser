@@ -448,11 +448,23 @@ def load_drawing(path: str) -> Document:
     raise ValueError(f"{os.path.basename(path)}: not a drawing")
 
 
+def units_note(path: str, doc: Any) -> str:
+    """"<file>: drawn in inches, scaled ×25.4 to mm" for an imported DXF whose drawing unit the
+    operator should know about, else ""."""
+    from mlaser.io import dxf_units
+    extra = getattr(doc, "extra", None)
+    text = dxf_units.note(extra.get("dxf_units")) if isinstance(extra, dict) else ""
+    return _i18n.tr("import.log.dxf_units", file=os.path.basename(str(path)), note=text) if text else ""
+
+
 def nest_parts_for(lines: Iterable[OrderLine], rules: Any = None,
                    loader: Callable[[str], Document] = load_drawing,
-                   repair: Optional[Callable[[Document], Any]] = None) -> tuple[list, list[str]]:
+                   repair: Optional[Callable[[Document], Any]] = None,
+                   notes: Optional[list[str]] = None) -> tuple[list, list[str]]:
     """NestParts for the order lines (see the module docstring) and the problems found
-    (unreadable files, files without a closed contour)."""
+    (unreadable files, files without a closed contour).  ``notes`` (a list) gets what the
+    operator should know that is no problem: one line per DXF whose drawing unit was not mm
+    ("x.dxf: drawn in inches, scaled ×25.4 to mm"; :mod:`mlaser.io.dxf_units`)."""
     from mlaser.services.parts import RecognitionRules, recognize
     base = rules or RecognitionRules()
     cache: dict[str, Document] = {}
@@ -465,6 +477,9 @@ def nest_parts_for(lines: Iterable[OrderLine], rules: Any = None,
                 if repair is not None:
                     repair(doc)
                 cache[ln.file] = doc
+                note = units_note(ln.file, doc)
+                if note and notes is not None:
+                    notes.append(note)
         except Exception as exc:  # noqa: BLE001 - reported per line
             problems.append(f"{os.path.basename(ln.file)}: {exc}")
             continue

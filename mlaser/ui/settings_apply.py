@@ -7,6 +7,8 @@ reaches the running program at once:
 
 * ``display.*``: the canvas view options (the ``show.*`` toggles of the View tab write them);
 * ``shell.language``: the interface language;
+* ``import.dxf_unit``: the drawing unit of every DXF import of the process
+  (:func:`mlaser.io.dxf_units.set_policy`; "auto" = what the file says);
 * ``import.cleanup_on_open``: an opened drawing is cleaned up with the ``import.*`` values
   (the Optimize command's parameters, :func:`cleanup_params`); ``app.last_file`` records it.
 
@@ -96,12 +98,36 @@ def _changed(w: Any, key: str) -> None:
         apply_display(w)
     if key in ("*", "shell.language"):
         apply_language(w)
+    if key in ("*", "import.dxf_unit"):
+        apply_dxf_unit(w.config)
+
+
+def apply_dxf_unit(cfg: Any) -> str:
+    """``import.dxf_unit`` as the unit policy of every DXF import of this process (File > Open,
+    the Nest and Orders part lists, paste, drag and drop); a value the importer does not know
+    counts as "auto".  Returns the policy now in force."""
+    from mlaser.io import dxf_units
+    try:
+        dxf_units.set_policy(str(cfg.get("import.dxf_unit", "auto") or "auto"))
+    except ValueError:
+        dxf_units.set_policy("auto")
+    return dxf_units.policy()
+
+
+def units_note(w: Any, path: str, doc: Any) -> str:
+    """The log line about the drawing unit of an imported DXF, "" when there is nothing to say
+    (a mm drawing read as mm)."""
+    from mlaser.services.orders import units_note as note
+    return note(path, doc) if doc is not None else ""
 
 
 def _imported(w: Any, path: str, doc: Any) -> None:
     cfg = w.config
     if path and cfg.get("app.last_file") != path:
         cfg.set("app.last_file", str(path))
+    note = units_note(w, path, doc)
+    if note:
+        w.log(note)
     if bool(cfg.get("import.cleanup_on_open")) and doc is not None and doc.parts:
         from mlaser.ops import cam as OC
         res = w._edit(OC.cleanup, cleanup_params(cfg), label="optimize", scope="all")
@@ -128,6 +154,7 @@ def install(w: Any) -> None:
     cfg.migrate_legacy()
     register_homes(cfg)
     apply_display(w)
+    apply_dxf_unit(cfg)
     apply_shell(w)            # (the start-up language is chosen by mlaser.ui.__main__: --lang wins)
     cfg.subscribe(lambda key: _changed(w, key))
     # the menu bar (shell/menubar.py, Native track) gives app.settings the platform's name

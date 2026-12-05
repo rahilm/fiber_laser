@@ -10,7 +10,7 @@ the command search (`Ctrl+K`).
 
 | Format | Notes |
 |---|---|
-| `.dxf` | lines, arcs, circles, polylines with bulges, splines, ellipses, TEXT/MTEXT; the original's import rules by default, a modern import (`modern-dxf` profile) for newer DXF features |
+| `.dxf` | lines, arcs, circles, polylines with bulges, splines, ellipses, TEXT/MTEXT; the original's import rules by default, a modern import (`modern-dxf` profile) for newer DXF features. A drawing in inches or another unit is converted to mm ([Import](import.md#drawing-units-of-a-dxf-file)) |
 | `.svg` | paths, shapes, `<use>`, CSS and transforms |
 | G-code | the original's G-code dialect, also scan (engraving) G-code |
 | `.chf` | Mlaser drawings, saved back byte for byte |

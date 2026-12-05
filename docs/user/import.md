@@ -4,8 +4,35 @@ Customer drawings are the shop's raw material, and they are rarely clean. This p
 happens after a drawing is opened: the **import review** that finds and fixes problems, **part
 recognition** that turns contours into real parts for nesting, and **order intake** from parts
 lists. The import itself is unchanged: by default it builds exactly what the original Mlaser
-builds (one object per contour, see [Design](design.md#import)). Review, repair and recognition
-are separate steps after it, and every repair is one undo step.
+builds (one object per contour, see [Design](design.md#import)), in millimetres whatever unit
+the drawing was made in. Review, repair and recognition are separate steps after it, and every
+repair is one undo step.
+
+## Drawing units of a DXF file
+
+A DXF file holds plain numbers; its header says what one of them is (inches, millimetres, ...).
+mlaser works in mm and converts the drawing when it is imported, without asking:
+
+* The file names its unit (`$INSUNITS`): the drawing is scaled from that unit to mm (inches
+  ×25.4, centimetres ×10, metres ×1000, feet ×304.8). A drawing in mm is read as it is.
+* The file names no unit: it is read as mm. Only when its header marks it as an imperial drawing
+  (`$MEASUREMENT` 0) are inches assumed, and the message says that this is an assumption.
+
+When a drawing was scaled, the Log says so (*plate.dxf: drawn in inches, scaled ×25.4 to mm*),
+and so does the status line of the Nest workspace for the files imported there. A drawing in mm
+gives no message. The join and gap tolerances are millimetres after the conversion, for every
+drawing.
+
+For a file whose header is wrong, choose the unit yourself:
+**Settings › Import and export › DXF drawing unit** (`import.dxf_unit`). *Automatic (from the
+file)* is the default; *Millimetres*, *Inches*, *Centimetres*, *Metres* or *Feet* reads every DXF
+opened from then on in that unit, whatever the file says (the Log names the unit used and what
+the file says when they differ), so set it back to *Automatic* afterwards. The usual case: a DXF written by a script with ezdxf says metres unless
+the script sets the unit (`ezdxf.new(units=4)` for mm), so a 100 mm part arrives 100 m wide;
+read it as *Millimetres*, or set the unit in the script. *Millimetres* is also what the original
+Mlaser does: it ignores the unit in the file.
+
+On the command line the option is `--dxf-unit` ([Automation](automation.md#command-line)).
 
 ## Import review (repair)
 

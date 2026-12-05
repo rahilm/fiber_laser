@@ -559,8 +559,10 @@ def _blocks(doc: Document, units: Sequence[int]) -> tuple[list[PartGroup], list[
         return [], list(units)
     from mlaser.io.dxf_blocks import insert_boxes
     off = doc.extra.get("placement_offset") or (0.0, 0.0)
+    du = doc.extra.get("dxf_units")                 # the import scaled the drawing to mm
     try:
-        boxes = insert_boxes(str(src), (float(off[0]), float(off[1])))
+        scale = float(du.get("scale", 1.0)) if isinstance(du, dict) else 1.0
+        boxes = insert_boxes(str(src), (float(off[0]), float(off[1])), scale=scale or 1.0)
     except Exception:  # noqa: BLE001 - an unreadable file: containment only
         return [], list(units)
     boxes.sort(key=lambda b: (b.bbox[2] - b.bbox[0]) * (b.bbox[3] - b.bbox[1]))

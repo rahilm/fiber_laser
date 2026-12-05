@@ -203,6 +203,10 @@ def _isolated_config(tmp_path_factory, monkeypatch):
     # display units are process-wide (mlaser.services.units): every test starts metric, unbound
     from mlaser.services import units as _units
     _units.reset()
+    # so is the DXF drawing-unit policy (mlaser.io.dxf_units; a window sets it from its config):
+    # every test starts with the default, "auto"
+    from mlaser.io import dxf_units as _dxf_units
+    _dxf_units.set_policy("auto")
 
 
 @pytest.hookimpl(tryfirst=True)

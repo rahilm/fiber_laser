@@ -78,7 +78,6 @@ RULES: list[tuple[str, str]] = [
                                                            "parameter (Machine settings › axes, dual_*)"),
     (r"^SP\.m_iEnableLaserType$", "move: Machine › laser type (machine.laser_type; state)"),
     (r"^SP\.DrawblkColor$", "drop: the canvas colours come from the theme (contrast-checked layer colours)"),
-    (r"^SP\.DxfReadUnit$", "move: Units service (units.*: the unit of a DXF without $INSUNITS; Units track)"),
     (r"^SP\.BaudRate$", "parity-only: no serial device of the rebuild uses it"),
     (r"^SP\.(Card|ZF|Laser)(IPAdd|IPAddtInt|SubnetMask|DefaultGateway)",
      "move: Machine › Network addresses (hw.set_ip, the `ip` setting); the registry default \"1\" is a packed "
@@ -165,7 +164,8 @@ DEFAULT_RULE = NOT_BUILT.format(what="this machine or card behaviour")
 KEEP_HOME = {
     "shell.language": "Settings › General", "app.reopen_last": "Settings › General",
     "app.last_file": "state (the last drawing opened)", "shell.theme": "Settings › Appearance",
-    "display.": "Settings › Canvas", "import.": "Settings › Import (the Optimize dialog starts from them)",
+    "display.": "Settings › Canvas", "import.dxf_unit": "Settings › Import and export",
+    "import.": "Settings › Import (the Optimize dialog starts from them)",
     "design.nudge_": "Settings › Canvas", "nest.": "remembered by the Nest workspace (its home)",
 }
 
@@ -181,6 +181,8 @@ DEFAULT_NOTES = {
     "GRP.StdSheetHeight": ("1500 mm (nest.sheet_height)", "1200 × 2400 portrait did not fit the 3000 × 1500 bed"),
     "GRP.StdSheetWidth": ("3000 mm (nest.sheet_width)", "the bed is landscape 3000 × 1500"),
     "IGP.ConnectGate": ("0.1 mm, range up to 100 mm", "the Optimize dialog accepts up to 100 mm"),
+    "SP.DxfReadUnit": ("Automatic (import.dxf_unit)", "the file names its unit ($INSUNITS); an inch drawing read "
+                                                      "as mm is cut 25.4 times too small"),
     "SOP.RemoteType": ("not read", "3 = pendant on, for hardware a shop may not have"),
     "MC.IsReturnAfterManu": ("not followed", "no unrequested motion after a job"),
     "MC.AutoHomeAfterStop": ("not followed", "no unrequested motion after a stop"),

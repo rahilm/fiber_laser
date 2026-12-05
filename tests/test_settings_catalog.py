@@ -86,6 +86,20 @@ def test_unmappable_values_are_skipped(tmp_path):
     assert c.get(C.MIGRATED_KEY)["SP.SoftwareThemeType"] == 1   # recorded: not tried again
 
 
+def test_diagram_unit_becomes_the_dxf_drawing_unit(tmp_path):
+    c = _cfg(tmp_path)
+    c.values["SP.DxfReadUnit"] = 1                     # "Imperial"
+    assert c.migrate_legacy() == ["import.dxf_unit"]
+    assert c.get("import.dxf_unit") == "in"
+    c.values["SP.DxfReadUnit"] = 2                     # "Read DXF unit format"
+    c.migrate_legacy()
+    assert c.get("import.dxf_unit") == "auto"
+    c = _cfg(tmp_path, "metric.json")
+    c.values["SP.DxfReadUnit"] = 0                     # "Metric", the original's default: the file decides
+    assert c.migrate_legacy() == [] and c.get("import.dxf_unit") == "auto"
+    assert not c.is_set("import.dxf_unit")
+
+
 def test_unit_keys_wait_for_the_units_service(tmp_path):
     c = _cfg(tmp_path)
     c.values["MC.UnitType"] = 1

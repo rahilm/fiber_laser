@@ -87,6 +87,7 @@ Also on this page: the display units (metric or imperial, and per-quantity overr
 | Smooth into arcs | `import.smooth` | off | Replace runs of short lines by arcs (smoother motion, smaller programs). |
 | Smoothing accuracy | `import.smooth_accuracy` | 0.05 mm | The largest deviation of the fitted arcs from the original lines. |
 | Close gaps up to | `import.close_gap` | 0 mm | Close open contours whose ends are at most this far apart (0 = never). |
+| DXF drawing unit | `import.dxf_unit` | Automatic (from the file) | What one unit of a DXF drawing is. Automatic: the unit the file names (inches, millimetres, ...), scaled to millimetres; a file that names none is read as millimetres, or as inches when it is an imperial drawing. Choose a unit only for files whose own unit is wrong: every DXF is then read in it. Operator mode can change it. |
 | Read DXF files the way CAD programs draw them (ezdxf) | `plugin.ext_options.dxf_modern` | off | On: HATCH boundaries and entities are read the way CAD programs draw them (ezdxf). Off: the original program's import rules, exactly. |
 | Review every drawing after import | `plugin.orders.review_after_import` | on | Show the import review (repairs, recognised parts) for every imported drawing. |
 | Join open ends closer than | `plugin.orders.join_tol` | 0.1 mm | The review joins open ends closer than this. |

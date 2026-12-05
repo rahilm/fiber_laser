@@ -855,6 +855,7 @@ EXTRA_KEYS: dict[str, tuple[str, str]] = {
                                             "(services.jobs.build_request, cam.toolpath)"),
     "Document.rotated / rotate_angle / rotate_center / rotate_offset": ("state", "edge-seek rotation"),
     "Document.texts / points / regions / faces / source / placement_offset": ("import", "DXF import notes"),
+    "Document.dxf_units": ("import", "drawing unit of the DXF and its factor to mm (io.dxf_units)"),
     "Document.dock_point": ("state", "dock point (ext_craft)"),
     "Document.cam": ("state", "cutting order saved with the drawing: sort_mode, small_first, avoid_cut "
                               "(ui.mainwindow, SETTINGS_MAP 3.4)"),

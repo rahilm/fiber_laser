@@ -245,7 +245,7 @@ def sample_docs() -> list[tuple[str, object, bool]]:
     for p in sorted((DATA / "chf").glob("*.chf")):
         out.append((f"chf/{p.stem}", load_chf(p), False))
     for p in sorted((DATA / "dxf").glob("*.dxf")):
-        doc = import_dxf(str(p))
+        doc = import_dxf(str(p), units="mm")       # as the original reads them ($INSUNITS ignored)
         host = bool(doc.extra.get("texts")) or any(
             isinstance(c.extra, dict) and "text" in c.extra for part in doc.parts for c in part.contours
         )

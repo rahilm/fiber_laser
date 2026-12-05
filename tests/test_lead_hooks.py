@@ -113,7 +113,7 @@ def test_imported_drawing_cuts_the_same_after_chf_round_trip(tmp_path):
     ezdxf = pytest.importorskip("ezdxf")
     from mlaser.formats.chf import load_chf, save_chf
     from mlaser.io.dxf_import import import_dxf
-    d = ezdxf.new()
+    d = ezdxf.new(units=4)                          # mm (ezdxf's own default is metres)
     m = d.modelspace()
     m.add_lwpolyline([(0, 0), (10, 0), (10, 40), (0, 40)], close=True)    # long sides are vertical
     m.add_circle((30, 20), 5)

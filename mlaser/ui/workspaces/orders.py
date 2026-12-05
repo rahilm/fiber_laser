@@ -793,7 +793,9 @@ class OrdersPlugin:
         lines = groups.get(tuple(key) if key is not None else None, [])
         if not lines:
             return []
-        parts, problems = O.nest_parts_for(lines, self.rules())
+        notes: list[str] = []          # drawings that were not in mm (scaled; the operator is told)
+        parts, problems = O.nest_parts_for(lines, self.rules(), notes=notes)
+        problems = notes + problems
         if not parts:
             self.workspace.status.setText("\n".join(problems))
             return []

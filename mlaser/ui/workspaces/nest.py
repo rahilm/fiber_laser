@@ -972,15 +972,16 @@ class NestWorkspace(QWidget):
         for p in csvs:
             orders.import_csv(p)
         lines = lines_from_files([p for p in paths if p not in csvs])
-        nps, problems = nest_parts_for(lines, orders.rules())
+        notes: list[str] = []          # drawings that were not in mm (scaled; the operator is told)
+        nps, problems = nest_parts_for(lines, orders.rules(), notes=notes)
         for np_ in nps:
             self.job.add_part(np_)
-        for msg in problems:
+        for msg in notes + problems:
             self.ctx.log(tr(w, "nestws.msg.problem", "nest: {problem}", problem=msg))
         if nps:
             self._mark_dirty()
         lines_out = [trn(w, "nestws.msg.imported", sum(p.quantity for p in nps), k=len(lines))]
-        self.status.setText("\n".join(lines_out + problems))
+        self.status.setText("\n".join(lines_out + notes + problems))
         self.refresh()
         return len(nps)
 

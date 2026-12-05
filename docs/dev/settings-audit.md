@@ -9,7 +9,7 @@ Machine settings and several tool dialogs. `app.options` now opens the Settings 
 (`mlaser/ui/settings_dialog.py`, docs/user/settings.md), which shows only application preferences
 from `mlaser/services/settings_catalog.py`; each value has one home.
 
-**Summary:** keep 23 · move 179 · drop 30 · parity-only 243.
+**Summary:** keep 24 · move 178 · drop 30 · parity-only 243.
 
 * **keep**: a typed ConfigService key with a sensible default; the code named in the catalogue reads
   it. A value the user changed in the old dialog (or imported from an original installation) is
@@ -95,7 +95,7 @@ comment next to a hard-coded default is listed as **no reader**.
 | SoftParam | `SP.m_iEnableLaserType` | Laser (parity.md, protocol.md) | `controller/machine_ops.py`, `controller/parts/motion.py` | 0 | unchanged | move: Machine › laser type (machine.laser_type; state) |
 | SoftParam | `SP.m_iHardwareModel` | Laser (protocol.md) | **no reader** | 224 | unchanged | parity-only: the controller model is read from the card |
 | SoftParam | `SP.DrawblkColor` | Software › Drawing area color (ui.md) | **no reader** | 0 | unchanged | drop: the canvas colours come from the theme (contrast-checked layer colours) |
-| SoftParam | `SP.DxfReadUnit` | Diagram settings › Diagram unit | **no reader** | 0 | unchanged | move: Units service (units.*: the unit of a DXF without $INSUNITS; Units track) |
+| SoftParam | `SP.DxfReadUnit` | Diagram settings › Diagram unit | **no reader**; now `import.dxf_unit` → `ui/settings_apply.py` | 0 | Automatic (import.dxf_unit): the file names its unit ($INSUNITS); an inch drawing read as mm is cut 25.4 times too small | keep: `import.dxf_unit` (Settings › Import and export) |
 | SoftParam | `SP.BaudRate` | Controller › Serial Baud Rate | **no reader** | 9600 | unchanged | parity-only: no serial device of the rebuild uses it |
 | SoftParam | `SP.CardIPAddtInt` | Controller › IP Address | **no reader** | 1 | unchanged | move: Machine › Network addresses (hw.set_ip, the `ip` setting); the registry default "1" is a packed integer, not an address |
 | SoftParam | `SP.CardSubnetMask` | Controller › Subnet Mask | **no reader** | 1 | unchanged | move: Machine › Network addresses (hw.set_ip, the `ip` setting); the registry default "1" is a packed integer, not an address |

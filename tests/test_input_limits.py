@@ -208,7 +208,7 @@ def test_mlz_open_cancel(tmp_path):
 # =========================================================================== DXF
 def _dxf(tmp_path, build, name="t.dxf"):
     ezdxf = pytest.importorskip("ezdxf")
-    d = ezdxf.new()
+    d = ezdxf.new(units=4)                          # mm (ezdxf's own default is metres)
     build(d)
     p = tmp_path / name
     d.saveas(p)

@@ -36,14 +36,19 @@ the window (`python -m mlaser ...` and `mlaser-cli ...` do the same). Add `--jso
 command for one JSON object on standard output, for scripts. Options common to all commands:
 `--config PATH` (another `config.json`), `--tech-db PATH` (another technology database),
 `--units metric|imperial` (the units of the text output; default: the configuration's unit
-system, [Units](units.md)); `MLASER_DATA_DIR` / `MLASER_CONFIG_DIR` select the data and
-configuration directories.
+system, [Units](units.md)), `--dxf-unit auto|mm|in|cm|m|ft` (the drawing unit of the DXF files
+read; default: the configuration's `import.dxf_unit`, else `auto` = what the file says, see
+[Import](import.md#drawing-units-of-a-dxf-file)); `MLASER_DATA_DIR` / `MLASER_CONFIG_DIR` select
+the data and configuration directories.
 
 **Units.** The JSON output is always in millimetres (mm/s, mm², ...) whatever `--units` says,
 and says so: every object carries `"units": "mm"`; the field names keep their `_mm` suffixes.
 Only the text output converts. Lengths given on the command line (`--sheet`, `--travel`,
 `--start`, `--spacing`, `--margin`, `--thickness`) are millimetres when they are plain numbers,
 as before, and may carry a unit: `--sheet 120inx60in`, `--spacing 0.125in`, `--thickness 1/8in`.
+A DXF drawn in inches (or centimetres, metres, feet) is converted to mm when it is read, as in
+the program; `--dxf-unit in` reads a file with a wrong or missing unit as inches:
+`mlaser validate plate.dxf --dxf-unit in`.
 
 ### What the commands do
 

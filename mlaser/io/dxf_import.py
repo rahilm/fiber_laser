@@ -78,6 +78,7 @@ from ..parity_ports.dxfparse.rules import (  # noqa: F401 - re-exported, used be
     _entity_glyphs, _Item, _collect, _near, _Chain, _is_closed_glyph,
     _try_append, _update_closed, _merge, chain_glyphs, _snap, _contour,
     _glyph_bbox, _graph_bbox, reverse_chain_contour, _part_bbox, place_document, _move)
+from . import dxf_units as DU
 from . import limits as LIM
 
 
@@ -453,7 +454,8 @@ def dxf_rules(mode: Optional[str] = None):
 def import_dxf(path: str, join_tol: float = CHAIN_TOL, flatten_tol: float = geom.SPLINE_TOL,
                group: str = "contour", placement: Optional[tuple] = PLACEMENT,
                text_outlines: bool = True, sort_mode: int = IMPORT_SORT_MODE,
-               sort_seed: int = 0, mode: Optional[str] = None) -> Document:
+               sort_seed: int = 0, mode: Optional[str] = None,
+               units: Optional[str] = None) -> Document:
     """Read a DXF file into a Document the way the original's import command does.
 
     ``group='contour'``: one Part per contour (each graph of the original), text lines as one
@@ -470,6 +472,14 @@ def import_dxf(path: str, join_tol: float = CHAIN_TOL, flatten_tol: float = geom
     ``"modern"`` reads the drawing with ezdxf the way CAD programs draw it (HATCH boundaries,
     DIMENSION/LEADER geometry, ATTRIB and MINSERT, full INSERT transforms, TEXT/MTEXT via
     fontTools + uharfbuzz or SHX fonts; :mod:`mlaser.io.dxf_modern`, profile ``"modern-dxf"``).
+
+    ``units``: the drawing unit (:mod:`mlaser.io.dxf_units`).  ``None`` is the policy in force
+    (``"auto"`` unless the application's setting says otherwise): the unit the file names
+    (``$INSUNITS``; inches for a unitless imperial drawing), scaled to mm.  ``"mm"`` reads the
+    numbers as mm whatever the file says, which is what the original does; ``"in"``, ``"cm"``,
+    ``"m"``, ``"ft"`` force that unit.  The drawing is scaled like the content of an INSERT with
+    a uniform scale, before chaining and flattening (``join_tol`` and ``flatten_tol`` are mm);
+    ``doc.extra["dxf_units"]`` records the unit and the factor.
     """
     try:
         dxf = ezdxf.readfile(path)
@@ -494,9 +504,14 @@ def import_dxf(path: str, join_tol: float = CHAIN_TOL, flatten_tol: float = geom
     stats: dict = {"faces": 0, "regions": 0, "budget": budget,
                    "options": {"flatten_tol": flatten_tol, "text_outlines": text_outlines}}
     items: list[_Item] = _Items(LIM.entity_budget())   # the collector's output
-    rules.collect(dxf.modelspace(), weights_map, [], items, stats)
+    # the drawing unit: one outer level with the factor to mm (none for a mm drawing, so that
+    # path is the original's to the bit)
+    du = DU.drawing_units(path, dxf, units)
+    levels = [] if du.scale == 1.0 else [_Level((du.scale, 0.0, 0.0, du.scale), (0.0, 0.0),
+                                                (1.0, 0.0, 0.0, 1.0), du.scale)]
+    rules.collect(dxf.modelspace(), weights_map, list(levels), items, stats)
     if psp is not None:
-        rules.collect(psp, weights_map, [], items, stats)
+        rules.collect(psp, weights_map, list(levels), items, stats)
     LIM.check_cancel()
 
     texts = [it.text for it in items if it.text]
@@ -509,7 +524,8 @@ def import_dxf(path: str, join_tol: float = CHAIN_TOL, flatten_tol: float = geom
 
     doc = Document()
     doc.extra.update({"source": path, "texts": texts, "points": points, "regions": stats["regions"],
-                      "faces": stats["faces"], "layers": sorted({k[0] for k, _c, _t in contours})})
+                      "faces": stats["faces"], "layers": sorted({k[0] for k, _c, _t in contours}),
+                      "dxf_units": du.as_dict()})
     from ..cam.ordering import build_tree, group_nested, import_sort, order_nodes
     if group == "nest":
         for key, cs in group_nested([(k, c) for k, c, _t in contours]):

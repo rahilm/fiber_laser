@@ -327,6 +327,10 @@ class NestExtension:
         doc = _load_doc(path)
         if doc is None or not doc.parts:
             return 0
+        from mlaser.services.orders import units_note
+        note = units_note(path, doc)             # an inch drawing was scaled to mm: say so
+        if note:
+            self.ctx.log(note)
         self.job.add_part(NestPart([p for p in doc.parts if p.contours],
                                    name=os.path.splitext(os.path.basename(path))[0]))
         self.dirty = True

@@ -98,7 +98,8 @@ Anything else (HATCH, DIMENSION, …) is skipped.
   (FUN_100090f0) and maps ELLIPSE parameters to [−t1, −t0] (FUN_10008e60). Rotation adds to the angles.
 - Units: the DLL ignores $INSUNITS. CADModule reads `$MEASUREMENT` (FUN_10004620) and can scale
   every entity by 25.4 (this+0x68 == 1); the samples (`$MEASUREMENT` 1) are not scaled (U: when it
-  applies; not implemented).
+  applies). The rebuild does not follow this: it converts the drawing to mm from the unit the
+  file names (see **Rebuild** below, `units`); `units="mm"` is the original's reading.
 - OCS / extrusion: arbitrary axis algorithm (0x1000ad90). Mirrored extrusions flip arc angles and
   negate bulges.
 
@@ -181,6 +182,16 @@ placement=(20, 0), text_outlines=True)` follows both stages with ezdxf for the p
   `doc.extra['points']`.
 - `placement=None` keeps the DXF coordinates; `group='nest'` groups holes with their outer contour
   (rebuild extension).
+- `units` (rebuild extension, `io.dxf_units`): the drawing is converted to mm automatically.
+  `None` is the policy in force (setting `import.dxf_unit`, default `"auto"`; `--dxf-unit` on the
+  CLI): the unit `$INSUNITS` names (inches ×25.4, cm ×10, m ×1000, ft ×304.8 ...), inches for a
+  drawing that names none and has `$MEASUREMENT` 0, else mm. The factor is applied like an outer
+  INSERT with a uniform scale, before chaining and flattening, so `join_tol` and `flatten_tol` are
+  mm for every drawing; `doc.extra['dxf_units']` records unit, factor and source. The header is
+  read from the file's bytes, not from ezdxf (which gives a file without a HEADER its own default,
+  metres). `units="mm"` takes the numbers as they stand, as the original does: the parity
+  captures (`parity.capture`), the compare scripts and the goldens (`tools/make_goldens.py`)
+  import with `units="mm"`, so they do not depend on a sample's `$INSUNITS`.
 - Byte comparison with MainApp's own Save As (`tests/test_io_dxf_sort.py`, parity area
   "rebuild DXF->.chf bytes"): identical on all 11 non-TEXT samples except the uninitialised ints
   (contour +0x354, spline u0, and u1 of Bezier pieces: FUN_10097600 copies an uninitialised local

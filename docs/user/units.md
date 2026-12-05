@@ -83,8 +83,10 @@ A few texts are data, not measurements, and stay as they are:
   the motion card's own calibration constants, defined per mm.
 * **Machine parameters without a unit** in the parameter files (the original registry declares
   none): they are shown as stored. Parameters that declare mm, mm/s or mm/s² convert.
-* **Files**: DXF/SVG import and export keep their own units; CSV and JSON exports state their
-  units in the header (`mm`).
+* **Files**: DXF/SVG import and export keep their own units, whatever the display units are: a
+  DXF is converted to mm from the unit the file names
+  ([Import](import.md#drawing-units-of-a-dxf-file)) and exported in mm; CSV and JSON exports
+  state their units in the header (`mm`).
 
 ## Command line
 

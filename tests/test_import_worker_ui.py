@@ -119,7 +119,7 @@ def test_load_path_refuses_a_dxf_bomb_with_a_message(qapp, tmp_path, windows):
     ezdxf = pytest.importorskip("ezdxf")
     from PySide6.QtWidgets import QMessageBox
 
-    d = ezdxf.new()
+    d = ezdxf.new(units=4)                          # mm (ezdxf's own default is metres)
     b = d.blocks.new("B0")
     b.add_line((0, 0), (1, 0))
     for k in range(1, 9):

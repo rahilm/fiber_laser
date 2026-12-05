@@ -21,7 +21,9 @@ nothing is sent anywhere.
 on an error ``"error": {"code", "message"}``); without it the output is short text.  JSON is
 always in mm (mm/s, mm², ...; ``"units": "mm"``); ``--units metric|imperial`` sets the text
 output's units (default: the config's ``units.system``, docs/user/units.md).  Lengths given on
-the command line are mm when plain numbers and may carry a unit (``--spacing 0.125in``).  Exit codes:
+the command line are mm when plain numbers and may carry a unit (``--spacing 0.125in``).
+``--dxf-unit auto|mm|in|cm|m|ft`` is the drawing unit of the DXF files read (default: the config's
+``import.dxf_unit``, else ``auto``: what the file says; :mod:`mlaser.io.dxf_units`).  Exit codes:
 0 ok, 1 checked and failed (validate errors, parts left unplaced), 2 usage, 3 input file,
 4 processing failed, 5 output not written, 6 queue submission refused
 (docs/user/automation.md).
@@ -44,7 +46,7 @@ from typing import Any, Callable, Optional
 from mlaser.services.units import SYSTEMS
 
 from .common import (EXIT_CHECK, EXIT_FAILED, EXIT_INPUT, EXIT_OK, EXIT_OUTPUT, EXIT_REFUSED, EXIT_USAGE,
-                     JSON_UNITS, CliError, parse_length, set_output_units)
+                     DXF_UNITS, JSON_UNITS, CliError, parse_length, set_dxf_unit, set_output_units)
 
 SUBCOMMANDS = ("compile", "estimate", "nest", "validate", "convert", "queue", "plugin", "diag-bundle")
 EXIT_CODES = {EXIT_OK: "ok", EXIT_CHECK: "check failed", EXIT_USAGE: "usage", EXIT_INPUT: "input",
@@ -66,6 +68,9 @@ class _Parser(argparse.ArgumentParser):
 def _common(p: argparse.ArgumentParser) -> None:
     p.add_argument("--json", action="store_true", help="print one JSON object on stdout (always in mm)")
     p.add_argument("--config", metavar="PATH", help="config.json to use (default: the user's)")
+    p.add_argument("--dxf-unit", choices=DXF_UNITS, default=None,
+                   help="drawing unit of DXF files (default: the config's import.dxf_unit, else auto = "
+                        "what the file says); the drawing is scaled to mm")
     _units_arg(p)
 
 
@@ -234,6 +239,7 @@ def main(argv: Optional[list[str]] = None, out: Any = None, err: Any = None) -> 
                                                  and getattr(args, "repo_command", None) else "")
         assert fn is not None
         set_output_units(getattr(args, "units", None), getattr(args, "config", None))
+        set_dxf_unit(getattr(args, "dxf_unit", None), getattr(args, "config", None))
         code, result, text = fn(args)
         result = {"command": name, "ok": code == EXIT_OK, "exit_code": code, "units": JSON_UNITS, **result}
         _emit(result, as_json, text, out)

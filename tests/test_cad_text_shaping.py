@@ -118,7 +118,7 @@ def test_lookup_order(tmp_path):
 def test_dxf_text_fallback_uses_shaped_outline(tmp_path, monkeypatch):
     ezdxf = pytest.importorskip("ezdxf")
     from mlaser.io import dxf_import
-    d = ezdxf.new("R2010")
+    d = ezdxf.new("R2010", units=4)                 # mm (ezdxf's own default is metres)
     d.modelspace().add_text("Ag 中文", dxfattribs={"height": 5.0, "insert": (0, 0)})
     p = str(tmp_path / "t.dxf")
     d.saveas(p)
@@ -139,7 +139,7 @@ def test_imports_without_pyside6(tmp_path):
         import mlaser.io.dxf_import as D
         cs = T.text_contours("Hi 中文", "Noto Sans SC", 10.0)
         assert cs, "no outline"
-        d = ezdxf.new("R2010")
+        d = ezdxf.new("R2010", units=4)
         d.modelspace().add_text("Hi", dxfattribs={{"height": 5.0}})
         d.saveas({str(tmp_path / 'x.dxf')!r})
         doc = D.import_dxf({str(tmp_path / 'x.dxf')!r})

@@ -376,6 +376,18 @@ always listed, with the reason. Machine-safety fixes are marked **Safety**.
   The diagnostic bundle has the main link's counters and its last unanswered requests (`link`
   in `controller.json`), and `audit.log` gets a `link_quality` line (at most once a minute)
   when packets were lost, so a link that loses packets shows before it faults.
+- A DXF drawn in inches (or centimetres, metres, feet) came in 25.4 times too small in Nest,
+  Design, Orders and the CLI: every DXF was read as mm. The import now reads the drawing's
+  unit from the file (`$INSUNITS` in its header) and scales the drawing to mm. A file that
+  names no unit is read as mm, or as inches when its header marks it as an imperial drawing
+  (the Log says that this is an assumption). The Log and the Nest status line say when a
+  drawing was scaled. Settings › Import and export › "DXF drawing unit" (`import.dxf_unit`;
+  `--dxf-unit` on the command line) overrides the file for drawings with a wrong header, for
+  example files written by ezdxf scripts, which say metres unless the script sets the unit.
+  The original's "Diagram unit" option (`SP.DxfReadUnit`), which nothing read, is taken into
+  the new setting once ("Imperial" becomes inches for every drawing). Goldens and parity are
+  unchanged: they read the samples as mm (`import_dxf(units="mm")`, what the original does),
+  and the DXF fixtures of the tests now say mm in their header.
 - A Frame, dry run or cut that ran to its end on the real card ended in "card alarm during
   the job: FIFO starvation (9005)" with the head at the end of the path. Every job now ends
   with the end marker the original sends as the last item of every program (FIFO op 3001);

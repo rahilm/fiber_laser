@@ -620,14 +620,15 @@ def is_dry_run(wire: Sequence[Sequence[int]]) -> bool:
 
 # =============================================================================== rebuild side
 def load_drawing(path):
-    """.chf (the original's own file, best) or .dxf (imported like the original's import)."""
+    """.chf (the original's own file, best) or .dxf (imported like the original's import: the
+    numbers as mm, whatever ``$INSUNITS`` says; mlaser.io.dxf_units)."""
     p = Path(path)
     if p.suffix.lower() == ".chf":
         from ..formats.chf import load_chf
         return load_chf(str(p))
     if p.suffix.lower() == ".dxf":
         from ..io.dxf_import import import_dxf
-        return import_dxf(str(p))
+        return import_dxf(str(p), units="mm")
     raise ValueError(f"unsupported drawing type {p.suffix!r} (need .chf or .dxf)")
 
 

@@ -55,9 +55,9 @@ from typing import Iterable, Iterator, Optional
 from ezdxf.math import Vec3
 
 from ..geom import curves as geom
-from ..model import (GLYPH_ARC, GLYPH_CIRCLE, GLYPH_LINE, GLYPH_LWPOLY, GLYPH_POINT, Contour,
-                     Glyph)
-from ..parity_ports.dxfparse.rules import _Chain, _contour, _Item
+from ..model import (GLYPH_ARC, GLYPH_CIRCLE, GLYPH_LINE, GLYPH_LWPOLY, GLYPH_POINT, Arc, Contour,
+                     Glyph, Line)
+from ..parity_ports.dxfparse.rules import _Chain, _contour, _Item, _xform
 from .limits import Budget, ImportCancelled, ImportLimitError, check_minsert, entity_budget
 
 log = logging.getLogger(__name__)
@@ -451,12 +451,32 @@ def _walk(entities: Iterable, layer: Optional[str] = None, color: Optional[int] 
             log.debug("modern DXF import: %s skipped (%s)", e, ex)
 
 
+def _level_contour(c: Contour, lv) -> Contour:
+    """``c`` under one outer level (a similarity: arcs stay arcs)."""
+    flip = lv.mirrored
+    segs: list = []
+    for s in c.segments:
+        if isinstance(s, Line):
+            segs.append(Line(lv.p(s.start), lv.p(s.end)))
+        else:
+            segs.append(Arc(lv.p(s.start), lv.p(s.end), lv.p(s.center), (not s.ccw) if flip else s.ccw))
+    c.segments = segs
+    return c
+
+
 def collect(layout, weights_map, levels, out: list, stats: dict, depth: int = 0) -> None:
     """DxfRules.collect for the modern import: ``out`` gets one :class:`_Item` per entity (or
     hatch boundary path); text items carry their outline contours in ``text["contours"]``.
-    ``stats["options"]`` may hold ``flatten_tol`` and ``text_outlines``."""
+    ``stats["options"]`` may hold ``flatten_tol`` and ``text_outlines``.
+
+    ``levels``: outer levels applied to everything collected, uniform scales only (the
+    drawing-unit factor of :mod:`mlaser.io.dxf_units`); the INSERTs of the drawing itself are
+    expanded by ezdxf.  ``flatten_tol`` is in the units after the levels (mm)."""
     opts = stats.get("options", {}) if isinstance(stats.get("options"), dict) else {}
     tol = float(opts.get("flatten_tol", FLATTEN_TOL) or FLATTEN_TOL)
+    for lv in levels:
+        if lv.rscale:
+            tol /= lv.rscale
     with_text = bool(opts.get("text_outlines", True))
     stats.setdefault("hatches", 0)
     budget = stats.get("budget")
@@ -477,20 +497,28 @@ def collect(layout, weights_map, levels, out: list, stats: dict, depth: int = 0)
                 if with_text:
                     cs = mtext_contours(e, tol) if t == "MTEXT" else text_entity_contours(e, tol)
                 txt = e.plain_text()
-                ins = e.dxf.get("insert", Vec3())
-                out.append(_Item([], key, t, {"type": t, "text": txt, "insert": _xy(ins),
-                                              "height": float(e.dxf.get("char_height" if t == "MTEXT" else "height", 2.5)),
+                p = _xy(e.dxf.get("insert", Vec3()))
+                h = float(e.dxf.get("char_height" if t == "MTEXT" else "height", 2.5))
+                for lv in levels:
+                    p = lv.p(p)
+                    h *= lv.rscale if lv.rscale is not None else 1.0
+                    cs = [_level_contour(c, lv) for c in cs]
+                out.append(_Item([], key, t, {"type": t, "text": txt, "insert": p, "height": h,
                                               "rotation": float(e.dxf.get("rotation", 0.0)), "layer": lay,
                                               "contours": cs}))
                 continue
             if t in ("HATCH", "MPOLYGON"):
                 stats["hatches"] += 1
                 for gl in hatch_glyphs(e, tol):
+                    for lv in levels:
+                        gl = [_xform(g, lv) for g in gl]
                     out.append(_Item(gl, key, t))
                 continue
             if t == "POINT" and lay.lower() in NONPLOT_LAYERS:
                 continue
             gl = entity_glyphs(e, weights_map, tol)
+            for lv in levels:
+                gl = [_xform(g, lv) for g in gl]
         except Exception as ex:   # noqa: BLE001
             log.debug("modern DXF import: %s skipped (%s)", t, ex)
             continue
