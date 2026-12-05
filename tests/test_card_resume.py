@@ -87,7 +87,8 @@ def test_along_path_backward_forward(job):
     idx = len(job.wire) * 2 // 3
     seg, new = R.along_path(job, idx, -5.0)
     assert new < idx and seg.wire
-    assert all(F.decode_step(w[1:3])[3] == 0 for w in seg.wire)          # laser off
+    assert all(F.decode_step(w[1:3])[3] == 0 for w in seg.wire[:-1])     # laser off
+    assert list(seg.wire[-1]) == F.encode_mark()                         # and the end marker
     assert _end(seg) == R.pulse_positions(job)[new]
     walked = sum(math.hypot(dx, dy) for dx, dy, *_ in seg.step_deltas()) / 1000.0
     assert walked == pytest.approx(5.0, abs=0.2)

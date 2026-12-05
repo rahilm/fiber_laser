@@ -561,7 +561,7 @@ def compile_items(items: Iterable, machine: Optional[Machine] = None, start: Poi
                   doc: Optional[Document] = None, dry_run: bool = False,
                   carry: Sequence[float] = (0.0, 0.0),
                   progress: Optional[Callable[[float], None]] = None,
-                  workers: Optional[int] = None) -> Job:
+                  workers: Optional[int] = None, end_mark: bool = True) -> Job:
     """Compile a MotionItem stream (mm, mm/s, s) into a :class:`Job`.
 
     With ``machine.process.enabled`` (default) LaserOn/LaserOff/Pierce/Rapid produce the
@@ -573,6 +573,11 @@ def compile_items(items: Iterable, machine: Optional[Machine] = None, start: Poi
     cancel (``mlaser.services.jobs``).  It does not change the result.  ``workers``: worker
     processes that plan the cut chains ahead (:mod:`mlaser.nc.parallel`; 0 = serial, None = the
     ``MLASER_COMPILE_WORKERS`` setting); the result is bit for bit the serial one.
+
+    The job ends with the end marker (ManuItem class 0xe, FIFO op 3001) that ends every program
+    of the original; without it the card raises "FIFO starvation" when the FIFO runs empty at
+    the end (docs/re/protocol.md §15).  ``end_mark=False`` leaves it out, for a piece that is
+    put in front of another stream (``nc.resume``).
     """
     m = machine or Machine()
     cfg = m.motion_config()
@@ -758,6 +763,12 @@ def compile_items(items: Iterable, machine: Optional[Machine] = None, start: Poi
         plans.close()   # the blend-table memo ends with the compile (also on cancel); the pool tasks
     if block:
         job.cut_blocks.append((block[0], len(em.wire), block[1]))
+    if end_mark and len(em.wire):
+        # the last ManuItem of every program of the original is class 0xe (MainApp FUN_00469800
+        # from the job loop, FUN_00461290 for the Frame; the owner's capture of the original's
+        # Frame ends with this 3001): the card takes a FIFO that runs empty after it as the
+        # end of the program, and one that runs empty without it as starvation (alarm 9005)
+        manu([P.ManuItem(P.CLS_MARKER)])
 
     if builder is not None:
         job.wire, plain_starts = builder.finish()

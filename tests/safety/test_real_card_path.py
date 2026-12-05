@@ -91,15 +91,17 @@ def test_pause_then_resume_runs_to_the_end(make_ctl, card):
 @pytest.mark.parametrize("card", REAL_AND_THREAD)
 def test_a_starved_card_is_a_fault_never_a_restart(make_ctl, card):
     """Every reply 100 ms late (within the 150 ms deadline): the streamer cannot keep the FIFO
-    filled.  The in-thread streamer's watchdog (or the card running dry) ends the job with a
-    FAULT; the process streamer's child, waiting for its slow writes, stops relaying first, which
-    the parent takes for a lost link.  Either way: FAULT, card safe, never restarted."""
+    filled.  The in-thread streamer's watchdog (or the card running dry, which it reports itself
+    with its FIFO starvation alarm) ends the job with a FAULT; the process streamer's child,
+    waiting for its slow writes, stops relaying first, which the parent takes for a lost link.
+    Either way: FAULT, card safe, never restarted."""
     ctl = make_ctl(**card)
     sim = ctl.sim
     start_and_run(ctl, rect_doc(w=200.0, h=100.0), run_s=0.3)
     sim.inject(latency_ms=100.0)
     assert wait_until(lambda: ctl.fsm.state == SafetyState.FAULT, 10.0) is not None
-    kinds = ("underrun", "unexpected_idle") + (("link lost", "child_stalled") if card["process"] else ())
+    kinds = ("underrun", "unexpected_idle", "FIFO starvation") + \
+        (("link lost", "child_stalled") if card["process"] else ())
     assert any(k in ctl.fsm.fault for k in kinds), ctl.fsm.fault
     sim.inject(latency_ms=0.0)
     assert ctl.wait_job(10) and ctl.breakpoint is not None

@@ -83,7 +83,9 @@ def test_process_disabled_is_phase1_behaviour():
     m = Machine()
     m.process.enabled = False
     job = compile_job(_doc(), None, m)
-    assert {x["kind"] for x in _desc(job)} == {"step"}
+    kinds = [x["kind"] for x in _desc(job)]
+    # steps only, closed by the end marker every program has (tests/safety/test_job_end_marker.py)
+    assert set(kinds[:-1]) == {"step"} and kinds[-1] == "mark"
 
 
 def test_no_follower_machine_skips_pierce_and_lift():

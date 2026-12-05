@@ -152,6 +152,8 @@ def along_path(job, index: int, distance_mm: float,
         wire = pre + wire
         start_mm = cur
     steps = sum(1 for w in wire if _is_step(w))
+    if wire:
+        wire.append(F.encode_mark())    # the end marker of every program (compile_items)
     j = Job(wire=wire, machine=m, start_mm=start_mm, start_pulses=(int(start_pulses[0]), int(start_pulses[1])),
             end_pulses=(ex, ey), end_mm=(ex / px, ey / py), steps=steps,
             duration_s=steps * m.period_ms / 1000.0, dry_run=True)
@@ -210,7 +212,7 @@ def _rapid_to_pulses(cur: tuple[float, float], target: tuple[float, float],
     wire: list[list[int]] = []
     end = start
     try:
-        rj = compile_items([I.Rapid(cur, target)], m, cur, dry_run=True)
+        rj = compile_items([I.Rapid(cur, target)], m, cur, dry_run=True, end_mark=False)
         wire, start, end = [list(w) for w in rj.wire], tuple(rj.start_pulses), tuple(rj.end_pulses)  # type: ignore[assignment]
     except ValueError:
         # sub-micron rapids: the S-curve degenerates (NaN samples); the correction steps
@@ -274,6 +276,8 @@ def resume_job(job, index: int, current_mm: Optional[tuple[float, float]] = None
         if not body:
             body = _preamble(job, cstart, index)
     wire = pre + state + body + [list(w) for w in job.wire[restart:]]
+    if wire and (wire[-1][0] & 0xFFFF) != F.OP_MARK:
+        wire.append(F.encode_mark())    # the end marker (a job compiled without it, or nothing left)
     shift = len(pre) + len(state) + len(body) - restart
     markers = [(wi + shift, p, c) for wi, p, c in job.markers if wi >= restart]
     steps = sum(1 for w in wire if _is_step(w))

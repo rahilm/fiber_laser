@@ -54,7 +54,9 @@ class Recording(MotionController):
 
 
 def _job(n=2000):
-    return WireJob([F.encode_step(10, 0, 5000, 0, 5000) for _ in range(n)], period_ms=1.0)
+    # the end marker closes the program, as in every job the compiler makes (the card takes a
+    # FIFO that runs empty without it as starvation)
+    return WireJob([F.encode_step(10, 0, 5000, 0, 5000) for _ in range(n)] + [F.encode_mark()], period_ms=1.0)
 
 
 def test_job_start_matches_the_original_on_a_real_card():

@@ -357,6 +357,12 @@ which the UI shows like a pre-flight refusal (`tests/safety/test_start_gate.py`)
   whatever happens to the PC or the link, the card runs on for at most that long.
 * The streamer never restarts the FIFO on its own (only to release its own hold). An unexpected
   idle (external stop, alarm, FIFO dry) or an underrun (`watchdog_ms`) is a `StreamFault`.
+* Every job ends with the end marker (FIFO op 3001, the last item of every program of the
+  original). The card takes a FIFO that runs empty after it as the end of the program; a FIFO
+  that runs empty anywhere else raises its "FIFO starvation" alarm (9005), which stops the job
+  like every card alarm. The alarm is not masked or ignored at the end of a job: the first
+  Frame that reached its end on the real card faulted there because the marker was missing
+  (bring-up 2026-12-05, `tests/safety/test_job_end_marker.py`).
 * `ProcessStreamer` (default for real cards): the child is the only user of the main connection
   during the job and relays the status. The child halts the card itself when `os.getppid()`
   changes, when the parent's heartbeat counter stops for 0.3 s, or when the card has not answered
@@ -468,6 +474,8 @@ extended board or a start during a jog. `sim.inject(...)` / `SimFaults`: `link_d
 (the client's re-send after a lost reply) is unknown and switchable, `duplicate_fifo`
 (`accept-twice` by default, `dedupe`, `reject`; [Bench checks](dev/BENCH_CHECKS.md)). The safety
 tests use the pessimistic mode. A halt completes the step being executed (the 1-pulse resume flake).
+Like the card, the simulator raises "FIFO starvation" when the FIFO runs empty while it runs,
+unless the last item executed was the end marker (`starvation_alarm`, on by default).
 
 ## 10. UI
 

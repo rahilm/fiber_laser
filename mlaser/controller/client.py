@@ -1114,6 +1114,8 @@ class FifoStreamer:
                wait_done: bool = False, poll_s: float = 0.03) -> StreamStats:
         """Clear FIFO, send all frames with flow control, start, optionally wait for idle."""
         wire = self.encode(items)
+        if wire and (wire[-1][0] & 0xFFFF) != F.OP_MARK:
+            wire.append(F.encode_mark())    # the end marker: without it the card reports starvation
         mc = self.mc
         mc.fifo_job_reset()                 # the original's job start (JobStreamer.run_job)
         mc.fifo_clear()

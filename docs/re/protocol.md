@@ -279,7 +279,7 @@ FUN_1003f990):
 | header | op | params | meaning |
 |---|---|---|---|
 | 0x80bb8 | 3000 | 2 | **interpolation step** (below) |
-| 0xbb9 | 3001 | 0 | marker: ManuItem class 0xe, and once when the item class changes from 0 (motion) to a process class 1..19 (VM+0x117c = previous class, set after every ManuItem; −1 at program start, so the first process item of a job has none). I: "end of motion block" (§10) |
+| 0xbb9 | 3001 | 0 | marker: ManuItem class 0xe, and once when the item class changes from 0 (motion) to a process class 1..19 (VM+0x117c = previous class, set after every ManuItem; −1 at program start, so the first process item of a job has none). I: "end of motion block" (§10); O on the card: as the last item it is the end of the program, without it the empty FIFO is starvation (§15 "End marker") |
 | 0x40bba | 3002 | 1 | `[ManuItem+0x18]` for ManuItem class 3; MainApp never creates class 3 (U) |
 | 0x?270f | 9999 | sub, … | system sub-command (§4, §10.2): `0x10270f [3, freq, duty, on]` laser PWM, `0xc270f [4, ch, v]` DA, `[2/13, mask, val]` outputs, `0x8270f [18, 1000/0]` laser sync |
 | 0x807d1 | 2001 | 2 | wait `[condition, timeout_ms]` (FUN_1003ec20): time / input / axis / follower state (§10.1) |
@@ -459,7 +459,7 @@ when it is between 0 and DAMinVal. It is sent to channel `LaserDAPort − 1`.
 | 0xa | start cut, GP.ManuType 1 (fix height) | 104 `[v, 1000]`, wait 3, 109, wait 2 |
 | 0xb | start cut, GP.NoFollow | peak DA only |
 | 0xc, 0xd, 0xf, 0x10 | — | nothing (skipped before the class chain) |
-| 0xe | marker | 3001 |
+| 0xe | marker: the last item of every element of the job loop, of the Frame and of a single move (§15 "End marker") | 3001 |
 | 0x11 | start cut, ManuType 5 (adv. fix height) | 103, wait 2 |
 | 0x12 | before a rapid that leads to a cut (0x0045b331) | focus pre-position for the next pierce/cut (+ peak DA); also without a follower |
 | 0x13 | after a gradual + bolt-drill stage | wait 2 (only with a follower), focus wait |
@@ -839,11 +839,36 @@ FAULT with a breakpoint (instead of the plain pause); reset, arm, Resume.
   blended corners at the default layer's acceleration.  Now `compile_frame` /
   `Machine.frame_machine`: 24 512 steps like the capture, every position within 1 pulse.  The
   end-of-job `[9999, 4, 1, 0]` is DA port 2 = the O₂ proportional valve (`MGP.RatioO2 = 2`): the
-  rebuild now zeroes the `ratio_da` ports after every job.  **Still different:** the original
-  ends the Frame with a 3001 marker item (not emitted by the rebuild's dry-run frame; the card
-  accepts the job without it); the rebuild switches the process signal just before the job, the
-  original ~60 ms after the FIFO start.
-* Underrun: the card raises **RO[7] bit 5 "FIFO starvation"**; MainApp then pauses like for any alarm.
+  rebuild now zeroes the `ratio_da` ports after every job.  **Still different:** the rebuild
+  switches the process signal just before the job, the original ~60 ms after the FIFO start.
+* **End marker (O, owner's machine 2026-12-05).** The original's Frame stream is 24 512 steps
+  and then one 3001 as the last item; the FIFO drains, RO[19] goes 0x301 → 1 → 0 and RO[7]
+  stays 0 (385 samples).  The rebuild sent no 3001 (the note here said "the card accepts the job
+  without it", which had only been seen up to the first second of a job): the first Frame that
+  ran to its end on the card raised **alarm 9005 FIFO starvation** when the FIFO ran empty after
+  the last step, and the job ended in FAULT with the head at the end of the rectangle.  So the
+  card takes an empty FIFO after a 3001 as the end of the program and an empty FIFO after a step
+  as starvation (I: the test may be "the last item executed" or "steps since the last 3001";
+  both give the same answer for a stream that ends with the marker).
+  Where the original creates it (O static, MainApp): `FUN_00469800` copies the default ManuItem,
+  sets class 0xe and appends it; the job loop FUN_00459100 calls it as the last append of
+  **every element** before the element's list is submitted (cut types 1/4 after the end cut and
+  the optional class 0x10, rapid type 2 after the samples and the optional class 1 / class 6
+  items, scan type 3); the Frame FUN_00461290 appends one after its samples (none when there are
+  no samples); the single moves of the panel (FUN_00461e20, FUN_005bb770, FUN_005bdae0,
+  FUN_005c35f0) end with one too.  Intermediate chunks of a long cut carry none.  So the last
+  item of every program is the 3001 of class 0xe.
+  Rebuild: `compile_items` ends every job with ManuItem class 0xe (`end_mark`, `Job.manu`), and
+  `nc.resume` ends the jog-back and the resumed job with it.  **Still different (U on the
+  card):** the per-element 0xe of the job loop is not generated, so between two elements the
+  rebuild has a 3001 only where the encoder's class-change rule gives one (motion → process
+  item); after a cut's end-cut items and between two rapids the original has one more.  The
+  job loop was never run (parity.md "Not run") and there is no capture of a cut or dry cut of
+  the original to compare with; RO[23]/RO[24] (§14) are the card's view of these markers.
+* Underrun: the card raises **RO[7] bit 5 "FIFO starvation"** (O on the owner's machine, see the
+  end marker above); MainApp then pauses like for any alarm.  The simulator does the same by
+  default (`starvation_alarm`): an empty FIFO while running raises it unless the last item
+  executed was a 3001.
 * Rebuild `controller/stream.py` (changed in Wave 2, docs/SAFETY.md §6): `JobStreamer` keeps at most
   `max_buffer_ms` (1200 ms) of motion in the FIFO, prefill included (it used to fill the whole FIFO,
   ~5.4 s). The **watchdog** (`watchdog_ms`, 40 ms) still switches the PWM off and stops the FIFO

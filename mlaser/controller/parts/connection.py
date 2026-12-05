@@ -1,7 +1,9 @@
 """Connection, status poller, alarms, interlocks and link events of the UI controller."""
 from __future__ import annotations
 
+import errno
 import logging
+import sys
 import threading
 import time
 from typing import Optional
@@ -16,6 +18,7 @@ from .. import alarms as A
 from ...machine.jobphase import derive_mode
 from .. import cardlock
 from ..client import ControllerError
+from ...protocol import frames as F
 from ._shared import PartBase
 
 log = logging.getLogger("mlaser.controller.ui_adapter")
@@ -26,6 +29,20 @@ AXES = {"X": 0, "Y": 1, "Z": 2, "W": 3}
 
 # streaming link deadline while the in-process simulator is the card (connect_simulator)
 SIM_LINK_DEADLINE_MS = 1000.0
+
+
+def local_network_hint(e: BaseException, platform: Optional[str] = None) -> str:
+    """What to add to a failed connect on macOS when the send itself was refused ("no route to
+    host"): macOS asks once per build whether the app may reach devices on the local network,
+    and until the question is answered every packet to the card fails this way (bring-up
+    2026-12-05: the first Connect of every new build failed, the second worked)."""
+    if (platform or sys.platform) != "darwin":
+        return ""
+    if getattr(e, "code", None) != F.ERR_HOST_UNREACHABLE and \
+            getattr(e, "errno", None) not in (errno.EHOSTUNREACH, errno.ENETUNREACH):
+        return ""
+    return ("; if macOS has just asked whether mlaser may find devices on your local network, "
+            "allow it and connect again (System Settings > Privacy & Security > Local Network)")
 
 class ConnectionPart(PartBase):
     # ------------------------------------------------------------------ connection
@@ -79,8 +96,10 @@ class ConnectionPart(PartBase):
             else:
                 cfgw, ver = mc.connect()
         except (ControllerError, OSError) as e:
-            self._log(f"cannot connect to the motion card at {self.cfg.host}:{self.cfg.port} ({e})", logging.WARNING)
-            self.connect_error = f"no answer from the motion card at {self.cfg.host}:{self.cfg.port} ({e})"
+            hint = local_network_hint(e)
+            self._log(f"cannot connect to the motion card at {self.cfg.host}:{self.cfg.port} ({e}){hint}",
+                      logging.WARNING)
+            self.connect_error = f"no answer from the motion card at {self.cfg.host}:{self.cfg.port} ({e}){hint}"
             self._sup.close()
             self._release_card_lock()
             return False

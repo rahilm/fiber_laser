@@ -106,6 +106,7 @@ class SimState:
     marks: int = 0            # RO[23]: OP_MARK items executed (INFERRED breakpoint counter)
     steps_since_mark: int = 0  # RO[24]
     underruns: int = 0        # FIFO drained while running with data expected (statistics)
+    last_op: int = 0          # op of the last FIFO item executed (the end marker ends a program)
     min_fifo_bytes: Optional[int] = None   # lowest FIFO fill seen while running
     hold_left_s: float = 0.0  # op 2001: remaining delay / wait timeout
     wait: Optional[dict] = None   # pending op-2001 condition (frames.decode_wait)
@@ -215,7 +216,7 @@ class CardSimulator:
                  onboard_zf: bool = False, time_scale: float = 1.0, drop_replies: int = 0,
                  ppm: float = 1000.0, step_ppm: Optional[float] = None, ppr: int = 10000,
                  home_speed: float = 200.0, soft_limits: Optional[dict] = None,
-                 starvation_alarm: bool = False, sheet: Optional[SimSheet] = None,
+                 starvation_alarm: bool = True, sheet: Optional[SimSheet] = None,
                  pessimistic: bool = False, halt_lag_ms: float = 30.0,
                  accept_start_in_alarm: Optional[bool] = None, card_soft_limits: Optional[dict] = None,
                  lenient_step_format: bool = False,
@@ -654,6 +655,7 @@ class CardSimulator:
         st.fifo_bytes = 0
         st.program_active = False
         st.marks = st.steps_since_mark = 0
+        st.last_op = 0
         st.min_fifo_bytes = None
         st.hold_left_s, st.wait = 0.0, None
 
@@ -1081,7 +1083,11 @@ class CardSimulator:
                     st.laser = False
                 x.vel = y.vel = 0.0
                 st.underruns += 1
-                if self.starvation_alarm:
+                # the real MCC100 (owner's machine, 2026-12-05): a FIFO that runs empty after
+                # steps raises alarm 9005; after the end marker (3001, the last item of every
+                # program of the original) it is the end of the program.  INFERRED from those
+                # two cases: the test is the last item executed
+                if self.starvation_alarm and st.last_op != F.OP_MARK:
                     from . import alarms as A
                     st.alarm_w2 |= 1 << A.W2_FIFO_STARVATION
                 return
@@ -1090,6 +1096,7 @@ class CardSimulator:
             if st.min_fifo_bytes is None or st.fifo_bytes < st.min_fifo_bytes:
                 st.min_fifo_bytes = st.fifo_bytes
             st.history.append((op, params))
+            st.last_op = op
             if op == F.OP_STEP and len(params) >= 2:
                 dx, dy, _freq, duty, power = F.decode_step(params)
                 dur = self.period_ms * 1e-3

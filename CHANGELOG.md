@@ -358,6 +358,16 @@ always listed, with the reason. Machine-safety fixes are marked **Safety**.
 
 ### Fixed
 
+- A Frame, dry run or cut that ran to its end on the real card ended in "card alarm during
+  the job: FIFO starvation (9005)" with the head at the end of the path. Every job now ends
+  with the end marker the original sends as the last item of every program (FIFO op 3001);
+  the card takes an empty FIFO after it as the end of the job. **Compiled output**: every
+  job's stream has this one item more at its end (the goldens' digests and item counts change
+  by it; steps, positions, times and everything before the last item are unchanged). The
+  alarm itself is not masked: a FIFO that runs dry inside a job still stops it. The simulator
+  now raises the alarm as the card does.
+- macOS: the first Connect of a new build fails while the system asks whether mlaser may reach
+  devices on the local network; the message now says so and where the setting is.
 - **Safety**: a rare race where a fault raised as a job ended or was held could be lost
   without an operator reset: the safety state machine now decides and changes state under
   one lock, and only a reset or going offline leaves FAULT (deep review 2026-11, arch A2).

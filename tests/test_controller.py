@@ -268,7 +268,7 @@ def test_fifo_flow_control():
         with MotionController(config=cfg) as mc:
             items = [F.encode_step(10, 0) for _ in range(1500)]   # 1500 periods
             st = FifoStreamer(mc).stream(items, wait_done=True, timeout_s=10)
-            assert st.items == 1500
+            assert st.items == 1500 + 1                           # and the end marker
             assert sim.wait_idle(5)
             assert sim.position(0) == 15000
     finally:
