@@ -416,19 +416,31 @@ deadline applies, while the status poller still talks to the card (`JobStreamer.
 before, that preparation ran inside the 150 ms and latched a spurious "link lost" at the start of
 long jobs on slow hosts.
 
-One lost datagram is not a lost link. The streaming child sends a register read again when its
-reply has not come after a third of the link deadline (50 ms at 150 ms; the transport's 500 ms
-would be past the deadline, so a single lost status reply latched "link lost": bring-up on the
-real card, 2026-12-05). Reads only: a read changes nothing on the card, and the original
-re-sends it too. A write waits as before (what the card does with a FIFO frame it receives
-twice is not known, docs/dev/BENCH_CHECKS.md), and the deadline is unchanged: two losses in a
-row, or a card that is silent, fault at 150 ms as before.
+A lost datagram is not a lost link. A register read whose reply has not come is sent again
+after a third of the link deadline (50 ms at 150 ms), and again every 50 ms until it is
+answered, on the streaming child's channel and on the main one (`read_retry_ms` in
+`mlaser/controller/client.py`; on the main channel never more than a fifth of the idle deadline).
+Under the vendor's retry policy a read waits 500 ms for its first send and then 3 x 500 ms for
+its second without sending again, so on the real card (bring-up, 2026-12-05, a link that lost
+about one datagram in 250) a single lost status reply latched "link lost" in a job, and two in
+a row latched it on the idle machine every twenty minutes or so, with a card that answered the
+halt 10 ms later. Reads only: a read changes nothing on the card, and the original re-sends it
+too. A write waits as before (what the card does with a FIFO frame it receives twice is not
+known, docs/dev/BENCH_CHECKS.md), so a FIFO write whose reply is lost in a job still ends it.
+The deadlines are unchanged: a card that answers none of the sends faults after 150 ms in a job
+and 1.5 s idle as before, and a read is given up after the same 3.5 s in all (at once when the
+link watch has given the link up). Late replies of a read that was sent more than once are
+dropped before the next request, and one that still arrives is skipped without using up or
+restarting that request's wait.
 
-The "link lost" text of the streaming child says what it was waiting for ("read of register
-1000 sent 159 ms ago is unanswered", or that no request was waiting: the process itself was
-held up), and the child reports its link counters (time-outs, re-sends, the longest wait for a
-reply) with the fault and at the end of every job: `stream_link` in the audit log and in the
-diagnostic bundle's `controller.json`, with the child's last requests at a fault.
+The "link lost" text says what was waiting ("read of register 1000 sent 159 ms ago is
+unanswered after 4 sends", or that no request was waiting: the process itself was held up), in
+a job and idle. The streaming child reports its link counters (time-outs, re-sends, the longest
+wait for a reply) with the fault and at the end of every job: `stream_link` in the audit log
+and in the diagnostic bundle's `controller.json`, with the child's last requests at a fault.
+The main channel's counters are in the bundle's `link` block with its last unanswered sends,
+and in the audit log (`link_quality`, at most once a minute, only when a datagram was lost): a
+link that loses datagrams shows there before it is bad enough to fault.
 
 ## 8. Interlocks, jog, Stop
 

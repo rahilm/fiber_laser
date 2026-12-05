@@ -5,11 +5,15 @@ Transport (observed):
     UDP: ``socket(AF_INET, SOCK_DGRAM)``, no bind, ``sendto`` CardIP:CardPort
     (10.1.1.168:502).  TCP: ``connect`` + SO_SNDTIMEO/SO_RCVTIMEO/SO_LINGER (FUN_100062a0).
   * Before every request any stale datagram is drained (select 0 + recv 100, FUN_100061f0).
+    (The original drops one; every pending one is dropped here, :meth:`MotionController._drain`.)
   * Retries (FUN_1001d6d0): ``sends = MCFifoTime // MCTimeout`` (1600//500 = 3) send
     attempts, each followed by up to ``MCMaxRecvTime`` (3) receive waits of ``MCTimeout``
     ms (500).  On the very first timeout the frame is resent immediately (log shows
     "Try-Times(R/S):1/1" then "1/2 2/2 3/2 1/3 2/3 3/3").  ``MCSendInterval`` ms (1) of
     sleep between sends.  Replies with a wrong transaction id are skipped.
+  * A register read can be asked again sooner (:attr:`MotionController.read_timeout_ms`,
+    :func:`read_retry_ms`): the same patience in all, in shorter waits.  Not the original's;
+    it has no link deadline that two lost datagrams could reach.
 
 All addresses in docstrings refer to Module/NCModule.dll unless stated otherwise.
 """
@@ -375,6 +379,50 @@ def stop_decel(acc_mm_s2: float = 4000.0, factor: int = 1, max_acc: float = 2000
     return min(max(factor * acc_mm_s2, 2000.0), max_acc)
 
 
+#: receive timeouts kept in :attr:`MotionController.unanswered`
+UNANSWERED_RING = 64
+#: datagrams dropped at most before a request (:meth:`MotionController._drain`)
+DRAIN_MAX = 32
+
+
+def read_retry_ms(link_deadline_ms: float, idle_link_deadline_ms: Optional[float] = None) -> float:
+    """After how long an unanswered register read is sent again
+    (:attr:`MotionController.read_timeout_ms`): a third of the link deadline of a streaming job
+    (150 ms: 50 ms, three sends inside the deadline), and on the main channel never more than
+    a fifth of the idle one.  The deadlines themselves are what they are: a link on which no
+    send is answered is lost after the same time as before."""
+    ms = float(link_deadline_ms) / 3.0
+    if idle_link_deadline_ms is not None:
+        ms = min(ms, float(idle_link_deadline_ms) / 5.0)
+    return max(10.0, ms)
+
+
+def link_lost_detail(pending: Optional[tuple], now: float, last_sent: float, late_s: float = 0.0) -> str:
+    """What a link watch found when the card had been silent for the link deadline: the request
+    that was waiting for its reply (``MotionController.pending``), or that none was (this side
+    sent nothing: a held-up process, not a lost datagram), and how late the watch ran
+    (``late_s``: the streaming child's 20 ms tick came that much late).  For the fault text; the
+    deadline and the fault are the same either way."""
+    if pending is None:
+        why = "no request was waiting for a reply"
+        if last_sent:
+            why += f", the last one went out {(now - last_sent) * 1000:.0f} ms ago"
+    else:
+        func, addr, t0, sends = pending
+        if func == F.FUNC_READ:
+            what = f"read of register {addr}"
+        elif func == F.FUNC_WRITE:
+            what = "FIFO data write" if addr == F.REG_FIFO_DATA else f"write to register {addr}"
+        else:
+            what = f"request 0x{int(func):02x}"
+        why = f"{what} sent {(now - t0) * 1000:.0f} ms ago is unanswered"
+        if sends > 1:
+            why += f" after {sends} sends"
+    if late_s >= 0.05:
+        why += f"; the link watch ran {late_s * 1000:.0f} ms late"
+    return why
+
+
 #: requests kept in :attr:`MotionController.recent` per channel (about 256 x 60 bytes for status
 #: reads; a FIFO data frame is up to ~1.4 kB, so at most ~0.4 MB while streaming in-process)
 FRAME_RING = 256
@@ -437,10 +485,16 @@ class MotionController:
         self.resends = 0
         self.stale = 0
         self.worst_reply_s = 0.0
-        # per-try receive timeout of register reads (ms), None = the transport's timeout_ms.
-        # Set by the streaming child only: a read is idempotent (the original re-sends it too,
-        # after 500 ms), so one lost datagram costs a short wait instead of the link deadline
+        # after how long an unanswered register read is sent again (ms), None = the vendor's
+        # policy as for a write (transact).  A read is idempotent (the original re-sends it too,
+        # after 500 ms), so a lost datagram costs a short wait instead of the link deadline; the
+        # read is given up after the same time in all as under the vendor's policy
+        # (:func:`read_retry_ms`; set by the streaming child and by the supervisor's main channel)
         self.read_timeout_ms: Optional[float] = None
+        # the last receive timeouts, in memory only (the diagnostic bundle): (time.time(), func,
+        # addr, the send that found no reply).  When a link loses datagrams, how often and in
+        # what rhythm is what tells a cable from a busy card
+        self.unanswered: deque = deque(maxlen=UNANSWERED_RING)
 
     @property
     def guard(self):
@@ -492,19 +546,23 @@ class MotionController:
 
     # ------------------------------------------------------------------ low level
     def _drain(self) -> None:
-        """FUN_100061f0: drop one pending datagram before sending."""
+        """FUN_100061f0: drop what is pending before sending.  The original drops one datagram;
+        every pending one is dropped here (up to DRAIN_MAX): a read that was sent more than once
+        can leave more than one late reply behind, and none of them is the next request's."""
         s = self._sock
         if s is not None and self.link is not None:
             self.link.drain()
             return
         if s is None or self.cfg.transport == "tcp":
             return
-        r, _, _ = select.select([s], [], [], 0)
-        if r:
+        for _ in range(DRAIN_MAX):
+            r, _, _ = select.select([s], [], [], 0)
+            if not r:
+                return
             try:
                 s.recv(2048)
             except OSError:
-                pass
+                return
 
     def _send(self, data: bytes) -> None:
         if self.link is not None:
@@ -562,11 +620,21 @@ class MotionController:
             self._tid = (self._tid + 1) & 0xFFFF
             frame = F.encode_request(req)
             sends, recvs = self.cfg.max_send, max(1, self.cfg.max_recv)
-            if self.link_lost:
+            lost = self.link_lost
+            if lost:
                 sends = recvs = 1
+            send_errors = sends                 # sends the link itself may refuse (below)
             tmo = self._timeout_ms / 1000
-            if self.read_timeout_ms is not None and req.func == F.FUNC_READ:
-                tmo = min(tmo, self.read_timeout_ms / 1000)
+            rt = self.read_timeout_ms
+            quick = rt is not None and req.func == F.FUNC_READ and rt / 1000 < tmo
+            if quick:
+                # a read is asked again every read_timeout_ms, for as long in all as the vendor's
+                # policy waits (one wait for the first send, max_recv waits for each further one:
+                # two lost datagrams in a row were 500 + 1500 ms of silence, the idle link
+                # deadline, with a card that answered the next request at once)
+                total = tmo * (1 + (sends - 1) * recvs)
+                tmo = max(float(rt or 0.0), 1.0) / 1000
+                sends, recvs = max(sends, math.ceil(total / tmo - 1e-9)), 1
             last = F.ERR_TIMEOUT
             rg = self.resend_guard
             again = rg(req) if rg is not None else None
@@ -575,6 +643,8 @@ class MotionController:
             self._drain()
             try:
                 for s_try in range(sends):
+                    if quick and s_try and self.link_lost and not lost:
+                        break              # the link watch gave the link up meanwhile: so does this read
                     if s_try and again is not None:
                         try:
                             again()        # a halt since the first send: this request never again
@@ -596,31 +666,48 @@ class MotionController:
                         last = F.ERR_HOST_UNREACHABLE
                         log.debug("MC-SendErr %s Try-Times(S):%d", e, s_try + 1)
                         clock.sleep(max(self.cfg.send_interval_ms, 10) / 1000)
+                        send_errors -= 1
+                        if send_errors <= 0:
+                            break              # as often as the vendor's policy sends, no more
                         continue
                     for r_try in range(recvs):
+                        resp = None
+                        left, t_end = tmo, clock.monotonic() + tmo
                         try:
-                            data = self._recv(tmo)
+                            while True:
+                                data = self._recv(left)
+                                if data is None:
+                                    break
+                                try:
+                                    resp = F.decode_response(data, req.tid)
+                                    break
+                                except F.FrameError as e:
+                                    last = F.ERR_DECODE_BASE + e.code
+                                    if e.code != 4:
+                                        self.recent.append((time.time(), req.func, req.addr, frame, data,
+                                                            f"error {last}"))
+                                        raise ControllerError("DecodeRecvData", last) from e
+                                    # a stale reply (another request's: the late answer to a read
+                                    # that was sent twice): keep listening for the rest of this
+                                    # wait.  It neither starts the wait again nor uses it up (a
+                                    # few of them in a row sent the request again with no timeout)
+                                    self.stale += 1
+                                    left = t_end - clock.monotonic()
+                                    if left < 0.001:
+                                        break
                         except OSError as e:        # ICMP unreachable reported on the receive
                             last = F.ERR_HOST_UNREACHABLE
                             log.debug("MC-RecvErr %s Try-Times(R/S):%d/%d", e, r_try + 1, s_try + 1)
                             break
-                        if data is None:
+                        if resp is None:
                             last = F.ERR_TIMEOUT
                             self.timeouts += 1
+                            self.unanswered.append((time.time(), req.func, req.addr, s_try + 1))
                             log.debug("MC-RecvErr_selectFunc ErrCode:10060 Try-Times(R/S):%d/%d",
                                       r_try + 1, s_try + 1)
                             if s_try == 0 and r_try == 0:
                                 break          # first timeout -> resend at once (FUN_1001d6d0)
                             continue
-                        try:
-                            resp = F.decode_response(data, req.tid)
-                        except F.FrameError as e:
-                            last = F.ERR_DECODE_BASE + e.code
-                            if e.code == 4:
-                                self.stale += 1
-                                continue       # stale reply: keep listening
-                            self.recent.append((time.time(), req.func, req.addr, frame, data, f"error {last}"))
-                            raise ControllerError("DecodeRecvData", last) from e
                         rc = F.check_reply(req, resp)
                         if rc == F.ERR_OK:
                             self.last_ok = now = clock.monotonic()

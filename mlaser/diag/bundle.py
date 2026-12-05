@@ -410,6 +410,14 @@ def controller_snapshot(ctl: Any) -> dict:
         }
         rf = getattr(sup, "recent_frames", None)
         out["frames"] = frame_records(rf()) if callable(rf) else []
+        # the main channel's link counters and its last receive timeouts (a link that loses a
+        # datagram now and then: how many, and in what rhythm)
+        ls = _safe(lambda: sup.link_stats()) if callable(getattr(sup, "link_stats", None)) else None
+        if isinstance(ls, dict):
+            out["link"] = {**_jsonable({k: v for k, v in ls.items() if k != "unanswered"}),
+                           "unanswered": [{"t": _iso(t), "func": f"0x{int(fn):02x}", "addr": int(addr), "send": int(n)}
+                                          for t, fn, addr, n in list(ls.get("unanswered") or [])
+                                          if int(addr) not in EXCLUDED_REGISTERS]}
     # the streaming process's link reports (its own counters and, at a link fault, what was
     # outstanding and its newest requests: the parent's frame ring has nothing of a job)
     out["stream_link"] = [{**_jsonable({k: v for k, v in r.items() if k not in ("t", "frames")}),

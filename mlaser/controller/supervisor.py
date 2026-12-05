@@ -41,12 +41,15 @@ from typing import Callable, Optional
 from ..machine.audit import audit
 from ..machine.safety import Cmd, SafetyFSM, SafetyState, classify_request
 from ..protocol import frames as F
-from .client import FRAME_RING, ControllerError, MotionController, TransportConfig
+from .client import (FRAME_RING, UNANSWERED_RING, ControllerError, MotionController, TransportConfig,
+                     link_lost_detail, read_retry_ms)
 from .clock import Clock, is_virtual
 
 log = logging.getLogger(__name__)
 
 REFUSED_CODE = 9101
+# the main channel's lost datagrams are written to the audit log at most this often (seconds)
+LINK_QUALITY_EVERY_S = 60.0
 # a monitor wake-up later than this means the host stalled (timer jitter is well below it)
 HOST_STALL_S = 0.3
 # the safety monitor's deadlines (link tick, heartbeat edges): the last part before a deadline is
@@ -204,8 +207,9 @@ class SafetySupervisor:
         self.link_factory: Optional[Callable[[], object]] = None
         self.halt_timeout_ms = int(halt_timeout_ms)
         self.halt_sends = max(1, int(halt_sends))
-        self.link_deadline_ms = float(link_deadline_ms)
-        self.idle_link_deadline_ms = float(idle_link_deadline_ms)
+        self._mc: Optional[MotionController] = None
+        self._link_deadline_ms = float(link_deadline_ms)
+        self._idle_link_deadline_ms = float(idle_link_deadline_ms)
         self.child_deadline_ms = 500.0
         self.monitor_s = float(monitor_s)
         self.halt_retry_s = float(halt_retry_s)
@@ -216,7 +220,6 @@ class SafetySupervisor:
         self.halt_params = halt_params or HaltParams
         self._guarded = 0                     # bit n = output n+1 needs arming to switch on
         self._guarded_fn: Optional[Callable[[], int]] = None  # live mask (owner's output map)
-        self._mc: Optional[MotionController] = None
         self._halt: Optional[MotionController] = None
         self.card = CardHandle(self)
         self._latch = False                   # set by a halt: nothing moves until cleared
@@ -240,6 +243,9 @@ class SafetySupervisor:
         self.fifo_emitting = 0
         self.refused: list[tuple[float, str, str]] = []
         self._rings: dict[str, deque] = {"main": deque(maxlen=FRAME_RING), "halt": deque(maxlen=FRAME_RING)}
+        # the main channel's last receive timeouts (MotionController.unanswered), kept like the rings
+        self._unanswered: deque = deque(maxlen=UNANSWERED_RING)
+        self._quality = (0, 0.0)              # (timeouts, time) of the last link_quality audit line
         self._halt_lock = threading.RLock()
         self._soon: set = set()               # halts on their way (send_soon)
         self._soon_lock = threading.Lock()
@@ -286,10 +292,59 @@ class SafetySupervisor:
                                       clock=self.clock, link=lf() if lf is not None else None)
         # the channels' frame rings outlive a disconnect (a bug report after a link loss)
         mc.recent, self._halt.recent = self._rings["main"], self._rings["halt"]
+        mc.unanswered = self._unanswered
+        mc.read_timeout_ms = self.read_retry_ms()
+        self._quality = (0, 0.0)
         self._latch = False
         self.link_ok = False
         self._lost = False
         return mc
+
+    # ------------------------------------------------------------------ the link's deadlines
+    @property
+    def link_deadline_ms(self) -> float:
+        """No reply for this long while a job streams = link lost."""
+        return self._link_deadline_ms
+
+    @link_deadline_ms.setter
+    def link_deadline_ms(self, ms: float) -> None:
+        self._link_deadline_ms = float(ms)
+        self._set_read_retry()
+
+    @property
+    def idle_link_deadline_ms(self) -> float:
+        """No reply to a request for this long while no job streams = link lost."""
+        return self._idle_link_deadline_ms
+
+    @idle_link_deadline_ms.setter
+    def idle_link_deadline_ms(self, ms: float) -> None:
+        self._idle_link_deadline_ms = float(ms)
+        self._set_read_retry()
+
+    def read_retry_ms(self) -> float:
+        """After how long the main channel asks an unanswered register read again
+        (:func:`mlaser.controller.client.read_retry_ms`): the status poll of an idle machine
+        waited the vendor's 500 ms, then 1500 ms on its second send, so two lost datagrams in a
+        row were the idle link deadline (bring-up on the real card, 2026-12-05: "link lost ...
+        (idle, deadline 1500 ms)" every few minutes on a link that lost one datagram in 250,
+        with a card that answered the halt 10 ms later).  The deadlines are unchanged."""
+        return read_retry_ms(self._link_deadline_ms, self._idle_link_deadline_ms)
+
+    def _set_read_retry(self) -> None:
+        mc = self._mc
+        if mc is not None:
+            mc.read_timeout_ms = self.read_retry_ms()
+
+    def link_stats(self) -> dict:
+        """The main channel's link counters since it was opened and its last receive timeouts
+        (``(time.time(), func, addr, send)``), for the diagnostic bundle; sends nothing."""
+        mc = self._mc
+        out: dict = {"unanswered": list(self._unanswered)}
+        if mc is not None:
+            out.update(requests=mc.requests, timeouts=mc.timeouts, resends=mc.resends, stale=mc.stale,
+                       worst_reply_ms=round(mc.worst_reply_s * 1000, 1), read_retry_ms=mc.read_timeout_ms,
+                       timeout_ms=mc.cfg.timeout_ms, idle_link_deadline_ms=self._idle_link_deadline_ms)
+        return out
 
     def close(self) -> None:
         if not self.wait_halts(10.0):          # a halt on its way goes out on these channels
@@ -662,7 +717,15 @@ class SafetySupervisor:
                 why = (f"no reply from the card for {age * 1000:.0f} ms "
                        f"({'streaming' if self.streaming else 'idle'}, deadline "
                        f"{self.deadline_s() * 1000:.0f} ms)")
-                audit("link", logging.ERROR, status="lost", age_ms=round(age * 1000), streaming=self.streaming)
+                detail = None
+                if not (self.streaming == "process" and self.child_seen):
+                    # this channel was the one waiting: say for what (a request sent again and
+                    # again without a reply, or nothing sent at all)
+                    t = self.clock.monotonic() if now is None else now
+                    detail = link_lost_detail(mc.pending, t, getattr(mc, "last_sent", 0.0))
+                    why += f": {detail}"
+                audit("link", logging.ERROR, status="lost", age_ms=round(age * 1000), streaming=self.streaming,
+                      pending=detail, requests=mc.requests, timeouts=mc.timeouts, resends=mc.resends)
                 if self.on_link_lost is not None:
                     self.on_link_lost(why)
         else:
@@ -673,6 +736,21 @@ class SafetySupervisor:
                 if self.on_link_restored is not None:
                     self.on_link_restored()
             self.link_ok = True
+        self._tick_quality(mc)
+
+    def _tick_quality(self, mc: MotionController) -> None:
+        """One audit line when the main channel has lost datagrams since the last one, at most
+        every LINK_QUALITY_EVERY_S: a link that loses some shows nowhere else (a re-sent read
+        is answered), and how many it loses is the first question after a "link lost"."""
+        n, t0 = self._quality
+        if mc.timeouts == n:
+            return
+        t = time.monotonic()
+        if t0 and t - t0 < LINK_QUALITY_EVERY_S:
+            return
+        self._quality = (mc.timeouts, t)
+        audit("link_quality", logging.WARNING, requests=mc.requests, timeouts=mc.timeouts, resends=mc.resends,
+              stale=mc.stale, worst_reply_ms=round(mc.worst_reply_s * 1000, 1), read_retry_ms=mc.read_timeout_ms)
 
     def _tick_heartbeat(self, now: float) -> None:
         if not self.heartbeat_output or self.heartbeat_hz <= 0:

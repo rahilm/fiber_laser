@@ -35,9 +35,8 @@ class MemoryLink:
         return self._pending.popleft() if self._pending else None
 
     def drain(self) -> None:
-        """FUN_100061f0: one pending reply is dropped before a send (as on the socket)."""
-        if self._pending:
-            self._pending.popleft()
+        """FUN_100061f0: pending replies are dropped before a send (as on the socket)."""
+        self._pending.clear()
 
     def close(self) -> None:
         self._pending.clear()

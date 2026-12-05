@@ -358,6 +358,24 @@ always listed, with the reason. Machine-safety fixes are marked **Safety**.
 
 ### Fixed
 
+- **Safety**: with the machine sitting idle on the real card, "link lost: no reply from the
+  card for 15xx ms (idle, deadline 1500 ms)" came every twenty minutes or so, and "link
+  restored" half a second later. The link lost about one network packet in 250. A status read
+  waited 500 ms before it was sent again and then listened for 1500 ms without sending, so two
+  lost packets in a row were as long a silence as the idle link deadline, although the card
+  answered the next request at once. A read whose reply does not come is now sent again every
+  50 ms until it is answered, idle and in a job (in a job, two lost replies in a row were past
+  the 150 ms deadline too). Only reads are sent again early; writes wait as before. No
+  deadline is changed: a card that answers nothing is given up after 1.5 s idle and 150 ms in
+  a job as before. A FIFO write whose reply is lost in a job still ends the job (what the card
+  does with a frame it receives twice has to be measured first, docs/dev/BENCH_CHECKS.md).
+- Late replies of a request that was sent more than once no longer use up the waiting time of
+  the next request (a write could be sent again early because of them): all of them are
+  dropped before a request is sent, and one that still arrives is skipped.
+- The idle "link lost" message now says which request was unanswered and after how many sends.
+  The diagnostic bundle has the main link's counters and its last unanswered requests (`link`
+  in `controller.json`), and `audit.log` gets a `link_quality` line (at most once a minute)
+  when packets were lost, so a link that loses packets shows before it faults.
 - A Frame, dry run or cut that ran to its end on the real card ended in "card alarm during
   the job: FIFO starvation (9005)" with the head at the end of the path. Every job now ends
   with the end marker the original sends as the last item of every program (FIFO op 3001);

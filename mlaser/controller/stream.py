@@ -56,7 +56,8 @@ from typing import Any, Callable, Optional
 
 from .. import _gcsafe
 from ..protocol import frames as F
-from .client import ControllerError, FifoStreamer, MotionController, StreamStats, TransportConfig
+from .client import (ControllerError, FifoStreamer, MotionController, StreamStats, TransportConfig,
+                     link_lost_detail, read_retry_ms)
 from .clock import SYSTEM as _SYSTEM_CLOCK
 
 FAULT_CODE = 9200
@@ -666,32 +667,6 @@ STREAM_PROTO = 3
 LINK_REPORT_FRAMES = 32
 
 
-def link_lost_detail(pending: Optional[tuple], now: float, last_sent: float, late_s: float = 0.0) -> str:
-    """What the streaming child's link watch found when the card had been silent for the link
-    deadline: the request that was waiting for its reply (``MotionController.pending``), or that
-    none was (the child itself sent nothing: a held-up process, not a lost datagram), and how
-    late the watch ran (``late_s``: its own 20 ms tick came that much late).  For the fault
-    text; the deadline and the fault are the same either way."""
-    if pending is None:
-        why = "no request was waiting for a reply"
-        if last_sent:
-            why += f", the last one went out {(now - last_sent) * 1000:.0f} ms ago"
-    else:
-        func, addr, t0, sends = pending
-        if func == F.FUNC_READ:
-            what = f"read of register {addr}"
-        elif func == F.FUNC_WRITE:
-            what = "FIFO data write" if addr == F.REG_FIFO_DATA else f"write to register {addr}"
-        else:
-            what = f"request 0x{int(func):02x}"
-        why = f"{what} sent {(now - t0) * 1000:.0f} ms ago is unanswered"
-        if sends > 1:
-            why += f" after {sends} sends"
-    if late_s >= 0.05:
-        why += f"; the link watch ran {late_s * 1000:.0f} ms late"
-    return why
-
-
 def _startup_delay() -> None:
     """Tests only: ``MLASER_TEST_STREAM_START_DELAY_S`` seconds of extra start-up in the streaming
     child (a loaded PC spawning a new interpreter), before it opens its sockets."""
@@ -749,7 +724,7 @@ def _child_main(cfg: dict, position_ppm: float, wj: WireJob, kw: dict, cmd_q, ev
     # (the vendor's 500 ms would be past it: one lost datagram, request or reply, latched "link
     # lost").  Reads only: a read changes nothing on the card and the original re-sends it too.
     # A write waits as before, and the link deadline itself is unchanged.
-    rr = policy.get("read_retry_ms", max(10.0, link_deadline * 1000.0 / 3.0))
+    rr = policy.get("read_retry_ms", read_retry_ms(link_deadline * 1000.0))
     mc.read_timeout_ms = float(rr) if rr else None
     hcfg = TransportConfig(**{**cfg, "timeout_ms": int(policy.get("halt_timeout_ms", 40)),
                               "fifo_time_ms": 2 * int(policy.get("halt_timeout_ms", 40)), "max_recv": 1})
@@ -845,6 +820,8 @@ def _child_main(cfg: dict, position_ppm: float, wj: WireJob, kw: dict, cmd_q, ev
             fault.update(kind=kind, why=why)
             flags["halted"].value = 1
             cancel.set()
+            if kind == "link_lost":
+                mc.link_lost = True             # a read that is being asked again gives up too
             # tell the parent first: the halt may take a while
             put(("fault", kind, why, link_report(LINK_REPORT_FRAMES) if kind == "link_lost" else None))
             res = run_halt(hmc, halt, f"streaming child: {why}", channel="child")
