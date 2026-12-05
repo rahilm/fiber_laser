@@ -181,7 +181,9 @@ secrets are set.
   (`NOTARY_KEY_ID`, `NOTARY_ISSUER_ID`, `NOTARY_KEY_P8_BASE64`) or `APPLE_ID`, `APPLE_TEAM_ID`
   and `APPLE_APP_PASSWORD`.
 
-Without a Developer ID the macOS bundle keeps PyInstaller's ad-hoc signature: Gatekeeper asks
+Without a Developer ID the macOS bundle has an ad-hoc signature (`build.py` signs it again
+after it added `LICENSES/`, which PyInstaller's own ad-hoc signature did not cover: macOS
+refused such a download as "damaged"; `--archive` verifies the unpacked archive): Gatekeeper asks
 on the first start of a browser download, and the Local Network permission (the card) may be
 asked again after an update, because an ad-hoc identity changes with every build (what users do:
 [README](../README.md#from-a-release), [RELEASE.md](../docs/dev/RELEASE.md#release-page)). A

@@ -485,6 +485,9 @@ always listed, with the reason. Machine-safety fixes are marked **Safety**.
 - Fixed a crash (segmentation fault during garbage collection) on Python 3.14.0-3.14.4, the
   system Python of Ubuntu 26.04: there mlaser runs garbage collection itself, without the
   interpreter's incremental collector.
+- macOS: a downloaded build is no longer refused as "damaged". The build added the licence
+  notices to `mlaser.app` after it was signed ad hoc, which broke the signature's seal; it is
+  now sealed again afterwards, and the packaging job verifies the unpacked archive.
 - Python 3.14.0-3.14.4: fixed an occasional crash of the window (segmentation fault in Qt's
   timer handling). The garbage collection that mlaser runs itself on those interpreters freed Qt
   objects on its own thread; it now runs on the main thread whenever Qt is loaded.

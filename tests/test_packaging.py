@@ -417,3 +417,37 @@ def test_strip_skips_wheel_vendored_libraries(tmp_path, monkeypatch):
     build.strip_linux(tmp_path)
     assert [p for p in stripped if ".libs" in p] == []
     assert any(p.endswith("_emitter.so") for p in stripped)
+
+
+def test_macos_signature_helpers(tmp_path, monkeypatch):
+    """macOS: the build seals the .app again after it added the notices (PyInstaller's ad hoc
+    signature no longer covered them: a downloaded build was refused as "damaged"), and a
+    signature that does not verify fails the build and shows in the summary."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("pkg_build_sign", ROOT / "packaging" / "build.py")
+    build = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(build)
+    calls: list[list[str]] = []
+
+    class Done:
+        def __init__(self, rc):
+            self.returncode, self.stdout, self.stderr = rc, "", "a sealed resource is missing or invalid"
+
+    def run(cmd, **kw):
+        calls.append([str(c) for c in cmd])
+        return Done(1 if cmd[:2] == ["codesign", "--verify"] else 0)
+
+    monkeypatch.setattr(build.subprocess, "run", run)
+    app = tmp_path / "mlaser.app"
+    build.adhoc_sign(app)
+    assert calls[-1] == ["codesign", "--force", "--deep", "--sign", "-", str(app)]
+    got = build.codesign_verify(app)
+    assert calls[-1][:4] == ["codesign", "--verify", "--deep", "--strict"] and calls[-1][-1] == str(app)
+    assert got == {"valid": False, "detail": "a sealed resource is missing or invalid"}
+    arc = tmp_path / "mlaser.tar.gz"
+    got = build.verify_archive(arc, "mlaser.app", tmp_path)
+    assert calls[-2][:2] == ["tar", "-xzf"] and calls[-1][-1] == str(tmp_path / "archive-check" / "mlaser.app")
+    assert not got["valid"] and not (tmp_path / "archive-check").exists()
+    text = build.summary_markdown({"os": "macos", "size": {"total_bytes": 1}, "signature": {"valid": True},
+                                   "archive_signature": got})
+    assert "| signature | valid |" in text and "| signature (unpacked archive) | NOT VALID |" in text

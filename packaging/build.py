@@ -14,6 +14,11 @@ Steps:
 6. ``--archive``: ``<out>/mlaser-<version>-<os>-<arch>.zip|tar.gz`` (keeps symlinks and
    executable bits, unlike uploading the folder).
 
+macOS: PyInstaller signs the .app ad hoc, and step 2 then adds files to it, which breaks the
+signature's seal: a downloaded build was refused as "damaged" instead of asked about (Open
+Anyway).  The build signs the .app ad hoc again after step 2, and ``--archive`` unpacks the
+archive and fails when the signature of the unpacked .app does not verify.
+
 Signing is separate (packaging/sign_windows.ps1, packaging/sign_macos.sh) and must run before
 ``--archive`` if you sign locally; CI does: build -> sign -> smoke -> archive.
 """
@@ -212,6 +217,32 @@ def smoke(lay: dict, out: Path, seconds: float = 5.0) -> list[dict]:
     return results
 
 
+def codesign_verify(app: Path) -> dict:
+    """macOS: does the signature of the .app verify, seal included (what Gatekeeper checks on a
+    downloaded app before it asks; a broken seal is reported as "damaged")."""
+    p = subprocess.run(["codesign", "--verify", "--deep", "--strict", "--verbose=2", str(app)],
+                       capture_output=True, text=True)
+    return {"valid": p.returncode == 0, "detail": (p.stdout + p.stderr).strip()[-2000:]}
+
+
+def adhoc_sign(app: Path) -> None:
+    """macOS: sign the .app ad hoc again (as PyInstaller did before the notices were added).
+    packaging/sign_macos.sh replaces it with a Developer ID signature when one is configured."""
+    subprocess.run(["codesign", "--force", "--deep", "--sign", "-", str(app)], check=True)
+
+
+def verify_archive(arc: Path, app_name: str, out: Path) -> dict:
+    """macOS: unpack the archive as a user would and verify the signature of that .app."""
+    tmp = out / "archive-check"
+    shutil.rmtree(tmp, ignore_errors=True)
+    tmp.mkdir(parents=True)
+    try:
+        subprocess.run(["tar", "-xzf", str(arc), "-C", str(tmp)], check=True)
+        return codesign_verify(tmp / app_name)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def archive(lay: dict, out: Path) -> Path:
     version = cfg.version(ROOT)
     arch = platform.machine().lower() or "unknown"
@@ -270,6 +301,16 @@ def main(argv: Optional[list[str]] = None) -> int:
                                   modules=modules)
         print(f"licences: {len(names)} distributions -> {lay['licenses']}")
 
+    signature: Optional[dict] = None
+    if sys.platform == "darwin" and lay["app"] is not None:
+        if not a.skip_build:
+            # the notices were added after PyInstaller's ad hoc signature: seal the .app again
+            before = codesign_verify(lay["app"])
+            adhoc_sign(lay["app"])
+            print(f"signature: ad hoc again (valid before: {before['valid']})")
+        signature = codesign_verify(lay["app"])
+        print(f"signature: {'valid' if signature['valid'] else 'NOT VALID'}\n{signature['detail']}")
+
     problems = lgpl_check(lay)
     for p in problems:
         print("LGPL CHECK:", p, file=sys.stderr)
@@ -301,6 +342,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         info["linux_problems"] = linux_problems
     info["files"] = sum(1 for f in (lay["app"] or lay["folder"]).rglob("*") if not f.is_dir())
     rc = 1 if problems or linux_problems else 0
+    if signature is not None:
+        info["signature"] = signature
+        if not signature["valid"]:
+            rc = 1
     if a.smoke:
         info["smoke"] = smoke(lay, out)
         if any(r["rc"] != 0 for r in info["smoke"][:2]):   # the self-test may fail offline
@@ -310,6 +355,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         info["archive"] = str(arc)
         info["archive_bytes"] = arc.stat().st_size
         print(f"archive: {arc}  {arc.stat().st_size / 1e6:.1f} MB")
+        if sys.platform == "darwin" and lay["app"] is not None:
+            # after the smoke test, and through the archive: what a user unpacks
+            info["archive_signature"] = unpacked = verify_archive(arc, lay["app"].name, out)
+            print(f"signature of the unpacked archive: {'valid' if unpacked['valid'] else 'NOT VALID'}"
+                  f"\n{unpacked['detail']}")
+            if not unpacked["valid"]:
+                rc = 1
     if a.skip_build and (out / "build-info.json").is_file():
         prev = json.loads((out / "build-info.json").read_text(encoding="utf-8"))
         info["build_seconds"] = prev.get("build_seconds", info["build_seconds"])
@@ -331,6 +383,9 @@ def summary_markdown(info: dict) -> str:
     if "symbol_floor" in info:
         rows.append(("symbol floor", ", ".join(f"{k} {v['version']}" for k, v in info["symbol_floor"].items())))
         rows.append(("host libraries", ", ".join(info.get("host_libs") or []) or "none"))
+    for key, label in (("signature", "signature"), ("archive_signature", "signature (unpacked archive)")):
+        if key in info:
+            rows.append((label, "valid" if info[key]["valid"] else "NOT VALID"))
     out = [f"### mlaser bundle ({info['os']})", "", "| | |", "|---|---|"]
     out += [f"| {k} | {v} |" for k, v in rows]
     for r in info.get("smoke", []):
