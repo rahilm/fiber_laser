@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import collections
 import json
+import time
 
 import pytest
 
@@ -142,7 +143,11 @@ def test_one_lost_read_reply_does_not_end_the_job(make_ctl):
     rep = ctl.stream_link_reports[-1]
     assert rep.get("fault") is None and rep["timeouts"] >= 1 and rep["resends"] >= 1
     assert rep["read_retry_ms"] == pytest.approx(50.0) and rep["link_deadline_ms"] == pytest.approx(150.0)
-    assert rep["worst_reply_ms"] >= 50.0
+    # the lost reply cost one retry period, as far as the clock that measures it can tell: its
+    # step is 15.6 ms on Windows with Python 3.12, where a 50 ms wait can read as 46 ms
+    # (CI: "assert 46.0 >= 50.0").  Elsewhere the step is far below a millisecond
+    step_ms = time.get_clock_info("monotonic").resolution * 1000.0
+    assert rep["worst_reply_ms"] >= 50.0 - step_ms
 
 
 @pytest.mark.flaky(reruns=1)
