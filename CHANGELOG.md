@@ -518,6 +518,17 @@ always listed, with the reason. Machine-safety fixes are marked **Safety**.
   at every window width, and lose its labels and go into two rows for it (seen on Windows; a
   Qt layout defect that leaves the button visible). The button is hidden again and the tool
   bar keeps its labels.
+- **Safety**: on the real card a Frame run stopped with "link lost: no reply from the card
+  for 170 ms" although the card answered again at once. While a job streams, one lost network
+  packet was enough: a request waited 500 ms for its reply before it was sent again, longer
+  than the 150 ms link deadline. A status read whose reply does not come is now sent again
+  after a third of the deadline (50 ms). Only reads are sent again early; writes wait as
+  before, and the deadline is unchanged, so a card that stays silent still stops the job at
+  150 ms.
+- The "link lost" message of a job now says which request was unanswered and for how long, or
+  that none was waiting (the PC itself was held up). The link's counters for every job
+  (time-outs, repeated requests, longest wait) go to `audit.log` as `stream_link` and into the
+  diagnostic bundle, with the last requests before a fault.
 
 ## [0.1.0rc1]
 

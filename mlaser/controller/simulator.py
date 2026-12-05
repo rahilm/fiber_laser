@@ -16,7 +16,8 @@ Two behaviour modes and a fault-injection API (docs/SAFETY.md §9):
   duty-0 step, a FIFO start is accepted while an alarm is latched (``accept_start_in_alarm``);
 * :class:`SimFaults` (``sim.faults``, :meth:`CardSimulator.inject`): link down (requests never
   arrive), request / reply loss (probabilities), reply latency and jitter, duplicated writes,
-  the loss of the next FIFO frames' replies (``fifo_reply_loss``);
+  the loss of the next FIFO frames' or register reads' replies (``fifo_reply_loss``,
+  ``read_reply_loss``);
 * ``duplicate_fifo``: what the card does with a FIFO frame whose sequence number it has just
   received (the client re-sends a frame whose reply was lost).  UNKNOWN on the real card; one of
   :data:`DUP_FIFO_MODELS`, default ``"accept-twice"`` (docs/dev/BENCH_CHECKS.md).
@@ -151,13 +152,16 @@ class SimFaults:
     #: the replies of the next n FIFO data writes (reg 102) are lost; the card executes them, so
     #: the client re-sends the frame (a deterministic reply loss, counts down)
     fifo_reply_loss: int = 0
+    #: the replies of the next n register reads are lost (one datagram lost on the way back)
+    read_reply_loss: int = 0
     seed: int = 1
     dropped: int = 0                 # counters
     lost_replies: int = 0
 
     def active(self) -> bool:
         return bool(self.link_down or self.request_loss or self.reply_loss or self.latency_ms
-                    or self.jitter_ms or self.duplicate_writes or self.fifo_reply_loss)
+                    or self.jitter_ms or self.duplicate_writes or self.fifo_reply_loss
+                    or self.read_reply_loss)
 
 
 @dataclass
@@ -435,6 +439,10 @@ class CardSimulator:
         resp = self._handle(req)
         if fl.fifo_reply_loss > 0 and req.func == F.FUNC_WRITE and req.addr == F.REG_FIFO_DATA:
             fl.fifo_reply_loss -= 1
+            fl.lost_replies += 1
+            return None
+        if fl.read_reply_loss > 0 and req.func == F.FUNC_READ:
+            fl.read_reply_loss -= 1
             fl.lost_replies += 1
             return None
         if fl.reply_loss and self._rng.random() < fl.reply_loss:

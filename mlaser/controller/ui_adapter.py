@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from collections import deque
 from typing import Optional
 
 from ..machine.api import ControllerFacade, MachineState
@@ -115,6 +116,8 @@ class UiController(ConnectionPart, MotionPart, IOPart, JobRunnerPart, StartGateP
         self._require_homed = bool(require_homed)
         self._child_parent_timeout_s = 0.3                 # streaming child: parent heartbeat
         self._child_stall_s = 0.5                          # parent: child silent -> fault
+        # the streaming child's link reports of the last jobs (diagnostic bundle; _stream_link)
+        self.stream_link_reports: deque = deque(maxlen=8)
         self._interlocks = InterlockMonitor(interlocks)
         self._sup = SafetySupervisor(self.fsm, halt_timeout_ms=halt_timeout_ms,
                                     link_deadline_ms=link_deadline_ms,

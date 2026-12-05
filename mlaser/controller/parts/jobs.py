@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from typing import Any, Callable, Optional
 
 from ...machine import events as EV
@@ -250,6 +251,7 @@ class JobRunnerPart(PartBase):
             ps = S.ProcessStreamer(self.cfg, self.position_ppm, policy=policy, stall_s=self.child_stall_s, **kw)
             ps.on_status = self._stream_status
             ps.on_alive = self._child_alive
+            ps.on_link = self._stream_link
             ps.on_fault = lambda kind, why: self.raise_fault(f"streaming child: {kind}: {why}"
                                                              if kind != "link_lost" else f"link lost: {why}")
             return ps
@@ -262,6 +264,16 @@ class JobRunnerPart(PartBase):
 
     def _child_alive(self) -> None:
         self._sup.child_seen = self.clock.monotonic()
+
+    def _stream_link(self, rep: dict) -> None:
+        """The streaming child's link report (with a "link lost" and at the end of every job):
+        kept for the diagnostic bundle, and its counters written to the audit log (a warning
+        when a reply was late enough for a time-out, or the link was lost)."""
+        rep = {"t": time.time(), **rep}
+        self.stream_link_reports.append(rep)
+        bad = bool(rep.get("fault") or rep.get("timeouts") or rep.get("resends"))
+        audit("stream_link", logging.WARNING if bad else logging.INFO,
+              **{k: v for k, v in rep.items() if k not in ("t", "frames")})
 
     def _use_process(self) -> bool:
         if self.cfg.transport == "memory":

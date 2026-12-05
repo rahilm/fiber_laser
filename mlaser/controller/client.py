@@ -427,6 +427,20 @@ class MotionController:
         # outcome).  Bounded; appended after the exchange ended (never before a frame goes
         # out); deque.append is atomic and cannot block (tests/test_frame_ring.py measures it)
         self.recent: deque = deque(maxlen=FRAME_RING)
+        # the request now waiting for its reply, for a link watch that has to say what was
+        # outstanding: (func, addr, time.monotonic() of its first send, sends so far), None
+        # between requests.  One tuple assignment per send; read from other threads
+        self.pending: Optional[tuple] = None
+        # link quality counters (the streaming child's report, diagnostics only): receive
+        # timeouts, re-sends, stale replies skipped, and the longest wait for a good reply
+        self.timeouts = 0
+        self.resends = 0
+        self.stale = 0
+        self.worst_reply_s = 0.0
+        # per-try receive timeout of register reads (ms), None = the transport's timeout_ms.
+        # Set by the streaming child only: a read is idempotent (the original re-sends it too,
+        # after 500 ms), so one lost datagram costs a short wait instead of the link deadline
+        self.read_timeout_ms: Optional[float] = None
 
     @property
     def guard(self):
@@ -551,61 +565,76 @@ class MotionController:
             if self.link_lost:
                 sends = recvs = 1
             tmo = self._timeout_ms / 1000
+            if self.read_timeout_ms is not None and req.func == F.FUNC_READ:
+                tmo = min(tmo, self.read_timeout_ms / 1000)
             last = F.ERR_TIMEOUT
             rg = self.resend_guard
             again = rg(req) if rg is not None else None
             clock = self.clock
+            t_first = 0.0
             self._drain()
-            for s_try in range(sends):
-                if s_try and again is not None:
+            try:
+                for s_try in range(sends):
+                    if s_try and again is not None:
+                        try:
+                            again()        # a halt since the first send: this request never again
+                        except Exception as e:
+                            self.recent.append((time.time(), req.func, req.addr, frame, None, f"not re-sent: {e}"))
+                            raise
+                    self.last_sent = clock.monotonic()
+                    if s_try:
+                        self.resends += 1
+                    else:
+                        t_first = self.last_sent
+                    self.pending = (req.func, req.addr, t_first, s_try + 1)
                     try:
-                        again()        # a halt since the first send: this request never again
-                    except Exception as e:
-                        self.recent.append((time.time(), req.func, req.addr, frame, None, f"not re-sent: {e}"))
-                        raise
-                self.last_sent = clock.monotonic()
-                try:
-                    self._send(frame)
-                except OSError as e:
-                    # the card's link is down (macOS: EHOSTDOWN / ENETUNREACH at once when the
-                    # card loses power, e.g. an e-stop): a "no reply" like a timeout, after the
-                    # usual pause, never an unexpected exception or a tight retry loop (#5)
-                    last = F.ERR_HOST_UNREACHABLE
-                    log.debug("MC-SendErr %s Try-Times(S):%d", e, s_try + 1)
-                    clock.sleep(max(self.cfg.send_interval_ms, 10) / 1000)
-                    continue
-                for r_try in range(recvs):
-                    try:
-                        data = self._recv(tmo)
-                    except OSError as e:        # ICMP unreachable reported on the receive
+                        self._send(frame)
+                    except OSError as e:
+                        # the card's link is down (macOS: EHOSTDOWN / ENETUNREACH at once when the
+                        # card loses power, e.g. an e-stop): a "no reply" like a timeout, after the
+                        # usual pause, never an unexpected exception or a tight retry loop (#5)
                         last = F.ERR_HOST_UNREACHABLE
-                        log.debug("MC-RecvErr %s Try-Times(R/S):%d/%d", e, r_try + 1, s_try + 1)
-                        break
-                    if data is None:
-                        last = F.ERR_TIMEOUT
-                        log.debug("MC-RecvErr_selectFunc ErrCode:10060 Try-Times(R/S):%d/%d",
-                                  r_try + 1, s_try + 1)
-                        if s_try == 0 and r_try == 0:
-                            break          # first timeout -> resend at once (FUN_1001d6d0)
+                        log.debug("MC-SendErr %s Try-Times(S):%d", e, s_try + 1)
+                        clock.sleep(max(self.cfg.send_interval_ms, 10) / 1000)
                         continue
-                    try:
-                        resp = F.decode_response(data, req.tid)
-                    except F.FrameError as e:
-                        last = F.ERR_DECODE_BASE + e.code
-                        if e.code == 4:
-                            continue       # stale reply: keep listening
-                        self.recent.append((time.time(), req.func, req.addr, frame, data, f"error {last}"))
-                        raise ControllerError("DecodeRecvData", last) from e
-                    rc = F.check_reply(req, resp)
-                    if rc == F.ERR_OK:
-                        self.last_ok = clock.monotonic()
-                        self.recent.append((time.time(), req.func, req.addr, frame, data, "ok"))
-                        return resp
-                    self.recent.append((time.time(), req.func, req.addr, frame, data, f"error {rc}"))
-                    raise ControllerError("RecvDataErr", rc)
-                clock.sleep(self.cfg.send_interval_ms / 1000)
-            self.recent.append((time.time(), req.func, req.addr, frame, None, f"no reply {last}"))
-            raise ControllerError("no reply", last)
+                    for r_try in range(recvs):
+                        try:
+                            data = self._recv(tmo)
+                        except OSError as e:        # ICMP unreachable reported on the receive
+                            last = F.ERR_HOST_UNREACHABLE
+                            log.debug("MC-RecvErr %s Try-Times(R/S):%d/%d", e, r_try + 1, s_try + 1)
+                            break
+                        if data is None:
+                            last = F.ERR_TIMEOUT
+                            self.timeouts += 1
+                            log.debug("MC-RecvErr_selectFunc ErrCode:10060 Try-Times(R/S):%d/%d",
+                                      r_try + 1, s_try + 1)
+                            if s_try == 0 and r_try == 0:
+                                break          # first timeout -> resend at once (FUN_1001d6d0)
+                            continue
+                        try:
+                            resp = F.decode_response(data, req.tid)
+                        except F.FrameError as e:
+                            last = F.ERR_DECODE_BASE + e.code
+                            if e.code == 4:
+                                self.stale += 1
+                                continue       # stale reply: keep listening
+                            self.recent.append((time.time(), req.func, req.addr, frame, data, f"error {last}"))
+                            raise ControllerError("DecodeRecvData", last) from e
+                        rc = F.check_reply(req, resp)
+                        if rc == F.ERR_OK:
+                            self.last_ok = now = clock.monotonic()
+                            if now - t_first > self.worst_reply_s:
+                                self.worst_reply_s = now - t_first
+                            self.recent.append((time.time(), req.func, req.addr, frame, data, "ok"))
+                            return resp
+                        self.recent.append((time.time(), req.func, req.addr, frame, data, f"error {rc}"))
+                        raise ControllerError("RecvDataErr", rc)
+                    clock.sleep(self.cfg.send_interval_ms / 1000)
+                self.recent.append((time.time(), req.func, req.addr, frame, None, f"no reply {last}"))
+                raise ControllerError("no reply", last)
+            finally:
+                self.pending = None
 
     def read_regs(self, addr: int, count: int) -> list[int]:
         """Function 0x30: read ``count`` 32-bit registers."""

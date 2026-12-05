@@ -410,6 +410,20 @@ deadline applies, while the status poller still talks to the card (`JobStreamer.
 before, that preparation ran inside the 150 ms and latched a spurious "link lost" at the start of
 long jobs on slow hosts.
 
+One lost datagram is not a lost link. The streaming child sends a register read again when its
+reply has not come after a third of the link deadline (50 ms at 150 ms; the transport's 500 ms
+would be past the deadline, so a single lost status reply latched "link lost": bring-up on the
+real card, 2026-12-05). Reads only: a read changes nothing on the card, and the original
+re-sends it too. A write waits as before (what the card does with a FIFO frame it receives
+twice is not known, docs/dev/BENCH_CHECKS.md), and the deadline is unchanged: two losses in a
+row, or a card that is silent, fault at 150 ms as before.
+
+The "link lost" text of the streaming child says what it was waiting for ("read of register
+1000 sent 159 ms ago is unanswered", or that no request was waiting: the process itself was
+held up), and the child reports its link counters (time-outs, re-sends, the longest wait for a
+reply) with the fault and at the end of every job: `stream_link` in the audit log and in the
+diagnostic bundle's `controller.json`, with the child's last requests at a fault.
+
 ## 8. Interlocks, jog, Stop
 
 * Interlocks (`InterlockConfig`, values `safety.*`): follower status word 1 non-zero (on-board

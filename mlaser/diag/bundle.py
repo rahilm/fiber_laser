@@ -410,6 +410,12 @@ def controller_snapshot(ctl: Any) -> dict:
         }
         rf = getattr(sup, "recent_frames", None)
         out["frames"] = frame_records(rf()) if callable(rf) else []
+    # the streaming process's link reports (its own counters and, at a link fault, what was
+    # outstanding and its newest requests: the parent's frame ring has nothing of a job)
+    out["stream_link"] = [{**_jsonable({k: v for k, v in r.items() if k not in ("t", "frames")}),
+                           "t": _iso(r["t"]) if r.get("t") else None,
+                           **({"frames": frame_records(r["frames"])} if "frames" in r else {})}
+                          for r in list(g("stream_link_reports") or []) if isinstance(r, dict)]
     alarms = g("active_alarms") or []
     out["active_alarms"] = [{"code": getattr(a, "code", None), "kind": getattr(a, "kind", None),
                              "text": _safe(lambda a=a: a.text(None)) if callable(getattr(a, "text", None))

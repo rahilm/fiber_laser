@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     import threading
     from abc import abstractmethod
+    from collections import deque
     from typing import Any, Callable, Optional, Union
 
     from ...machine.api import ControllerFacade, MachineState
@@ -56,6 +57,7 @@ if TYPE_CHECKING:
         _jog_deadman_s: Optional[float]
         _child_parent_timeout_s: float
         _child_stall_s: float
+        stream_link_reports: deque
         _card_deadline_ms: float
         _interlocks: InterlockMonitor
 

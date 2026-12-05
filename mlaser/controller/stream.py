@@ -660,7 +660,36 @@ def _child_guard(policy: dict, flags: dict):
 #: Raise it on any change of the event tuples or of the policy's meaning.
 #: 2: the job's packed wire comes through shared memory (``WireJob.share`` / ``attach``); the
 #: ``hello`` reports a failed attach (``ok`` False, ``kind`` "handoff").
-STREAM_PROTO = 2
+STREAM_PROTO = 3
+
+#: requests of the streaming child's frame ring sent along with a link fault (the newest)
+LINK_REPORT_FRAMES = 32
+
+
+def link_lost_detail(pending: Optional[tuple], now: float, last_sent: float, late_s: float = 0.0) -> str:
+    """What the streaming child's link watch found when the card had been silent for the link
+    deadline: the request that was waiting for its reply (``MotionController.pending``), or that
+    none was (the child itself sent nothing: a held-up process, not a lost datagram), and how
+    late the watch ran (``late_s``: its own 20 ms tick came that much late).  For the fault
+    text; the deadline and the fault are the same either way."""
+    if pending is None:
+        why = "no request was waiting for a reply"
+        if last_sent:
+            why += f", the last one went out {(now - last_sent) * 1000:.0f} ms ago"
+    else:
+        func, addr, t0, sends = pending
+        if func == F.FUNC_READ:
+            what = f"read of register {addr}"
+        elif func == F.FUNC_WRITE:
+            what = "FIFO data write" if addr == F.REG_FIFO_DATA else f"write to register {addr}"
+        else:
+            what = f"request 0x{int(func):02x}"
+        why = f"{what} sent {(now - t0) * 1000:.0f} ms ago is unanswered"
+        if sends > 1:
+            why += f" after {sends} sends"
+    if late_s >= 0.05:
+        why += f"; the link watch ran {late_s * 1000:.0f} ms late"
+    return why
 
 
 def _startup_delay() -> None:
@@ -716,6 +745,12 @@ def _child_main(cfg: dict, position_ppm: float, wj: WireJob, kw: dict, cmd_q, ev
     tcfg = TransportConfig(**cfg)
     mc = MotionController(config=tcfg, pulses_per_mm=position_ppm)
     mc.guard = _child_guard(policy, flags)
+    # A register read whose reply does not come is sent again after a third of the link deadline
+    # (the vendor's 500 ms would be past it: one lost datagram, request or reply, latched "link
+    # lost").  Reads only: a read changes nothing on the card and the original re-sends it too.
+    # A write waits as before, and the link deadline itself is unchanged.
+    rr = policy.get("read_retry_ms", max(10.0, link_deadline * 1000.0 / 3.0))
+    mc.read_timeout_ms = float(rr) if rr else None
     hcfg = TransportConfig(**{**cfg, "timeout_ms": int(policy.get("halt_timeout_ms", 40)),
                               "fifo_time_ms": 2 * int(policy.get("halt_timeout_ms", 40)), "max_recv": 1})
     hmc = MotionController(config=hcfg, pulses_per_mm=position_ppm)
@@ -771,6 +806,38 @@ def _child_main(cfg: dict, position_ppm: float, wj: WireJob, kw: dict, cmd_q, ev
     closed = [False]
     orphan_halt_s = float(policy.get("orphan_halt_s", 3.0))
 
+    watch = {"late": 0.0, "gap": 0.0}       # worst: lateness of a watchdog tick, reply age seen (s)
+
+    def link_report(frames: int = 0) -> Optional[dict]:
+        """The link as this process saw it (diagnostics only; reads counters, sends nothing):
+        with ``frames``, also what was outstanding and the newest requests of the ring."""
+        try:
+            now = time.monotonic()
+            d: dict = {"requests": mc.requests, "timeouts": mc.timeouts, "resends": mc.resends,
+                       "stale": mc.stale, "worst_reply_ms": round(mc.worst_reply_s * 1000, 1),
+                       "worst_gap_ms": round(watch["gap"] * 1000, 1),
+                       "worst_watch_late_ms": round(watch["late"] * 1000, 1),
+                       "link_deadline_ms": link_deadline * 1000, "read_retry_ms": mc.read_timeout_ms,
+                       "timeout_ms": tcfg.timeout_ms}
+            if frames:
+                pn = mc.pending
+                d["pending"] = None if pn is None else {"func": int(pn[0]), "addr": int(pn[1]),
+                                                        "ms": round((now - pn[2]) * 1000, 1), "sends": pn[3]}
+                d["since_reply_ms"] = round((now - mc.last_ok) * 1000, 1) if mc.last_ok else None
+                d["since_sent_ms"] = round((now - mc.last_sent) * 1000, 1) if mc.last_sent else None
+                ring: list = []
+                for _ in range(5):              # a copy taken while the job thread appends
+                    try:
+                        ring = list(mc.recent)
+                        break
+                    except RuntimeError:
+                        ring = []
+                d["frames"] = [("stream", t, fn, ad, (tx or b"")[:256], None if rx is None else rx[:256], out)
+                               for t, fn, ad, tx, rx, out in ring[-frames:]]
+            return d
+        except Exception:  # noqa: BLE001 - a report never stands in the way of a halt
+            return None
+
     def self_halt(kind: str, why: str) -> None:
         with halt_lock:
             if fault or closed[0]:
@@ -778,7 +845,8 @@ def _child_main(cfg: dict, position_ppm: float, wj: WireJob, kw: dict, cmd_q, ev
             fault.update(kind=kind, why=why)
             flags["halted"].value = 1
             cancel.set()
-            put(("fault", kind, why))           # tell the parent first: the halt may take a while
+            # tell the parent first: the halt may take a while
+            put(("fault", kind, why, link_report(LINK_REPORT_FRAMES) if kind == "link_lost" else None))
             res = run_halt(hmc, halt, f"streaming child: {why}", channel="child")
             t_end = time.monotonic() + orphan_halt_s
             while kind == "parent_lost" and not res.ok and time.monotonic() < t_end:
@@ -813,7 +881,8 @@ def _child_main(cfg: dict, position_ppm: float, wj: WireJob, kw: dict, cmd_q, ev
             cls = classify_request(req, int(policy.get("guarded", 0)))
             age = time.monotonic() - mc.last_ok
             if cls & (Cmd.MOTION | Cmd.EMISSION) and mc.last_ok and age >= resend_limit:
-                why = f"no reply from the card for {age * 1000:.0f} ms"
+                why = (f"no reply from the card for {age * 1000:.0f} ms "
+                       f"({link_lost_detail(mc.pending, time.monotonic(), mc.last_sent)})")
                 self_halt("link_lost", why)
                 raise CommandRefused(f"not sent again: {why}", cls)
         return again
@@ -821,9 +890,12 @@ def _child_main(cfg: dict, position_ppm: float, wj: WireJob, kw: dict, cmd_q, ev
 
     def watchdog() -> None:
         hb, hb_t = flags["hb"].value, time.monotonic()
+        tick = hb_t
         while not cancel.is_set():
             time.sleep(0.02)
             now = time.monotonic()
+            late, tick = max(0.0, now - tick - 0.02), now
+            watch["late"] = max(watch["late"], late)
             try:
                 pp = os.getppid()
             except Exception:  # noqa: BLE001
@@ -837,8 +909,11 @@ def _child_main(cfg: dict, position_ppm: float, wj: WireJob, kw: dict, cmd_q, ev
             elif now - hb_t > parent_timeout:
                 self_halt("parent_lost", f"no heartbeat from the parent for {(now - hb_t) * 1000:.0f} ms")
                 return
-            if started[0] and mc.last_ok and now - mc.last_ok > link_deadline:
-                self_halt("link_lost", f"no reply from the card for {(now - mc.last_ok) * 1000:.0f} ms")
+            age = now - mc.last_ok if started[0] and mc.last_ok else 0.0
+            watch["gap"] = max(watch["gap"], age)
+            if age > link_deadline:
+                self_halt("link_lost", f"no reply from the card for {age * 1000:.0f} ms "
+                                       f"({link_lost_detail(mc.pending, now, mc.last_sent, late)})")
                 return
 
     def on_status(st) -> None:
@@ -889,6 +964,7 @@ def _child_main(cfg: dict, position_ppm: float, wj: WireJob, kw: dict, cmd_q, ev
         stats = js.run_job(wj, progress, cancel, lambda: bool(flags["hold"].value))
         b = asdict(js.buf)
         b.pop("samples", None)
+        put(("link", link_report()))        # how the link was, just before the job's last message
         if fault:
             put(("error", f"{fault['kind']}: {fault['why']}", FAULT_CODE, js.exec_index, fault["kind"]))
         else:
@@ -896,9 +972,11 @@ def _child_main(cfg: dict, position_ppm: float, wj: WireJob, kw: dict, cmd_q, ev
     except StreamFault as e:
         if not fault:
             self_halt(e.kind, e.detail)
+        put(("link", link_report()))
         put(("error", str(e), FAULT_CODE, js.exec_index, e.kind))
     except Exception as e:  # noqa: BLE001
         from .supervisor import CommandRefused
+        put(("link", link_report()))
         if isinstance(e, CommandRefused) and flags["cancel"].value and not fault:
             # the parent's cancel reached the guard between the streamer's cancel check and its
             # next FIFO write: that is the cancel, not an error (as the in-thread job worker treats
@@ -949,6 +1027,10 @@ class ProcessStreamer:
         self.on_status: Optional[Callable[..., None]] = None
         self.on_alive: Optional[Callable[[], None]] = None
         self.on_fault: Optional[Callable[[str, str], None]] = None
+        # the child's link report (dict; diagnostics): with every "link lost" (key "fault": what
+        # was outstanding, its newest requests) and at the end of every job (the counters)
+        self.on_link: Optional[Callable[[dict], None]] = None
+        self.link_report: Optional[dict] = None
 
     def _cfg_dict(self) -> dict:
         return {k: getattr(self.cfg, k) for k in TransportConfig.__dataclass_fields__}
@@ -975,6 +1057,14 @@ class ProcessStreamer:
 
     #: period of the parent heartbeat thread (the child halts after ``parent_timeout_s`` 0.3 s)
     HEARTBEAT_S = 0.02
+
+    def _link(self, rep: dict) -> None:
+        self.link_report = rep
+        if self.on_link is not None:
+            try:
+                self.on_link(rep)
+            except Exception:  # noqa: BLE001 - diagnostics never end a job
+                pass
 
     def _heartbeat(self, flags: dict, relay: list, stop: threading.Event, cancel: threading.Event,
                    hold: Callable[[], bool]) -> None:
@@ -1107,6 +1197,11 @@ class ProcessStreamer:
                 elif kind == "fault":
                     if self.on_fault is not None:
                         self.on_fault(ev[1], ev[2])
+                    if len(ev) > 3 and ev[3] is not None:
+                        self._link({**ev[3], "fault": {"kind": ev[1], "why": ev[2]}})
+                elif kind == "link":
+                    if ev[1] is not None:
+                        self._link(ev[1])
                 elif kind == "halted":
                     self.halted = ev[1:]
                 elif kind == "error":
@@ -1126,5 +1221,5 @@ class ProcessStreamer:
                     self.proc.terminate()
 
 
-__all__ = ["JobStreamer", "ProcessStreamer", "WireJob", "BufferStats", "StreamFault",
+__all__ = ["JobStreamer", "ProcessStreamer", "link_lost_detail", "WireJob", "BufferStats", "StreamFault",
            "wire_timing", "DEFAULT_MAX_BUFFER_MS", "FAULT_CODE", "STREAM_PROTO"]
