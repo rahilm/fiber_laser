@@ -193,14 +193,19 @@ def test_the_collector_thread_leaves_the_collection_to_the_main_thread_of_a_qt_p
     th.start()
     th.join()
     _pump(lambda: ran, 0.05)
-    assert ran == ([] if qt else [th])
+
+    def mine() -> list[threading.Thread]:
+        # the process's own collector thread (3.14: "mlaser-gc") looks too, and without Qt it
+        # collects itself: not this test's thread (CI, Python 3.14: [mlaser-gc, th])
+        return [t for t in ran if t.name != "mlaser-gc"]
+    assert mine() == ([] if qt else [th])
     monkeypatch.setattr(_gcsafe, "due", lambda: True)
     ran.clear()
     th = threading.Thread(target=_gcsafe.tick)
     th.start()
     th.join()
-    _pump(lambda: ran)
-    assert ran == [threading.main_thread() if qt else th]
+    _pump(mine)
+    assert mine() == [threading.main_thread() if qt else th]
 
 
 _QT_TIMERS = textwrap.dedent("""

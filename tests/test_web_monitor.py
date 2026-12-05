@@ -4,6 +4,7 @@ from __future__ import annotations
 import http.client
 import json
 import re
+import time
 
 import pytest
 
@@ -32,6 +33,12 @@ def _req(s, method, path, body=None):
         return r.status, dict(r.getheaders()), r.read()
     finally:
         c.close()
+        # the handler thread leaves a little after the client has its answer: a quick run of
+        # requests found four still counted and got the per-client cap's 503 (CI, Linux).  The
+        # caps have their own tests (test_web_hardening.py)
+        t_end = time.monotonic() + 5.0
+        while s.connections and time.monotonic() < t_end:
+            time.sleep(0.002)
 
 
 def test_token_required(server):
