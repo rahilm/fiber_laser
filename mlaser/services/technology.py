@@ -150,6 +150,18 @@ class TechKey:
         return (self.material, float(self.thickness_mm), self.gas, self.nozzle, int(self.power_w))
 
 
+def display_label(key: TechKey) -> str:
+    """:meth:`TechKey.label` for the user: the thickness in the display units, at their fine
+    resolution ("Mild steel 0.19 in · O2 · S1.5").  ``label()`` itself is data (always mm)."""
+    from mlaser.services import units
+
+    u = units.current()
+    if u.unit("small_length") == "mm":
+        return key.label()
+    p = f" · {key.power_w / 1000:g} kW" if key.power_w else ""
+    return f"{key.material} {u.fmt(float(key.thickness_mm), 'small_length', trim=True)} · {key.gas} · {key.nozzle}{p}"
+
+
 def _lead(d: Optional[dict], default: LeadParams) -> LeadParams:
     if not d:
         return copy.deepcopy(default)
@@ -445,6 +457,20 @@ def _suppress():
     return contextlib.suppress(OSError, sqlite3.Error)
 
 
+class KeyExists(ValueError):
+    """Another record of the library already has this key (material, thickness, gas, nozzle,
+    laser power): ``key`` and the ``tech_id`` of the record that has it."""
+
+    def __init__(self, key: TechKey, tech_id: int) -> None:
+        super().__init__(f"the library already has a technology {key.label()}")
+        self.key, self.tech_id = key, tech_id
+
+
+#: marks the nozzle column of a deleted record whose key another record took (:meth:
+#: `TechnologyStore._retire_key`); the record's own key stays in its versions
+_RETIRED = "\x1f"
+
+
 class TechnologyStore:
     """SQLite store of technology records with a version history (see the module docstring)."""
 
@@ -537,10 +563,26 @@ class TechnologyStore:
         return replace(t, id=tech_id, version=version)
 
     def get(self, tech_id: int, version: Optional[int] = None) -> Technology:
+        """Version ``version`` (default: the newest) of record ``tech_id``, deleted or not: a
+        layer that follows a deleted record keeps its values."""
         r = self.db.execute("SELECT head FROM tech WHERE id=?", (tech_id,)).fetchone()
         if r is None:
             raise KeyError(f"no technology {tech_id}")
         return self._load(tech_id, int(version if version is not None else r[0]))
+
+    def is_deleted(self, tech_id: Optional[int]) -> bool:
+        """Whether record ``tech_id`` was deleted (:meth:`delete`); False for an unknown id."""
+        if tech_id is None:
+            return False
+        r = self.db.execute("SELECT deleted FROM tech WHERE id=?", (int(tech_id),)).fetchone()
+        return bool(r is not None and r[0])
+
+    def deleted(self) -> list[Technology]:
+        """The deleted records (their newest versions), for :meth:`restore`."""
+        rows = self.db.execute("SELECT id, head FROM tech WHERE deleted=1 AND head>0 ORDER BY id").fetchall()
+        out = [self._load(int(r[0]), int(r[1])) for r in rows]
+        return sorted(out, key=lambda t: (t.key.material.lower(), t.key.thickness_mm, t.key.gas, t.key.nozzle,
+                                          t.key.power_w))
 
     def find(self, key: TechKey) -> Optional[Technology]:
         r = self.db.execute(
@@ -590,8 +632,16 @@ class TechnologyStore:
              strict: bool = True) -> Technology:
         """Store ``tech`` as a new version (validated).  The record is found by ``tech.id`` or,
         for a new record, by its key.  Saving unchanged content returns the current version.
-        ``factory`` marks the version as the factory reference (example set, import)."""
+        ``factory`` marks the version as the factory reference (example set, import).
+
+        A record with an id may come with another key than it has: it is renamed (the layers
+        that follow it keep following it; its older versions keep the key they were saved
+        with).  :class:`KeyExists` when another record of the library has that key."""
         t = tech.validated(strict)
+        if not str(t.key.material).strip():
+            raise ValueError("a technology needs a material name")
+        if not math.isfinite(float(t.key.thickness_mm)) or float(t.key.thickness_mm) < 0.0:
+            raise ValueError(f"thickness {t.key.thickness_mm!r} mm is not a sheet thickness")
         data = json.dumps(t.to_dict(), sort_keys=True)
         c = self.db
         tid = t.id
@@ -617,6 +667,12 @@ class TechnologyStore:
                 if old.content() == t.content() and old.key == t.key:
                     c.commit()
                     return old
+            other = c.execute("SELECT id, deleted FROM tech WHERE material=? AND thickness=? AND gas=? AND nozzle=?"
+                              " AND power_w=? AND id<>?", (*t.key.as_tuple(), tid)).fetchone()
+            if other is not None:
+                if not other[1]:
+                    raise KeyExists(t.key, int(other[0]))
+                self._retire_key(int(other[0]))      # a deleted record had this key
             c.execute("UPDATE tech SET material=?, thickness=?, gas=?, nozzle=?, power_w=? WHERE id=?",
                       (*t.key.as_tuple(), tid))
         v = head + 1
@@ -638,8 +694,34 @@ class TechnologyStore:
         return self.save(replace(old, id=tech_id, key=cur.key), f"revert to version {version}")
 
     def delete(self, tech_id: int) -> None:
+        """Take record ``tech_id`` out of the library.  Its versions stay in the database: a
+        layer that follows it keeps its values (:meth:`get`), and :meth:`restore` brings it
+        back."""
         self.db.execute("UPDATE tech SET deleted=1 WHERE id=?", (tech_id,))
         self.db.commit()
+
+    def restore(self, tech_id: int) -> Technology:
+        """Bring a deleted record back, as it was.  :class:`KeyExists` when a record of the
+        library has its key by now (rename one of them first)."""
+        c = self.db
+        cur = self.get(tech_id)
+        other = c.execute("SELECT id, deleted FROM tech WHERE material=? AND thickness=? AND gas=? AND nozzle=?"
+                          " AND power_w=? AND id<>?", (*cur.key.as_tuple(), tech_id)).fetchone()
+        if other is not None:
+            if not other[1]:
+                raise KeyExists(cur.key, int(other[0]))
+            self._retire_key(int(other[0]))
+        c.execute("UPDATE tech SET material=?, thickness=?, gas=?, nozzle=?, power_w=?, deleted=0 WHERE id=?",
+                  (*cur.key.as_tuple(), tech_id))
+        c.commit()
+        return cur
+
+    def _retire_key(self, tech_id: int) -> None:
+        """A deleted record gives up its place in the key index (another record takes its
+        key): its nozzle column becomes a value no key has.  Its versions, which hold its real
+        key, are untouched, so it can still be read and restored."""
+        self.db.execute("UPDATE tech SET nozzle=? WHERE id=? AND deleted=1",
+                        (f"{_RETIRED}{tech_id}", tech_id))
 
     def diff_factory(self, tech_id: int, version: Optional[int] = None) -> list[Change]:
         """``version`` (default: current) against the factory version (registry defaults for a
@@ -672,8 +754,11 @@ class TechnologyStore:
                    layers: Optional[Iterable[int]] = None) -> list[Technology]:
         """Import the original's craft / ``LayerPara.xml`` file (formats.params): one record per
         layer the file defines (``layers``: 0-based layer indexes to take).  ``key`` names the
-        record (for a file with several layers the nozzle gets " L<n>"); by default the material
-        is the file name, the thickness the first number in it, the gas from GP.CutGasType."""
+        record (for a file with several layers the nozzle gets " L<n>"; a key without a gas or
+        a nozzle takes the layer's gas from GP.CutGasType and "layer <n>"); by default the
+        material is the file name, the thickness the first number in it, the gas from
+        GP.CutGasType.  :class:`KeyExists` is not raised: a record that has the key gets the
+        file's values as its next version."""
         recs = read_layer_xml(path, key, layers)
         return [self.save(t, f"import {Path(path).name}", factory=self.find(t.key) is None, strict=False)
                 for t in recs]
@@ -688,6 +773,34 @@ class TechnologyStore:
             lp.extra["values"] = layer_values(lp)
             layers[i] = lp
         save_layer_params(layers, path)
+
+
+_NUM = r"(\d+(?:[.,]\d+)?|[.,]\d+)"
+_STEM_MM = re.compile(_NUM + r"\s*mm(?![a-z])", re.I)
+_STEM_IN = re.compile(_NUM + r"\s*(?:inch|in|\")(?![a-z])", re.I)
+
+
+def guess_key(path: Path | str) -> tuple[str, float]:
+    """(material, thickness in mm) a technology file's name suggests, for the import dialog to
+    start from: "SS 2mm" is ("SS", 2.0), "Mild steel 0.190in" ("Mild steel", 4.826), a name
+    without a number (name, 0.0).  The operator confirms or corrects it."""
+    stem = Path(path).stem
+    for pat, factor in ((_STEM_MM, 1.0), (_STEM_IN, 25.4)):
+        m = pat.search(stem)
+        if m:
+            break
+    else:
+        m, factor = re.search(_NUM, stem), 1.0
+    if not m:
+        return stem.strip(), 0.0
+    num = m.group(1).replace(",", ".")
+    name = re.sub(r"[\s_\-·,;]+", " ", stem[:m.start()] + " " + stem[m.end():]).strip()
+    return name or stem.strip(), round(float(num) * factor, 4)
+
+
+def xml_layers(path: Path | str) -> list[tuple[int, str]]:
+    """(0-based layer index, gas name) of each layer a craft / LayerPara.xml file defines."""
+    return [(int(t.key.nozzle.rsplit(" ", 1)[1]) - 1, t.key.gas) for t in read_layer_xml(path)]
 
 
 def read_layer_xml(path: Path | str, key: Optional[TechKey] = None,
@@ -722,7 +835,10 @@ def read_layer_xml(path: Path | str, key: Optional[TechKey] = None,
                 vals[k] = v
         gas_i = int(vals.get("GP.CutGasType", defaults.get("GP.CutGasType", 0)) or 0)
         if key is not None:
-            k2 = key if len(present) == 1 else replace(key, nozzle=f"{key.nozzle} L{i + 1}")
+            file_gas = GAS_NAMES[gas_i % len(GAS_NAMES)]
+            nozzle = (key.nozzle if len(present) == 1 else f"{key.nozzle} L{i + 1}") if key.nozzle \
+                else f"layer {i + 1}"
+            k2 = replace(key, gas=key.gas or file_gas, nozzle=nozzle)
         else:
             k2 = TechKey(stem, thick, GAS_NAMES[gas_i % len(GAS_NAMES)], f"layer {i + 1}")
         out.append(Technology(k2, vals, origin=f"import:{Path(path).name}",

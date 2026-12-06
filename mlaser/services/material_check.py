@@ -7,7 +7,9 @@ thickness, gas, nozzle), and every queued sheet says what it is cut from (``Queu
 
 * :func:`check` returns pre-flight issues (:class:`mlaser.machine.preflight.Issue`):
   ``material_mismatch`` (**error**) when a used layer's technology is for another material or
-  thickness than the sheet; ``material_unverified`` (warning) for a layer without a technology
+  thickness than the sheet (:func:`same_material`: the names compare without case and spacing,
+  the thicknesses within the thickness tolerance of :mod:`mlaser.services.thickness`, so the
+  0.1875 in technology cuts the 0.190 in sheet); ``material_unverified`` (warning) for a layer without a technology
   (set by hand) or a sheet without a declared material; ``technology_example`` (warning) for
   example values.
 * :class:`MaterialGate` is the start guard (``JobService.add_start_guard``): a process start
@@ -31,13 +33,13 @@ from mlaser.machine.audit import audit
 from mlaser.machine.preflight import ERROR, WARNING, Issue, used_layers
 from mlaser.services.orders import material_key
 from mlaser.services.technology import layer_technology_ref
+from mlaser.services import thickness as _thickness
 from mlaser.services import units as _units
 
 __all__ = ["SheetSpec", "sheet_of", "set_sheet", "check", "MaterialGate", "load_card", "layer_techs",
            "MISMATCH", "same_material", "summarize_orders"]
 
 MISMATCH = "material_mismatch"
-THICKNESS_TOL = 0.01
 
 
 @dataclass(frozen=True)
@@ -80,8 +82,10 @@ def set_sheet(doc: Any, spec: Optional[SheetSpec]) -> None:
 
 
 def same_material(a: str, ta: float, b: str, tb: float) -> bool:
-    ka, kb = material_key(a, ta), material_key(b, tb)
-    return ka[0] == kb[0] and abs(float(ta) - float(tb)) <= THICKNESS_TOL
+    """Whether material ``a`` of thickness ``ta`` (mm) is the stock ``b`` / ``tb``: the same
+    name (case and spacing aside) and thicknesses within the tolerance in force
+    (:func:`mlaser.services.thickness.same`)."""
+    return material_key(a, ta)[0] == material_key(b, tb)[0] and _thickness.same(ta, tb)
 
 
 def layer_techs(doc: Any) -> dict[int, Optional[dict]]:

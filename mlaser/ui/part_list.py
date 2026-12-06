@@ -1113,7 +1113,8 @@ def assign_technology(win, tech, parts: Optional[list] = None) -> Optional[str]:
         else:
             I.materialise(d, store, layers=[plan.layer])
     win.docs.edit(fn, "partlist.assign_tech")
-    name = tech.key.label()
+    from mlaser.services.technology import display_label
+    name = display_label(tech.key)
     if plan.move:
         msg = tr.plural("partlist.assign.moved", len(sel), layer=plan.layer, tech=name)
     else:

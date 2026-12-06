@@ -207,6 +207,9 @@ def _isolated_config(tmp_path_factory, monkeypatch):
     # every test starts with the default, "auto"
     from mlaser.io import dxf_units as _dxf_units
     _dxf_units.set_policy("auto")
+    # and the thickness tolerance of the material matching (mlaser.services.thickness)
+    from mlaser.services import thickness as _thickness
+    _thickness.set_tolerance_pct(None)
 
 
 @pytest.hookimpl(tryfirst=True)

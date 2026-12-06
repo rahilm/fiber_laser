@@ -483,6 +483,8 @@ PREF_SETTINGS: tuple[Setting, ...] = (
     _pref("display.show_move_path", "bool", False),
     # Import: the drawing unit of a DXF ("auto" = what the file says; mlaser.io.dxf_units)
     _pref("import.dxf_unit", "str", "auto", options=("auto", "mm", "in", "cm", "m", "ft")),
+    # Materials: thicknesses this many percent apart are the same stock (mlaser.services.thickness)
+    _pref("material.thickness_tolerance_pct", "float", 3.0, "%", 0.0, 10.0),
     # Import (the clean-up of imported drawings, mf470 Optimize)
     _pref("import.cleanup_on_open", "bool", False),
     _pref("import.remove_small", "bool", True),

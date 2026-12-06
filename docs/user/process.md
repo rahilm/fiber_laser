@@ -50,12 +50,57 @@ fits without scrolling: sections fold (each folded one shows its values on one l
 room runs out. *Show all parameters* and the search box list every matching parameter, and that
 list scrolls.
 
+### What a technology is for: material, thickness, gas, nozzle
+
+The first section of the editor, **Material**, holds what the record is for: material,
+thickness, gas, nozzle and (optionally) the laser power. Change them like any other value and
+press **Save version**: the record is renamed. It stays the same record, with its history, and
+the layers that follow it keep following it. The material and the gas offer the names the
+library already has, so one material is not stored under two spellings. The thickness takes
+0.001 mm / 0.0001 in, so 0.1875 in can be typed as it is.
+
+Two technologies cannot be for the same material, thickness, gas, nozzle and power: a save that
+would make a second one is refused and says which record has that name already.
+
+### One sheet under two numbers: the thickness tolerance
+
+A sheet is often sold under another number than the drawing says: 3/16 in plate is 0.1875 in
+and is listed as 0.190 in, 11 gauge (3.04 mm) is bought as 3 mm. These are the same stock and
+take the same values, so thicknesses that differ by no more than the **thickness tolerance**
+count as the same material: by default 3 % of the thicker one. A technology for 0.1875 in is
+used for a 0.190 in sheet; 1/8 in (3.175 mm) and 3 mm, or 3/16 in and 5 mm, stay different.
+
+The tolerance is used wherever a thickness is matched:
+
+* Nest and Orders, when they pick the technology for the sheet's material and thickness (with
+  records for more than one matching thickness the nearest is taken; the log says when the
+  record is for another thickness than the sheet's);
+* the check before a job starts that the sheet is the material the layers' technologies are
+  for ([Run](run.md));
+* the remnants offered for a job, and `--tech` of the command line.
+
+Change it under [Settings › Run and queue](settings.md) › *Thickness tolerance* (0 to 10 %;
+0 = the thicknesses must be equal). Order lines are still grouped by the exact thickness they
+name.
+
 ### Where it is stored
 
 There is one database per machine profile, in the mlaser data directory
 (`technology/<profile>.sqlite3`; on Linux `~/.local/share/mlaser/`). The profile name is the
 setting *Machine profile (technology database)*. The example set is added to a new database
 once. If you delete examples, they are not added again.
+
+### Delete and restore
+
+Select a technology in the record list and press **Delete…** (also the Delete key and the
+right-click menu). Select a thickness or a material instead and *Delete…* takes every
+technology under it. The program asks first and names the layers of the open drawing that use
+what you delete.
+
+A deleted technology leaves the library, but nothing that uses it breaks: a layer that follows
+it keeps its values and shows *recipe deleted from the library*. **Restore deleted…** (shown
+while there is something to restore) brings a technology back with its history. If another
+technology has taken its name in the meantime, rename one of them first.
 
 ### Versions, "what changed", revert
 
@@ -68,16 +113,20 @@ once. If you delete examples, they are not added again.
   * *Layer vs its technology*: what was changed on a layer after the technology was applied;
   * *Unsaved edits*: the editor against the stored version.
 * **Revert to factory** goes back to the shipped or imported values (again as a new version).
-* **Save as new…** copies the technology under a new name (your own record, not an example).
+* **Save as new…** copies the technology to a new record (your own, not an example). It asks
+  what the new record is for: material, thickness, gas, nozzle and laser power.
 
 ### Import and export
 
 * **JSON** (`mlaser-technology/1`): export all technologies, import them on another machine.
   Imported records keep their version history from the import on.
 * **The original program's craft and `LayerPara.xml` files**: every layer that the file
-  defines becomes one technology with all of its values. The material is the file name, the
-  thickness the first number in it, and the gas comes from the layer's gas type; rename them
-  afterwards. Export to `LayerPara.xml` writes the selected technology as layer 1.
+  defines becomes one technology with all of its values. Such a file does not say what it is
+  for, so the import asks: material and thickness (started from the file's name, "Mild steel
+  0.190in.xml" gives Mild steel, 0.190 in), nozzle and laser power. The gas comes from each
+  layer's gas type; with several layers in the file you choose which to take, and each becomes
+  a record of its own. Everything can be changed afterwards in the record's *Material*
+  section. Export to `LayerPara.xml` writes the selected technology as layer 1.
 
 ## 2. Process workspace
 
@@ -94,7 +143,10 @@ state:
 * *example values*: from the example set;
 * *recipe version n available: Update*: the record was saved again after it was assigned;
   **Update** takes the new version;
-* *Recipe no longer in the library*: the record was deleted;
+* *recipe deleted from the library*: the record was deleted; the layer keeps its values
+  (*Restore deleted…* on the Library page brings the record back);
+* *Recipe no longer in the library*: the record is not in this machine's database (a drawing
+  from another machine);
 * *No recipe*: every value is set on the layer by hand;
 * *Not defined: choose a recipe*: the layer has no cutting values yet. It cannot be cut; the
   pre-flight check refuses it (with *Choose technology…*).

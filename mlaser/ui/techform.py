@@ -468,7 +468,7 @@ def widget_text(w: QWidget) -> str:
 
 
 #: section id -> priority in the panel (a folded section of lower priority goes first)
-PRIORITY = {"cutting": 60, "leads": 50, "layer_craft": 50, "gas": 45, "height": 40, "piercing": 30,
+PRIORITY = {"identity": 70, "cutting": 60, "leads": 50, "layer_craft": 50, "gas": 45, "height": 40, "piercing": 30,
             "corners": 20, "record": 10, "advanced": 0}
 
 
@@ -635,9 +635,11 @@ class TechForm(QWidget):
 
     def add_section(self, sid: str, title: str, rows: Iterable[tuple[str, QWidget, str, bool]],
                     expanded: bool = True, extra: Optional[QWidget] = None,
-                    priority: Optional[int] = None) -> ResponsiveForm:
-        """A caller's section (before Advanced): ``rows`` = (label, widget, help, secondary)."""
-        form = self._new_section(sid, title, expanded, at=self._extra_anchor, priority=priority)
+                    priority: Optional[int] = None, at: Optional[int] = None) -> ResponsiveForm:
+        """A caller's section (before Advanced, or at position ``at``): ``rows`` = (label,
+        widget, help, secondary)."""
+        form = self._new_section(sid, title, expanded, at=self._extra_anchor if at is None else at,
+                                 priority=priority)
         self._extra_anchor += 1
         out = self._extra_rows.setdefault(sid, [])
         for label, w, help_, secondary in rows:

@@ -6,10 +6,11 @@
   defaults, every value set on the layer marked with a restore button); the cutting-strategy
   checks; the time / cost estimate.  "n layers use an older recipe version: Update".
 * **Library**: the technology records (material › thickness › gas · nozzle, search), the
-  editor of the selected record (:class:`TechnologyEditor`, grouped form: Cutting, Piercing, Gas
-  and nozzle, Height follow, Leads and kerf with the diagram, Corners and small features, About,
+  editor of the selected record (:class:`TechnologyEditor`, grouped form: Material (what the
+  record is for: material, thickness, gas, nozzle, laser power), Cutting, Piercing, Gas and
+  nozzle, Height follow, Leads and kerf with the diagram, Corners and small features, About,
   Advanced), what changed, history, Save version / Save as new / Revert to factory,
-  Import / Export, Compare.
+  Import / Export, Compare, Delete (a record, a thickness or a whole material) / Restore deleted.
 
 A record is *assigned* to layers (the layers follow it; nothing set on a layer, a part or a
 contour is overwritten: :mod:`mlaser.services.inheritance`), it is no longer copied once.  Each
@@ -20,11 +21,13 @@ the editor).  Records live in :class:`mlaser.services.technology.TechnologyStore
 from __future__ import annotations
 
 import copy
+import os
 import time
 from dataclasses import replace
 from typing import Any, Callable, Optional
 
 from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialogButtonBox,
                                QFileDialog, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit,
                                QMenu, QMessageBox, QSizePolicy, QSpinBox, QSplitter, QTableWidget,
@@ -38,6 +41,7 @@ from mlaser.ui.responsive import ElidedLabel, FlowLayout, ResponsiveForm, TabsWh
 from mlaser.ui.techform import TechForm
 
 from .recipe_picker import MaterialPicker, RecipePicker, _nz, _nz_label, thickness_label  # noqa: F401
+from .tech_key import KeyDialog, KeyFields, key_problem
 from .. import style
 
 
@@ -73,6 +77,7 @@ class TechnologyEditor(QWidget):
         self.form.changed.connect(self._edited)
         lay.addWidget(self.form, 1)
         self.fields = self.form.fields
+        self._key_section()
         self._craft_sections()
 
     def minimumSizeHint(self) -> QSize:  # noqa: N802 - Qt API
@@ -89,6 +94,21 @@ class TechnologyEditor(QWidget):
         super().resizeEvent(ev)
         if ev.oldSize().width() != ev.size().width():
             self.updateGeometry()             # its minimum height follows its width
+
+    # ---------------------------------------------------------------- what the record is for
+    def _key_section(self) -> None:
+        """The record's key as the form's first section: edited and saved like its values."""
+        from mlaser.ui.homes import bind_editor
+
+        self.key_fields = KeyFields(self.tr_, self)
+        self.form.add_section("identity", self.tr_.tr("techform.sec.identity"), self.key_fields.rows(), at=0)
+        self.key_fields.changed.connect(self._edited)
+        for vid, w in zip(("material", "thickness_mm", "gas", "nozzle", "power_w"), self.key_fields.widgets()):
+            bind_editor(w, f"recipe.key.{vid}")
+
+    def set_choices(self, materials: list[str], gases: list[str]) -> None:
+        """The materials and gases the key fields offer (those of the library)."""
+        self.key_fields.set_choices(materials, gases)
 
     # ---------------------------------------------------------------- craft sections
     def _craft_sections(self) -> None:
@@ -199,11 +219,12 @@ class TechnologyEditor(QWidget):
             self.tech = copy.deepcopy(tech)
             self.setEnabled(tech is not None)
             t = self.tr_.tr
+            self.key_fields.set_key(tech.key if tech is not None else None)
             if tech is None:
                 self.header.setText(t("tech.none"))
                 self.badge.setText("")
                 return
-            self.header.setText(f"{tech.key.label()} · {t('tech.version')} {tech.version or '-'}")
+            self.header.setText(f"{T.display_label(tech.key)} · {t('tech.version')} {tech.version or '-'}")
             if tech.is_example:
                 self.badge.setText(t("tech.example_badge"))
                 self.badge.setProperty("chip", "warning")
@@ -311,8 +332,9 @@ class TechnologyEditor(QWidget):
                 rules[g] = grp
         flow = self.flow.value() or None
         dens = self.density.value() or None
-        return replace(self.tech, params=params, craft=craft, rules=rules, gas_flow_l_min=flow,
-                       density_g_cm3=dens, verified=self.verified.isChecked(), notes=self.notes.text())
+        return replace(self.tech, key=self.key_fields.key(), params=params, craft=craft, rules=rules,
+                       gas_flow_l_min=flow, density_g_cm3=dens, verified=self.verified.isChecked(),
+                       notes=self.notes.text())
 
 
 # --------------------------------------------------------------------------- diff view
@@ -367,7 +389,7 @@ class TechCompareDialog(style.Dialog):
             combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
             combo.setMinimumContentsLength(12)
             for tech in self._all:
-                combo.addItem(tech.key.label(), tech.id)
+                combo.addItem(T.display_label(tech.key), tech.id)
             if cur is not None:
                 i = combo.findData(cur.id)
                 if i >= 0:
@@ -484,7 +506,8 @@ class TechCompareDialog(style.Dialog):
 class LibraryPage(QWidget):
     """Process › Library (SETTINGS_MAP H2): the technology records.  The record list (material ›
     thickness › gas · nozzle, search) and the editor of the selected record with its history and
-    "what changed"; Save version / Save as new / Revert to factory, Import / Export, Compare.
+    "what changed"; Save version / Save as new / Revert to factory, Import / Export, Compare,
+    Delete (the record, thickness or material selected in the list) / Restore deleted.
     Next to each other when the page is wide enough, one above the other when not."""
 
     saved = Signal(object)          # a new version / record was stored
@@ -521,6 +544,8 @@ class LibraryPage(QWidget):
         self.tree.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.tree.setTextElideMode(Qt.ElideRight)
         self.tree.currentItemChanged.connect(lambda cur, _prev: self._tree_picked(cur))
+        self.tree.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self._tree_menu)
         lv.addWidget(self.tree, 1)
         brow = QWidget()
         bfl = FlowLayout(brow, justify=False, hspacing=style.SP1, vspacing=style.SP1)
@@ -529,7 +554,19 @@ class LibraryPage(QWidget):
             b = style.button(t(key))
             b.clicked.connect(lambda _c=False, f=fn: f())
             bfl.addWidget(b)
+        # what is selected in the list: a record, a thickness (its records) or a material
+        self.delete_btn = style.button(t("tech.delete"), kind="danger", name="library_delete")
+        self.delete_btn.clicked.connect(lambda _c=False: self.delete_selected())
+        bfl.addWidget(self.delete_btn)
+        self.restore_btn = style.button(t("tech.restore_deleted"), name="library_restore")
+        self.restore_btn.clicked.connect(lambda _c=False: self.restore_deleted())
+        bfl.addWidget(self.restore_btn)
         lv.addWidget(brow)
+        self.delete_action = QAction(t("tech.delete"), self.tree)
+        self.delete_action.setShortcuts([QKeySequence(QKeySequence.Delete), QKeySequence(Qt.Key_Backspace)])
+        self.delete_action.setShortcutContext(Qt.WidgetShortcut)
+        self.delete_action.triggered.connect(lambda _c=False: self.delete_selected())
+        self.tree.addAction(self.delete_action)
         self.split.addWidget(left, t("library.tab.records"))
         right = QWidget()
         rv = QVBoxLayout(right)
@@ -674,11 +711,27 @@ class LibraryPage(QWidget):
     def reload(self, select: Optional[T.Technology] = None) -> None:
         cur = select or self.editor.tech
         self._all = self.store.all()
+        self.editor.set_choices([x.key.material for x in self._all], [x.key.gas for x in self._all])
         self.refresh_tree()
-        if cur is not None:
+        if cur is not None and self.store.find(cur.key) is not None:
             self.select(cur.key)
         elif self._all:
+            self.editor.tech = None
             self.select(self._all[0].key)
+        else:
+            self._show(None)
+        self.refresh_actions()
+
+    def refresh_actions(self) -> None:
+        """Delete: enabled with something selected in the list; Restore deleted: shown while
+        the library has deleted records."""
+        t = self.tr_.tr
+        ids = self.selected_ids()
+        self.delete_btn.setEnabled(bool(ids))
+        self.delete_action.setEnabled(bool(ids))
+        self.delete_btn.setToolTip(t("tech.h.delete"))
+        self.restore_btn.setVisible(bool(self.store.deleted()))
+        self.restore_btn.setToolTip(t("tech.h.restore_deleted"))
 
     def refresh_tree(self) -> None:
         q = self.search.text().strip().lower()
@@ -689,7 +742,7 @@ class LibraryPage(QWidget):
         ths: dict[tuple, QTreeWidgetItem] = {}
         for tech in self._all:
             k = tech.key
-            if q and q not in k.label().lower():
+            if q and q not in f"{T.display_label(k)} {k.label()}".lower():
                 continue
             m = mats.get(k.material)
             if m is None:
@@ -704,7 +757,7 @@ class LibraryPage(QWidget):
             it = QTreeWidgetItem([f"{k.gas} · {_nz_label(_nz(k.nozzle, k.power_w))}" +
                                   (f" · v{tech.version}" if tech.version else "")])
             it.setData(0, Qt.UserRole, tech.id)
-            it.setToolTip(0, k.label())
+            it.setToolTip(0, T.display_label(k))
             th.addChild(it)
         self.tree.blockSignals(False)
         if cur is not None:
@@ -734,6 +787,7 @@ class LibraryPage(QWidget):
         return self.editor.tech
 
     def _tree_picked(self, it) -> None:
+        self.refresh_actions()
         if it is None or it.data(0, Qt.UserRole) is None:
             return
         try:
@@ -741,11 +795,44 @@ class LibraryPage(QWidget):
         except KeyError:
             pass
 
+    def selected_ids(self) -> list[int]:
+        """The records the list's selection stands for: the record itself, or every record
+        under the thickness or the material selected."""
+        it = self.tree.currentItem()
+        if it is None:
+            return []
+        if it.data(0, Qt.UserRole) is not None:
+            return [int(it.data(0, Qt.UserRole))]
+        out: list[int] = []
+        stack = [it]
+        while stack:
+            x = stack.pop()
+            for i in range(x.childCount()):
+                c = x.child(i)
+                if c.data(0, Qt.UserRole) is not None:
+                    out.append(int(c.data(0, Qt.UserRole)))
+                else:
+                    stack.append(c)
+        return out
+
+    def _tree_menu(self, pos) -> None:
+        it = self.tree.itemAt(pos)
+        if it is None:
+            return
+        self.tree.setCurrentItem(it)
+        menu = QMenu(self.tree)
+        a = menu.addAction(self.tr_.tr("tech.delete"))
+        a.setEnabled(bool(self.selected_ids()))
+        a.triggered.connect(lambda _c=False: self.delete_selected())
+        menu.exec(self.tree.viewport().mapToGlobal(pos))
+
     def _show(self, tech: Optional[T.Technology]) -> None:
         if self.editor.tech is not None and tech is not None and self.editor.tech.id == tech.id and \
                 self.editor.tech.version == tech.version:
             return
         self.editor.set_technology(tech)
+        for b in (self.save_btn, self.comment):
+            b.setEnabled(tech is not None)
         self.refresh_used_by()
         self.refresh_history()
         self.refresh_diff()
@@ -818,13 +905,31 @@ class LibraryPage(QWidget):
         if self.diff_mode.currentData() == "unsaved":
             self.refresh_diff()
 
+    def _dialogs(self) -> bool:
+        return not getattr(self.ctx.window, "_test_no_dialogs", False)
+
+    def _warn(self, title_key: str, text: str) -> None:
+        """A refusal: logged, and shown in a message box (not in tests)."""
+        self.last_problem = text
+        self.ctx.log(text)
+        if self._dialogs():
+            QMessageBox.warning(self, self.tr_.tr(title_key), text)
+
     def save_version(self) -> Optional[T.Technology]:
+        """*Save version*: the editor's values, and its key when that was edited (the record
+        is renamed; the layers that follow it keep following it), as the record's next
+        version.  Refused when another record has the key."""
         if self.editor.tech is None:
             return None
+        cur = self.editor.current()
+        why = key_problem(self.tr_, cur.key, self.store, cur.id)
+        if why:
+            self._warn("tech.save", why)
+            return None
         try:
-            saved = self.store.save(self.editor.current(), self.comment.text().strip())
+            saved = self.store.save(cur, self.comment.text().strip())
         except (ValueError, KeyError) as e:
-            QMessageBox.warning(self, self.tr_.tr("tech.save"), str(e))
+            self._warn("tech.save", str(e))
             return None
         self.comment.clear()
         self.editor.tech = None
@@ -832,25 +937,125 @@ class LibraryPage(QWidget):
         self.saved.emit(saved)
         return saved
 
-    def save_as_new(self) -> Optional[T.Technology]:
+    def ask_key(self, title: str, key: T.TechKey, explanation: str = "",
+                layers: Optional[list[tuple[int, str]]] = None,
+                check: Optional[Callable[[T.TechKey], str]] = None) -> Optional[KeyDialog]:
+        """The key dialog, answered: None when cancelled.  In tests (no dialogs) it is
+        answered as it stands; None when it would not accept that."""
+        d = KeyDialog(self.tr_, title, key, self, explanation=explanation,
+                      materials=[x.key.material for x in self._all], gases=[x.key.gas for x in self._all],
+                      check=check, layers=layers)
+        self.key_dialog = d
+        if self._dialogs():
+            return d if d.exec() else None
+        return None if d.problem_text() else d
+
+    def save_as_new(self, key: Optional[T.TechKey] = None) -> Optional[T.Technology]:
+        """*Save as new…*: the editor's values as a new record under another key (asked for;
+        ``key``: given, no question)."""
         if self.editor.tech is None:
             return None
         cur = self.editor.current()
-        if getattr(self.ctx.window, "_test_no_dialogs", False):
-            text, ok = cur.key.material + " *", True
-        else:
-            text, ok = QInputDialog.getText(self, self.tr_.tr("tech.save_new"), self.tr_.tr("tech.new_material"),
-                                            text=cur.key.material + " *")
-        if not ok or not text:
+        if key is None and not self._dialogs():
+            key = replace(cur.key, material=cur.key.material + " *")
+        if key is None:
+            d = self.ask_key(self.tr_.tr("tech.save_new"), cur.key, self.tr_.tr("tech.key.new_intro"),
+                             check=lambda k: key_problem(self.tr_, k, self.store))
+            if d is None:
+                return None
+            key = d.key()
+        why = key_problem(self.tr_, key, self.store)
+        if why:
+            self._warn("tech.save_new", why)
             return None
-        new = replace(cur, key=replace(cur.key, material=text), id=None, version=0, origin="user", verified=False)
+        new = replace(cur, key=key, id=None, version=0, origin="user", verified=False)
         if new.notes == T.EXAMPLE_NOTE:
             new = replace(new, notes="")
-        saved = self.store.save(new, self.tr_.tr("tech.created"))
+        try:
+            saved = self.store.save(new, self.tr_.tr("tech.created"))
+        except (ValueError, KeyError) as e:
+            self._warn("tech.save_new", str(e))
+            return None
         self.editor.tech = None
         self.reload(select=saved)
         self.saved.emit(saved)
         return saved
+
+    # ---------------------------------------------------------------- delete / restore
+    def layers_following(self, ids: list[int]) -> list[int]:
+        """The layers of the open drawing that follow one of the records ``ids``."""
+        doc = self.ctx.document
+        if doc is None:
+            return []
+        want = set(ids)
+        return [li for li, lp in sorted(doc.layers.items()) if (T.layer_technology_ref(lp) or {}).get("id") in want]
+
+    def delete_selected(self, confirm: Optional[bool] = None) -> int:
+        """*Delete…*: the record selected in the list, or every record of the thickness or
+        material selected, out of the library (asked first).  Layers that follow one keep
+        their values; *Restore deleted…* brings a record back.  Returns how many went."""
+        tr = self.tr_
+        ids = self.selected_ids()
+        if not ids:
+            return 0
+        techs = [x for x in self._all if x.id in set(ids)]
+        if not techs:
+            return 0
+        it = self.tree.currentItem()
+        if len(techs) == 1:
+            text = tr.format("tech.delete.ask_one", name=T.display_label(techs[0].key))
+        else:
+            name = it.text(0) if it.parent() is None else f"{it.parent().text(0)} {it.text(0)}"
+            text = tr.plural("tech.delete.ask_many", len(techs), name=name)
+        used = self.layers_following(ids)
+        info = [tr.format("tech.delete.used", layers=", ".join(map(str, used)))] if used else []
+        info.append(tr.tr("tech.delete.info"))
+        if confirm is None:
+            confirm = self._dialogs()
+        if confirm:
+            from mlaser.ui.safety_ui import ask
+            if not ask(self, "tech.delete", text, title=tr.tr("tech.delete"), yes_text=tr.tr("tech.delete.yes"),
+                       warning=True, informative="\n\n".join(info)):
+                return 0
+        for x in techs:
+            self.store.delete(int(x.id or 0))
+        self.ctx.log(tr.format("tech.deleted", name=T.display_label(techs[0].key)) if len(techs) == 1
+                     else tr.plural("tech.deleted_n", len(techs)))
+        self.editor.tech = None
+        self.reload()
+        self.saved.emit(None)
+        return len(techs)
+
+    def restore_deleted(self, tech_id: Optional[int] = None) -> Optional[T.Technology]:
+        """*Restore deleted…*: a deleted record back into the library (chosen from a list;
+        ``tech_id``: that one, no question).  Refused while another record has its key."""
+        tr = self.tr_
+        gone = self.store.deleted()
+        if not gone:
+            return None
+        if tech_id is None:
+            labels = [f"{T.display_label(x.key)} · v{x.version}" for x in gone]
+            if self._dialogs():
+                lab, ok = QInputDialog.getItem(self, tr.tr("tech.restore_deleted"), tr.tr("tech.restore.pick"),
+                                               labels, 0, False)
+                if not ok:
+                    return None
+                tech_id = gone[labels.index(lab)].id
+            else:
+                tech_id = gone[0].id
+        try:
+            back = self.store.restore(int(tech_id or 0))
+        except T.KeyExists as e:
+            self._warn("tech.restore_deleted", tr.format("tech.key.exists", name=T.display_label(e.key)))
+            return None
+        except KeyError as e:
+            self._warn("tech.restore_deleted", str(e))
+            return None
+        self.ctx.log(tr.format("tech.restored", name=T.display_label(back.key)))
+        self.editor.tech = None
+        self.reload(select=back)
+        self.saved.emit(back)
+        return back
 
     def revert_factory(self) -> Optional[T.Technology]:
         tech = self.editor.tech
@@ -873,19 +1078,60 @@ class LibraryPage(QWidget):
         self.saved.emit(saved)
         return saved
 
-    def import_file(self) -> list:
-        path, _ = QFileDialog.getOpenFileName(self, self.tr_.tr("tech.import"), "",
-                                              "Technology (*.json *.xml);;JSON (*.json);;LayerPara / craft XML (*.xml)")
+    def import_file(self, path: Optional[str] = None, key: Optional[T.TechKey] = None,
+                    layers: Optional[list[int]] = None) -> list:
+        """*Import…*: a JSON export (its records come with their keys) or the original's craft /
+        LayerPara XML.  An XML file does not say what it is for: the material, thickness, nozzle
+        and laser power are asked for (started from the file's name; ``key`` / ``layers``:
+        given, no question) and stay editable afterwards (the record's Material section)."""
+        tr = self.tr_
+        if path is None:
+            path, _ = QFileDialog.getOpenFileName(self, tr.tr("tech.import"), "",
+                                                  "Technology (*.json *.xml);;JSON (*.json);;"
+                                                  "LayerPara / craft XML (*.xml)")
         if not path:
             return []
         try:
-            got = self.store.import_xml(path) if path.lower().endswith(".xml") else self.store.import_json(path)
+            if str(path).lower().endswith(".xml"):
+                if key is None:
+                    found = T.xml_layers(path)
+                    if not found:
+                        raise ValueError(tr.format("tech.import.empty", file=path))
+                    material, thick = T.guess_key(path)
+                    gases = {g for _i, g in found}
+                    d = self.ask_key(tr.tr("tech.import"),
+                                     T.TechKey(material, thick, gases.pop() if len(gases) == 1 else "", ""),
+                                     tr.format("tech.key.import_intro", file=os.path.basename(str(path))),
+                                     layers=found, check=self._import_problem(path))
+                    if d is None:
+                        return []
+                    key, layers = d.key(), d.layers()
+                got = self.store.import_xml(path, key, layers)
+            else:
+                got = self.store.import_json(path)
         except Exception as e:  # noqa: BLE001 - shown to the user
-            QMessageBox.warning(self, self.tr_.tr("tech.import"), str(e))
+            self._warn("tech.import", str(e))
             return []
-        self.ctx.log(self.tr_.format("tech.imported", n=len(got), file=path))
+        self.ctx.log(tr.format("tech.imported", n=len(got), file=path))
+        self.editor.tech = None
         self.reload(select=got[0] if got else None)
+        self.saved.emit(got[0] if got else None)
         return got
+
+    def _import_problem(self, path: str) -> Callable[[T.TechKey], str]:
+        """The key dialog's check for an import of ``path``: the records it would make must
+        not be in the library already (importing over a record is done by its JSON export)."""
+        def check(key: T.TechKey) -> str:
+            d = getattr(self, "key_dialog", None)
+            try:
+                recs = T.read_layer_xml(path, key, d.layers() if d is not None else None)
+            except Exception as e:  # noqa: BLE001 - the dialog shows it
+                return str(e)
+            for r in recs:
+                if self.store.find(r.key) is not None:
+                    return self.tr_.format("tech.key.exists", name=T.display_label(r.key))
+            return ""
+        return check
 
     def export_file(self) -> Optional[str]:
         path, _ = QFileDialog.getSaveFileName(self, self.tr_.tr("tech.export"), "technology.json",
@@ -956,7 +1202,7 @@ def technology_name(document: Any, layer: int) -> str:
         return ""
     k = ref.get("key") or {}
     try:
-        return T.TechKey(**k).label() + (f" · v{ref.get('version')}" if ref.get("version") else "")
+        return T.display_label(T.TechKey(**k)) + (f" · v{ref.get('version')}" if ref.get("version") else "")
     except TypeError:
         return str(k)
 
@@ -1283,6 +1529,9 @@ class ProcessWorkspace(QWidget):
         head = self._newer(layer)
         if head is not None:
             states.append(self.tr_.format("process.state.newer", v=head.version))
+        if self.store.is_deleted(ref.get("id")):
+            # the layer keeps the record's values; the library no longer lists it
+            states.append(t("process.state.deleted"))
         return self.technology_name(layer), " · ".join(states)
 
     def select_layer(self, layer: int) -> None:

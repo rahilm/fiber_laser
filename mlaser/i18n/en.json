@@ -270,6 +270,11 @@
   "canvas.hud.legend_hide": "Hide the toolpath legend",
   "canvas.hud.legend_show": "Show the toolpath legend: what each colour and line style of the planned path means",
   "canvas.hud.toolpath": "Toolpath",
+  "orders.msg.tech_tolerance": "{tech} used for the {t} sheet (thickness tolerance {pct} %)",
+  "process.state.deleted": "recipe deleted from the library",
+  "settings.group.material": "Material matching",
+  "settings.help.material.thickness_tolerance_pct": "How far apart two sheet thicknesses may be and still count as the same material, in percent of the thicker one. With 3 %, a technology for 3/16 in plate (0.1875 in) is used for the same plate sold as 0.190 in; 1/8 in and 11 gauge stay different. Used by the sheet check before a job starts, by the technology lookup of Nest and Orders and by the remnant list. 0: the thicknesses must be equal.",
+  "settings.key.material.thickness_tolerance_pct": "Thickness tolerance",
   "shell.view.canvas": "Canvas",
   "canvas.hud.toolpath_tip": "Show the planned toolpath on the drawing: lead-ins and lead-outs, the kerf-compensated path, micro-joint gaps, pierce points, cut direction and rapids",
   "canvas.legend.gap": "Gap",
@@ -541,6 +546,39 @@
   "process.log.store_damaged": "Technology database could not be opened ({error}): it was kept as {path} and an empty database is used",
   "process.log.store_unavailable": "Technology database unavailable ({error}): an empty database is used for this session and nothing is saved",
   "main.log.extension_failed": "Built-in part {name} did not load ({error}): its commands and workspace are missing. The log file has the details.",
+  "tech.delete": "Delete…",
+  "tech.delete.ask_many.one": "Delete {name} ({n} technology) from the library?",
+  "tech.delete.ask_many.other": "Delete {name} ({n} technologies) from the library?",
+  "tech.delete.ask_one": "Delete {name} from the library?",
+  "tech.delete.info": "Layers that use a deleted technology keep their values. Restore deleted… brings it back with its history.",
+  "tech.delete.used": "Used by layers {layers} of the open drawing.",
+  "tech.delete.yes": "Delete",
+  "tech.deleted": "{name} deleted from the library",
+  "tech.deleted_n.one": "{n} technology deleted from the library",
+  "tech.deleted_n.other": "{n} technologies deleted from the library",
+  "tech.h.delete": "Delete what is selected in the list: one technology, a thickness or a whole material. Layers that use it keep their values.",
+  "tech.h.restore_deleted": "Bring a deleted technology back into the library.",
+  "tech.import.empty": "{file} has no cutting layers to import",
+  "tech.key.exists": "The library already has {name}. Change the material, thickness, gas, nozzle or power, or delete that technology first.",
+  "tech.key.gas_from_file": "From the file",
+  "tech.key.h.gas": "The assist gas of this technology.",
+  "tech.key.h.material": "The material this technology is for. Pick one the library has, or type a new name.",
+  "tech.key.h.nozzle": "The nozzle, as you name it (for example S1.5). It tells apart technologies for the same material, thickness and gas.",
+  "tech.key.h.power": "The laser power these values are for. Any: not tied to one power.",
+  "tech.key.h.thickness": "The sheet thickness this technology is for. A sheet within the thickness tolerance (Settings, Run) uses it too.",
+  "tech.key.import_intro": "{file} does not say which material it is for. Check what was read from its name. You can change it later in the Library.",
+  "tech.key.layer": "Layer {n} ({gas})",
+  "tech.key.layers": "The file has several layers. Each checked layer becomes a technology of its own:",
+  "tech.key.need_gas": "Choose a gas.",
+  "tech.key.need_layer": "Choose at least one layer of the file.",
+  "tech.key.need_material": "Enter a material name.",
+  "tech.key.new_intro": "What the new technology is for. It gets the values now in the editor.",
+  "tech.key.power": "Laser power",
+  "tech.key.power_any": "Any",
+  "tech.restore.pick": "Deleted technology to restore:",
+  "tech.restore_deleted": "Restore deleted…",
+  "tech.restored": "{name} restored to the library",
+  "techform.sec.identity": "Material",
   "wizard.import.ip.port": "Motion card port",
   "wizard.import.ip.transport": "Motion card link (UDP or TCP)",
   "wizard.import.ip.timeout_ms": "Reply timeout (ms)",
@@ -5325,6 +5363,50 @@
   ],
   "machine.params.restore_failed": [
    "error"
+  ],
+  "orders.msg.tech_tolerance": [
+   "tech",
+   "t",
+   "pct"
+  ],
+  "tech.delete.ask_many.one": [
+   "name",
+   "n"
+  ],
+  "tech.delete.ask_many.other": [
+   "name",
+   "n"
+  ],
+  "tech.delete.ask_one": [
+   "name"
+  ],
+  "tech.delete.used": [
+   "layers"
+  ],
+  "tech.deleted": [
+   "name"
+  ],
+  "tech.deleted_n.one": [
+   "n"
+  ],
+  "tech.deleted_n.other": [
+   "n"
+  ],
+  "tech.import.empty": [
+   "file"
+  ],
+  "tech.key.exists": [
+   "name"
+  ],
+  "tech.key.import_intro": [
+   "file"
+  ],
+  "tech.key.layer": [
+   "n",
+   "gas"
+  ],
+  "tech.restored": [
+   "name"
   ],
   "ws.machine.log.connected": [
    "address"

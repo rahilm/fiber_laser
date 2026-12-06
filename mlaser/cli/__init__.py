@@ -46,7 +46,8 @@ from typing import Any, Callable, Optional
 from mlaser.services.units import SYSTEMS
 
 from .common import (EXIT_CHECK, EXIT_FAILED, EXIT_INPUT, EXIT_OK, EXIT_OUTPUT, EXIT_REFUSED, EXIT_USAGE,
-                     DXF_UNITS, JSON_UNITS, CliError, parse_length, set_dxf_unit, set_output_units)
+                     DXF_UNITS, JSON_UNITS, CliError, parse_length, set_dxf_unit, set_output_units,
+                     set_thickness_tolerance)
 
 SUBCOMMANDS = ("compile", "estimate", "nest", "validate", "convert", "queue", "plugin", "diag-bundle")
 EXIT_CODES = {EXIT_OK: "ok", EXIT_CHECK: "check failed", EXIT_USAGE: "usage", EXIT_INPUT: "input",
@@ -240,6 +241,7 @@ def main(argv: Optional[list[str]] = None, out: Any = None, err: Any = None) -> 
         assert fn is not None
         set_output_units(getattr(args, "units", None), getattr(args, "config", None))
         set_dxf_unit(getattr(args, "dxf_unit", None), getattr(args, "config", None))
+        set_thickness_tolerance(getattr(args, "config", None))
         code, result, text = fn(args)
         result = {"command": name, "ok": code == EXIT_OK, "exit_code": code, "units": JSON_UNITS, **result}
         _emit(result, as_json, text, out)

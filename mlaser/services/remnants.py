@@ -271,14 +271,17 @@ class RemnantStore:
 
     def available(self, material: str = "", thickness_mm: float = 0.0, tol: float = 0.05) -> list[Remnant]:
         """Available remnants, matching ``material`` / ``thickness_mm`` when given (largest
-        first)."""
+        first).  A thickness matches within ``tol`` mm or the thickness tolerance in force
+        (:mod:`mlaser.services.thickness`: a 0.190 in remnant is offered for a 0.1875 in job)."""
+        from . import thickness as _thickness
         out = []
         for r in self.items:
             if r.status != "available":
                 continue
             if material and r.material and r.material.lower() != material.lower():
                 continue
-            if thickness_mm and r.thickness_mm and abs(r.thickness_mm - thickness_mm) > tol:
+            if thickness_mm and r.thickness_mm and abs(r.thickness_mm - thickness_mm) > tol \
+                    and not _thickness.same(r.thickness_mm, thickness_mm):
                 continue
             out.append(r)
         out.sort(key=lambda r: -r.area_mm2)

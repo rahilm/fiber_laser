@@ -157,6 +157,7 @@ The one-shot tools (array, fill, round corners, fly-cut, bridge…) are operatio
 
 | Setting | Key | Default | What it does |
 |---|---|---|---|
+| Thickness tolerance | `material.thickness_tolerance_pct` | 3 % | How far apart two sheet thicknesses may be and still count as the same material, in percent of the thicker one. With 3 %, a technology for 3/16 in plate (0.1875 in) is used for the same plate sold as 0.190 in; 1/8 in and 11 gauge stay different. Used by the sheet check before a job starts, by the technology lookup of Nest and Orders and by the remnant list. 0: the thicknesses must be equal. |
 | Save the leftover of a nested sheet as a remnant | `plugin.run.remnant_auto` | on | After a nested sheet, offer its leftover as a remnant for later jobs. |
 | Smallest remnant width | `plugin.run.remnant_min_width` | 50 mm | Leftovers narrower than this are scrap, not remnants. |
 | Smallest remnant area | `plugin.run.remnant_min_area` | 40000 mm² | Leftovers smaller than this are scrap. |

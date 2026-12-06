@@ -323,9 +323,9 @@ class LayerInspector(QWidget):
             return {}
         box: list = []
         self.ctx.edit(lambda d: box.append(I.assign_recipe(d, self.store, tech, layers, joints=joints, rules=rules)),
-                      self.tr_.format("process.edit.apply", name=tech.key.label()))
+                      self.tr_.format("process.edit.apply", name=T.display_label(tech.key)))
         res = box[0] if box else {"layers": layers, "kept_layer": 0, "kept_parts": 0}
-        self.ctx.log(self.tr_.format("layer.assigned", name=tech.key.label(), layers=", ".join(map(str, layers)),
+        self.ctx.log(self.tr_.format("layer.assigned", name=T.display_label(tech.key), layers=", ".join(map(str, layers)),
                                      kept=res["kept_layer"], parts=res["kept_parts"]))
         self.refresh()
         self.changed.emit()

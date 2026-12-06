@@ -137,6 +137,8 @@ ENTRIES: tuple[Entry, ...] = tuple(
     + _e("costing", "ledger", "mlaser/ui/workspaces/report.py", "costing.gas_per_h", "costing.power_per_h",
          "costing.per_cut_m", "costing.per_pierce", "costing.material_per_m2")
     # ---------------------------------------------------------------- Run & Queue
+    # (the sheet check before a cut and every technology / remnant lookup by thickness)
+    + _e("run", "material", "mlaser/services/thickness.py", "material.thickness_tolerance_pct")
     + _e("run", "remnants", "mlaser/ui/workspaces/run.py", "plugin.run.remnant_auto", "plugin.run.remnant_min_width",
          "plugin.run.remnant_min_area")
     # ---------------------------------------------------------------- Network & API

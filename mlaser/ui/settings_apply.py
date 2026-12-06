@@ -9,6 +9,8 @@ reaches the running program at once:
 * ``shell.language``: the interface language;
 * ``import.dxf_unit``: the drawing unit of every DXF import of the process
   (:func:`mlaser.io.dxf_units.set_policy`; "auto" = what the file says);
+* ``material.thickness_tolerance_pct``: how far apart two sheet thicknesses may be and still
+  be the same stock (:func:`mlaser.services.thickness.apply_config`);
 * ``import.cleanup_on_open``: an opened drawing is cleaned up with the ``import.*`` values
   (the Optimize command's parameters, :func:`cleanup_params`); ``app.last_file`` records it.
 
@@ -18,6 +20,8 @@ shell, each with its own listener.
 from __future__ import annotations
 
 from typing import Any
+
+from mlaser.services import thickness as _thickness
 
 
 #: canvas ViewOptions attribute -> preference
@@ -100,6 +104,8 @@ def _changed(w: Any, key: str) -> None:
         apply_language(w)
     if key in ("*", "import.dxf_unit"):
         apply_dxf_unit(w.config)
+    if key in ("*", _thickness.SETTING):
+        _thickness.apply_config(w.config)
 
 
 def apply_dxf_unit(cfg: Any) -> str:
@@ -155,6 +161,7 @@ def install(w: Any) -> None:
     register_homes(cfg)
     apply_display(w)
     apply_dxf_unit(cfg)
+    _thickness.apply_config(cfg)
     apply_shell(w)            # (the start-up language is chosen by mlaser.ui.__main__: --lang wins)
     cfg.subscribe(lambda key: _changed(w, key))
     # the menu bar (shell/menubar.py, Native track) gives app.settings the platform's name

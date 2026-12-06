@@ -24,9 +24,10 @@ def _nz_split(v: str) -> tuple[str, int]:
 
 
 def thickness_label(v: float) -> str:
-    """A sheet thickness (mm, the technology key) in the display units: "3 mm", "0.118 in"."""
+    """A sheet thickness (mm, the technology key) in the display units: "3 mm", "0.1181 in".
+    The fine resolution, so 3/16 in (0.1875 in) and 0.190 in read as what they are."""
     from mlaser.services import units
-    return units.current().fmt(float(v), "length", trim=True)
+    return units.current().fmt(float(v), "small_length", trim=True)
 
 
 def _nz_label(v: str) -> str:

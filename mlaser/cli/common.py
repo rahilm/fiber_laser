@@ -150,26 +150,53 @@ def parse_tech(spec: str) -> dict:
             "nozzle": "/".join(bits[3:]) if len(bits) > 3 else ""}
 
 
+_TOL: dict[str, Any] = {"pct": None, "config": None}
+
+
+def set_thickness_tolerance(config_path: Optional[str] = None) -> None:
+    """The thickness tolerance of this run comes from the config's
+    ``material.thickness_tolerance_pct`` (resolved when the first technology is looked up)."""
+    _TOL.update(pct=None, config=config_path)
+
+
+def thickness_tolerance() -> float:
+    """The thickness tolerance of this run in percent (:mod:`mlaser.services.thickness`); like
+    the DXF unit it depends only on the config file, never on the process-wide value."""
+    from mlaser.services import thickness
+    if _TOL["pct"] is None:
+        try:
+            pct = float(config_service(_TOL["config"]).get(thickness.SETTING, thickness.DEFAULT_PCT))
+        except Exception:  # noqa: BLE001 - an unreadable config: the default
+            pct = thickness.DEFAULT_PCT
+        _TOL["pct"] = pct if 0.0 <= pct <= thickness.MAX_PCT else thickness.DEFAULT_PCT
+    return float(_TOL["pct"])
+
+
 def open_store(path: Optional[str] = None) -> Any:
     from mlaser.services.technology import TechnologyStore
     return TechnologyStore(path) if path else TechnologyStore()
 
 
 def find_technology(store: Any, spec: str) -> Any:
-    """The one technology record matching ``spec`` (:func:`parse_tech`)."""
+    """The one technology record matching ``spec`` (:func:`parse_tech`).  The thickness matches
+    within the thickness tolerance (:func:`thickness_tolerance`: ``S235/4.83`` finds the 4.76 mm
+    record); of several thicknesses that match, the nearest."""
+    from mlaser.services import thickness
     want = parse_tech(spec)
+    pct = thickness_tolerance()
     cands = []
     for t in store.all():
         k = t.key
         if want["material"].lower() not in k.material.lower():
             continue
-        if not math.isclose(float(k.thickness_mm), want["thickness"], abs_tol=1e-6):
+        if not thickness.same(float(k.thickness_mm), want["thickness"], pct):
             continue
         if want["gas"] and want["gas"].lower() != k.gas.lower():
             continue
         if want["nozzle"] and want["nozzle"].lower() != k.nozzle.lower():
             continue
         cands.append(t)
+    cands = thickness.nearest(cands, want["thickness"], key=lambda t: float(t.key.thickness_mm), pct=pct)
     exact = [t for t in cands if t.key.material.lower() == want["material"].lower()]
     if len(exact) == 1:
         return exact[0]
@@ -316,5 +343,5 @@ def parse_length(text: Any, what: str = "length") -> float:
 
 __all__ = ["CliError", "EXIT_OK", "EXIT_CHECK", "EXIT_USAGE", "EXIT_INPUT", "EXIT_FAILED", "EXIT_OUTPUT",
            "EXIT_REFUSED", "load_document", "save_document", "parse_tech", "open_store", "find_technology",
-           "apply_technology", "technology_ref", "config_service", "DXF_UNITS", "set_dxf_unit", "dxf_unit", "make_request", "plan", "plan_summary",
+           "apply_technology", "technology_ref", "config_service", "DXF_UNITS", "set_dxf_unit", "dxf_unit", "set_thickness_tolerance", "thickness_tolerance", "make_request", "plan", "plan_summary",
            "document_summary", "used_layers", "r", "JSON_UNITS", "set_output_units", "out_units", "parse_length"]

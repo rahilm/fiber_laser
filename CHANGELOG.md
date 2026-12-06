@@ -12,6 +12,24 @@ always listed, with the reason. Machine-safety fixes are marked **Safety**.
 
 ### Added
 
+- Process › Library: what a technology is for can be edited. The editor's first section,
+  *Material*, holds material, thickness, gas, nozzle and laser power; *Save version* renames
+  the record (same record, same history; layers that follow it keep following it). A name
+  another technology has is refused. *Save as new…* asks for all five instead of only a
+  material name.
+- Process › Library: *Delete…* (button, Delete key, right-click) takes the selected
+  technology, or every technology of the selected thickness or material, out of the library
+  after a confirmation that names the layers of the open drawing that use it. Layers that
+  follow a deleted technology keep their values and say *recipe deleted from the library*;
+  *Restore deleted…* brings a technology back with its history.
+- Importing one of the original program's craft / `LayerPara.xml` files asks what the file is
+  for (material and thickness started from the file name, nozzle, laser power, which of its
+  layers to take) instead of naming the record after the file.
+- Thickness tolerance for material matching: sheet thicknesses within 3 % of each other count
+  as the same stock (0.1875 in and 0.190 in, 11 gauge and 3 mm; not 1/8 in and 3 mm). Used by
+  the technology lookup of Nest and Orders (nearest matching thickness, said in the log), the
+  remnant list and `--tech` of the command line. Settings › Run and queue › *Thickness
+  tolerance* (`material.thickness_tolerance_pct`, 0 to 10 %, 0 = equal thicknesses only).
 - Parts list (deep review 2026-11): its own dock in Design and Process, with find (Ctrl/⌘+F),
   filters by layer and warnings, sorting, and selection kept in step with the canvas both
   ways. "Assign technology…" gives selected parts another technology in one undo step, by
@@ -122,6 +140,17 @@ always listed, with the reason. Machine-safety fixes are marked **Safety**.
 
 ### Changed
 
+- **Safety**: the check before a job starts that the sheet is the material the layers'
+  technologies are for now accepts a thickness within the thickness tolerance (3 % by
+  default, see Added) instead of 0.01 mm. Reason: a technology for 3/16 in (0.1875 in) was
+  refused for the same plate sold as 0.190 in, which taught operators to override the check.
+  Another material, or a thickness outside the tolerance (1/8 in values on 3 mm sheet), is
+  still a blocking error with the audited override. Set the tolerance to 0 for the old
+  behaviour.
+- A technology cannot be saved without a material name any more, nor with a negative or
+  non-numeric thickness.
+- Thicknesses in the Library's record list and the recipe picker show at the fine resolution
+  (0.1875 in, not 0.188 in).
 - **Safety**: the machine is disarmed when a laser job ends, is stopped or fails; the next
   Start asks to arm again. A hold at a breakpoint, Frame, Dry run, the job queue between
   sheets and the laser-test series keep the arming. Reason: an armed machine left behind

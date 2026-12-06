@@ -36,6 +36,8 @@ from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog,
 from mlaser.services import material_check as MC
 from mlaser.services import orders as O
 from mlaser.services import repair as R
+from mlaser.services import thickness as _thickness
+from mlaser.services.technology import display_label as _tech_label
 from mlaser.services.config import Setting
 from mlaser.services import units as U
 from mlaser.services.parts import RecognitionRules, recognize
@@ -839,17 +841,22 @@ class OrdersPlugin:
         """Material and thickness are set in one place: pick the technology for them (the
         Process selection when it matches, the only match, or the operator's choice), apply its
         layer values to the layers the nest parts use (one undo step) and select it in the
-        Process workspace."""
+        Process workspace.  The thickness matches within the thickness tolerance
+        (:mod:`mlaser.services.thickness`: a 0.190 in sheet takes the 3/16 in records); with
+        records for more than one matching thickness the nearest wins, and the log says when the
+        records are for another thickness than the sheet's."""
         from mlaser.model import LayerParams
         w = self.window
         store = self.store()
         if store is None or not material or not thickness:
             return None
-        cands = [t for t in store.all() if MC.same_material(t.key.material, t.key.thickness_mm, material, thickness)]
+        cands = _thickness.nearest(
+            [t for t in store.all() if MC.same_material(t.key.material, t.key.thickness_mm, material, thickness)],
+            thickness, key=lambda t: float(t.key.thickness_mm))
         if not cands:
             self.ctx.log(tr(w, "orders.msg.no_tech", "No technology for {material} {t} in the database: "
                             "apply one in the Process workspace", material=material,
-                            t=U.current().fmt(thickness, "length", trim=True)))
+                            t=U.current().fmt(thickness, "small_length", trim=True)))
             return None
         proc = self.process_ext()
         pws = getattr(proc, "workspace", None)
@@ -862,14 +869,19 @@ class OrdersPlugin:
             if not interactive:
                 tech = cands[0]
             else:
-                labels = [t.key.label() for t in cands]
+                labels = [_tech_label(t.key) for t in cands]
                 lab, ok = QInputDialog.getItem(w, tr(w, "orders.tech", "Technology"),
                                                tr(w, "orders.tech.pick", "Technology for {material} {t}:",
-                                                  material=material, t=U.current().fmt(thickness, "length", trim=True)),
+                                                  material=material, t=U.current().fmt(thickness, "small_length", trim=True)),
                                                labels, 0, False)
                 if not ok:
                     return None
                 tech = cands[labels.index(lab)]
+        if abs(float(tech.key.thickness_mm) - float(thickness)) > _thickness.MIN_MM:
+            fmt = U.current().fmt
+            self.ctx.log(tr(w, "orders.msg.tech_tolerance", "{tech} used for the {t} sheet (thickness tolerance "
+                            "{pct} %)", tech=_tech_label(tech.key), t=fmt(thickness, "small_length", trim=True),
+                            pct=f"{_thickness.tolerance_pct():g}"))
         geo = [q for np_ in (nest_parts or []) for q in np_.parts]
         layers = sorted({q.craft.layer for q in geo}) or sorted({p.craft.layer for p in w.document.parts}) or [0]
 
@@ -884,7 +896,7 @@ class OrdersPlugin:
             # parts keep their leads and kerf as drawn (set on the parts)
             I.pin_crafts([p for p in d.parts if p.craft.layer in layers])
             I.assign_recipe(d, store, tech, layers)
-        self.ctx.edit(fn, tr(w, "orders.undo.tech", "technology {name}", name=tech.key.label()))
+        self.ctx.edit(fn, tr(w, "orders.undo.tech", "technology {name}", name=_tech_label(tech.key)))
         # the layer values only: leads, kerf and micro-joints stay as the parts were drawn (a
         # lead added here could reach past the sheet edge the nest placed the part against)
         if pws is not None:
@@ -893,7 +905,7 @@ class OrdersPlugin:
                 pws.refresh_layers()
             except Exception:  # noqa: BLE001 - the Process view is only told
                 pass
-        self.ctx.log(trn(w, "orders.msg.tech", len(layers), name=tech.key.label(),
+        self.ctx.log(trn(w, "orders.msg.tech", len(layers), name=_tech_label(tech.key),
                          layers=", ".join(map(str, layers))))
         return tech
 

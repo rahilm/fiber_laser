@@ -355,7 +355,8 @@ def test_technology_editor_groups_hides_advanced_and_persists(win, app):
     ws = ext.workspace
     form = ws.editor.form
     sids = form.section_order()
-    assert sids[:4] == [s[0] for s in SECTIONS] and sids[-1] == "advanced"
+    # what the record is for comes first, then the cut values in the form's own order
+    assert sids[0] == "identity" and sids[1:5] == [s[0] for s in SECTIONS] and sids[-1] == "advanced"
     assert {"leads", "corners", "record"} <= set(sids)
     tech = ext.store.all()[0]
     ws.pick(tech.key)
