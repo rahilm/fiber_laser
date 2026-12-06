@@ -358,6 +358,10 @@ always listed, with the reason. Machine-safety fixes are marked **Safety**.
 
 ### Fixed
 
+- A Stop pressed while a Hold was still taking its resume point was lost: the Hold finished
+  afterwards and kept the job held, with its resume point, although Stop had been pressed (the
+  card was halted either way). Stop now waits for the Hold to finish and then ends the job
+  like a Stop pressed a moment later: "Stopped: resume point kept".
 - **Safety**: with the machine sitting idle on the real card, "link lost: no reply from the
   card for 15xx ms (idle, deadline 1500 ms)" came every twenty minutes or so, and "link
   restored" half a second later. The link lost about one network packet in 250. A status read

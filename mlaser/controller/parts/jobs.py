@@ -886,11 +886,14 @@ class JobRunnerPart(PartBase):
         # slow runner for a resume - found no worker, and the late one left a stale hold)
         ph = self._lc.state
         running = self._busy() or ph.starting
+        # a Hold that is still taking its breakpoint: this Stop waits for its end (do_stop)
+        pausing = ph.phase is P.PAUSING
         self._stop_reason = "stopped by operator"
         self._cancel.set()
         if running:
             # hold: no FIFO activity from the streamer (STOPPING; a Hold already taking the
-            # breakpoint stays PAUSING: it finishes, then this Stop drops the breakpoint)
+            # breakpoint stays PAUSING: it finishes, then this Stop drops the breakpoint,
+            # pause_ended below)
             self._lc.go(P.STOPPING, "stop", frm=(P.STARTING, P.RUNNING, P.HOLDING))
             st = self._streamer
             if st is not None and hasattr(st, "set_cancel"):
@@ -899,12 +902,20 @@ class JobRunnerPart(PartBase):
         self._jog_active = False
         audit("stop", running=running, breakpoint=self.breakpoint is not None)
 
+        def pause_ended() -> None:
+            # the Hold's end sets the breakpoint and leaves PAUSING once the worker has ended.
+            # A Stop that came before it found no breakpoint to drop, and the Hold's end then
+            # set one: the job stayed held although Stop had been pressed
+            if pausing:
+                self._lc.wait_for(lambda st: st.phase is not P.PAUSING, 12.0)
+
         def do_stop():
             try:
                 if self._sup.connected:
                     if running:
                         self._sup.safe_halt("stop")
                     else:
+                        pause_ended()           # (halted by the Hold; its breakpoint decides below)
                         mc = self._mc
                         if self.breakpoint is None and self._s.connected and mc is not None:
                             self._try("stop", mc.command, [CANCEL_CMD])
@@ -913,11 +924,12 @@ class JobRunnerPart(PartBase):
                 w = self._worker
                 if w is not None and w is not threading.current_thread():
                     w.join(timeout=10.0)
+                pause_ended()
                 self._lc.end_job("stopped", frm=(P.STOPPING,))
                 bp = self.breakpoint
                 had_bp = bp is not None
                 self.breakpoint = None
-                if had_bp and not running:      # a paused / faulted job is abandoned
+                if had_bp and (pausing or not running):     # a paused / faulted job is abandoned
                     # ... but its resume point is kept, never silently thrown away (UX audit
                     # W17): "Stopped: resume point kept · Resume · Discard"
                     self.kept_breakpoint = bp

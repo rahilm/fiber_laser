@@ -146,6 +146,37 @@ def test_hold_then_stop_while_held(seam_ctl):
     assert ctl.state().mode == "ready" and not ctl.fsm.armed
 
 
+@pytest.mark.parametrize("worker", ["running", "ended"])
+def test_stop_while_the_hold_is_taking_its_breakpoint(seam_ctl, monkeypatch, worker):
+    """A Stop pressed while a Hold is still taking its breakpoint (PAUSING) ends the job like
+    one pressed a moment later.  It came first before: it found no breakpoint to drop, the
+    Hold's end then set one, and the job stayed held although Stop had been pressed (CI and a
+    local run: the Run screen never showed "stopped", tests/test_run_recut.py)."""
+    ctl, clock = seam_ctl()
+    mid_job(ctl, clock, rect_doc())
+    gate, real = threading.Event(), ctl._set_breakpoint
+
+    def set_breakpoint(*a, **kw):
+        assert gate.wait(30)
+        return real(*a, **kw)
+    monkeypatch.setattr(ctl, "_set_breakpoint", set_breakpoint)
+    ctl.pause()
+    assert ctl.job_phase() is P.PAUSING
+    if worker == "ended":                           # the stream is over, the breakpoint not yet set
+        clock.release()
+        assert ctl.wait_job(30)
+        assert ctl.job_phase() is P.PAUSING and ctl.breakpoint is None
+    done = ctl.stop()
+    clock.release()
+    assert ctl.wait_job(30)
+    assert ctl.state().mode == "pause"              # never "ready" in between
+    gate.set()
+    assert done.wait(30)
+    assert ctl._lc.wait_for(lambda st: st.phase is P.IDLE, 30)
+    assert ctl.job_phase() is P.IDLE and ctl.breakpoint is None and ctl.kept_breakpoint is not None
+    assert ctl.state().mode == "ready" and not ctl.job_active() and not ctl.fsm.armed
+
+
 def test_stop_holds_the_streamer_then_ends_the_phase(seam_ctl):
     ctl, clock = seam_ctl()
     mid_job(ctl, clock, rect_doc())
