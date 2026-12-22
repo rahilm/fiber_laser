@@ -526,7 +526,7 @@ fn solve_sheet_pass(
         let part = &parts[pidx];
         let mut need = remaining[pidx];
         while need > 0 {
-            if Instant::now() >= deadline {
+            if !records.is_empty() && Instant::now() >= deadline {
                 break;
             }
             let mut placed_here = false;
@@ -703,10 +703,10 @@ pub fn nest_jagua(
     opts: &NestOptions,
 ) -> Result<NestResult, NestError> {
     let time_limit = opts.time_limit_s.max(0.05);
-    let deadline = Instant::now() + std::time::Duration::from_secs_f64(time_limit);
 
     let importer = make_importer(opts.spacing_mm)?;
     let prepared = prepare_parts(parts, opts, &importer)?;
+    let deadline = Instant::now() + std::time::Duration::from_secs_f64(time_limit);
 
     let mut result = NestResult::default();
     if prepared.is_empty() || sheets.is_empty() {
@@ -754,8 +754,8 @@ pub fn nest_jagua(
             continue;
         }
         let (base_container, sheet_net_area) = build_sheet_container(sheet, opts, &importer)?;
-        for _copy in 0..sheet.quantity {
-            if remaining.iter().all(|&q| q == 0) || Instant::now() >= deadline {
+        for copy in 0..sheet.quantity {
+            if remaining.iter().all(|&q| q == 0) || (copy > 0 && Instant::now() >= deadline) {
                 break;
             }
             let mut best: Option<SheetSolve> = None;

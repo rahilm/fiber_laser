@@ -487,10 +487,7 @@ impl MlaserApp {
             return;
         }
 
-        let opts = NestOptions {
-            time_limit_s: 1.0,
-            ..Default::default()
-        };
+        let opts = NestOptions::default();
         match nest_jagua(&self.nest_job.parts, &self.nest_job.sheets, &opts) {
             Ok(result) => {
                 self.nest_job.result = result;
