@@ -3,6 +3,8 @@
 
 use crate::commands_catalog::{self, HARDWARE_SETTINGS_SECTIONS};
 use crate::dialogs_wizards::WizardKind;
+use crate::gamepad_ui::{show_gamepad_inline_panel, show_mpg_status_pill};
+use crate::onshape_ui::{OnshapeUiAction, OnshapeUiState};
 use crate::safety_chrome::{HoldToFireButton, JogPad, SafetyChromeEvent};
 use crate::shell::{DockFoldState, format_machine_coord_ltr};
 use crate::widgets::{
@@ -10,9 +12,11 @@ use crate::widgets::{
 };
 use egui::{Color32, RichText, Role, WidgetInfo, vec2};
 use mlaser_canvas::{CadCanvasState, CraftPickKind, DrawToolKind};
-use mlaser_plugin_onshape::OnshapeWorkspaceState;
+use mlaser_nest::NestJob;
+use mlaser_plugin_gamepad::{GamepadHudSnapshot, GamepadPendantService};
 use mlaser_services::usermodes::UserMode;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -124,6 +128,9 @@ pub enum WorkspaceAction {
     Safety(SafetyChromeEvent),
     OpenWizard(WizardKind),
     OpenImportReview,
+    OpenOnshapeImport,
+    OpenGamepadPendant,
+    RunNest,
     OpenSettings,
     RunCommand(String),
     ExportCsv,
@@ -140,6 +147,7 @@ pub fn show_design_workspace(
     canvas: &mut CadCanvasState,
     part_list: &mut PartList,
     jog_pad: &mut JogPad,
+    gamepad_snap: Option<&GamepadHudSnapshot>,
     log_lines: &[String],
     fold: DockFoldState,
     now_ms: u64,
@@ -257,6 +265,7 @@ pub fn show_design_workspace(
             canvas: &'a mut CadCanvasState,
             part_list: &'a mut PartList,
             jog_pad: &'a mut JogPad,
+            gamepad_snap: Option<&'a GamepadHudSnapshot>,
             log_lines: &'a [String],
             now_ms: u64,
             inherited_fields: &'a mut [InheritedField],
@@ -278,6 +287,9 @@ pub fn show_design_workspace(
                     2 => self.part_list.show(ui),
                     3 => show_properties_panel(ui, self.inherited_fields),
                     4 => {
+                        if show_mpg_status_pill(ui, self.gamepad_snap) {
+                            *self.action = Some(WorkspaceAction::OpenGamepadPendant);
+                        }
                         if let Some(evt) = self.jog_pad.show(ui, self.now_ms) {
                             *self.action = Some(WorkspaceAction::Safety(evt));
                         }
@@ -302,6 +314,7 @@ pub fn show_design_workspace(
             canvas,
             part_list,
             jog_pad,
+            gamepad_snap,
             log_lines,
             now_ms,
             inherited_fields,
@@ -343,6 +356,9 @@ pub fn show_design_workspace(
                 show_properties_panel(ui, inherited_fields);
                 ui.separator();
                 ui.strong("Quick Jog");
+                if show_mpg_status_pill(ui, gamepad_snap) {
+                    action = Some(WorkspaceAction::OpenGamepadPendant);
+                }
                 if let Some(evt) = jog_pad.show(ui, now_ms) {
                     action = Some(WorkspaceAction::Safety(evt));
                 }
@@ -525,7 +541,9 @@ pub fn show_nest_workspace(
     ui: &mut egui::Ui,
     ws: &mut NestWorkspace,
     sheet_view: &mut SheetView,
-    onshape: &mut OnshapeWorkspaceState,
+    nest_job: &NestJob,
+    onshape_ui: &mut OnshapeUiState,
+    onshape_actions: &mut Vec<OnshapeUiAction>,
 ) -> Option<WorkspaceAction> {
     let mut action = None;
     ui.horizontal_wrapped(|ui| {
@@ -542,7 +560,7 @@ pub fn show_nest_workspace(
 
     match ws.sub_tab {
         0 => {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Sheet:");
                 ui.add(
                     egui::DragValue::new(&mut ws.sheet_width_mm)
@@ -555,26 +573,85 @@ pub fn show_nest_workspace(
                         .range(100.0..=3000.0)
                         .suffix(" mm"),
                 );
+                if ui.button("Import File…").clicked() {
+                    action = Some(WorkspaceAction::OpenImportReview);
+                }
+                let onshape_btn = ui.button("Import from Onshape…");
+                onshape_btn.widget_info(|| {
+                    WidgetInfo::labeled(Role::Button, true, "Import from Onshape…")
+                });
+                if onshape_btn.clicked() {
+                    action = Some(WorkspaceAction::OpenOnshapeImport);
+                }
+                ui.menu_button("Import...", |ui| {
+                    if ui.button("Import Local DXF / SVG…").clicked() {
+                        action = Some(WorkspaceAction::OpenImportReview);
+                        ui.close();
+                    }
+                    if ui.button("Import from Onshape…").clicked() {
+                        action = Some(WorkspaceAction::OpenOnshapeImport);
+                        ui.close();
+                    }
+                });
                 if ui.button("Run Nest").clicked() {
-                    sheet_view.width_mm = ws.sheet_width_mm;
-                    sheet_view.height_mm = ws.sheet_height_mm;
-                    sheet_view.utilisation = (sheet_view.utilisation + 0.02).min(0.92);
+                    action = Some(WorkspaceAction::RunNest);
                 }
                 if ui.button("Send to Queue").clicked() {
                     action = Some(WorkspaceAction::RunCommand("nest.send_queue".to_string()));
                 }
             });
             sheet_view.show(ui);
+            if !nest_job.parts.is_empty() {
+                ui.separator();
+                ui.strong("Nested Parts");
+                egui::Grid::new("nested_parts_summary_grid")
+                    .striped(true)
+                    .num_columns(4)
+                    .spacing(vec2(16.0, 4.0))
+                    .show(ui, |ui| {
+                        ui.strong("Part Name");
+                        ui.strong("W×H mm");
+                        ui.strong("Qty");
+                        ui.strong("Placed");
+                        ui.end_row();
+                        for np in &nest_job.parts {
+                            let (w, h) = part_bbox_dims(np);
+                            let placed = nest_job.result.placed.get(&np.id).copied().unwrap_or(0);
+                            ui.label(&np.name);
+                            ui.label(RichText::new(format!("{w:.1}×{h:.1}")).monospace());
+                            ui.label(RichText::new(format!("{}", np.quantity)).monospace());
+                            ui.label(RichText::new(format!("{placed}")).monospace());
+                            ui.end_row();
+                        }
+                    });
+            }
             ui.separator();
             ui.label("Run thumbnail:");
             sheet_view.show_thumbnail(ui);
         }
         1 => {
             ui.heading("Order Book");
-            ui.horizontal(|ui| {
-                if ui.button("Import DXF (Review)…").clicked() {
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Import File…").clicked() {
                     action = Some(WorkspaceAction::OpenImportReview);
                 }
+                let onshape_btn = ui.button("Import from Onshape…");
+                onshape_btn.widget_info(|| {
+                    WidgetInfo::labeled(Role::Button, true, "Import from Onshape…")
+                });
+                if onshape_btn.clicked() {
+                    action = Some(WorkspaceAction::OpenOnshapeImport);
+                }
+                ui.menu_button("Import...", |ui| {
+                    if ui.button("Import Local DXF / SVG…").clicked() {
+                        action = Some(WorkspaceAction::OpenImportReview);
+                        ui.close();
+                    }
+                    if ui.button("Import from Onshape…").clicked() {
+                        action = Some(WorkspaceAction::OpenOnshapeImport);
+                        ui.close();
+                    }
+                });
             });
             egui::Grid::new("orders_grid")
                 .striped(true)
@@ -599,27 +676,7 @@ pub fn show_nest_workspace(
                 });
         }
         2 => {
-            ui.heading("Onshape CAD Import Plugin");
-            ui.horizontal(|ui| {
-                ui.label("Document URL:");
-                ui.add(
-                    egui::TextEdit::singleline(&mut onshape.document_url)
-                        .hint_text("https://cad.onshape.com/documents/…")
-                        .desired_width(280.0),
-                );
-                if ui.button("Load").clicked() {
-                    onshape.status_message = "Ready (offline demo mode)".to_string();
-                }
-            });
-            ui.label(
-                RichText::new(if onshape.status_message.is_empty() {
-                    "Disconnected — configure Onshape API credentials in Plugins settings."
-                } else {
-                    &onshape.status_message
-                })
-                .small()
-                .weak(),
-            );
+            onshape_actions.extend(onshape_ui.show_inline_panel(ui));
         }
         _ => {
             ui.heading("Declarative Wasm Plugin Panels");
@@ -627,6 +684,28 @@ pub fn show_nest_workspace(
         }
     }
     action
+}
+
+fn part_bbox_dims(np: &mlaser_nest::NestPart) -> (f64, f64) {
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for p in &np.parts {
+        for c in &p.contours {
+            for xy in mlaser_nest::shapes::contour_ring(c, 0.5) {
+                min_x = min_x.min(xy[0]);
+                min_y = min_y.min(xy[1]);
+                max_x = max_x.max(xy[0]);
+                max_y = max_y.max(xy[1]);
+            }
+        }
+    }
+    if min_x.is_finite() {
+        ((max_x - min_x).max(0.0), (max_y - min_y).max(0.0))
+    } else {
+        (0.0, 0.0)
+    }
 }
 
 /// Render the exclusive **Run** workspace (`Ctrl+4`): touch-first `56–78px` primary controls,
@@ -835,6 +914,7 @@ pub fn show_machine_workspace(
     mode: UserMode,
     jog_pad: &mut JogPad,
     hold_to_fire: &mut HoldToFireButton,
+    gamepad_service: Option<&Arc<GamepadPendantService>>,
     now_ms: u64,
     dt_s: f64,
 ) -> Option<WorkspaceAction> {
@@ -874,16 +954,33 @@ pub fn show_machine_workspace(
         }
         1 => {
             ui.heading("Homing & Manual Jog");
-            ui.horizontal_top(|ui| {
-                if let Some(evt) = jog_pad.show(ui, now_ms) {
-                    action = Some(WorkspaceAction::Safety(evt));
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.strong("Native Gamepad MPG Pendant");
+                if let Some(svc) = gamepad_service {
+                    let (estop_clicked, open_modal) = show_gamepad_inline_panel(ui, svc);
+                    if estop_clicked {
+                        action = Some(WorkspaceAction::Safety(SafetyChromeEvent::EmergencyHalt {
+                            source: "Gamepad MPG E-Stop".to_string(),
+                        }));
+                    } else if open_modal {
+                        action = Some(WorkspaceAction::OpenGamepadPendant);
+                    }
+                } else if show_mpg_status_pill(ui, None) {
+                    action = Some(WorkspaceAction::OpenGamepadPendant);
                 }
+                ui.add_space(8.0);
                 ui.separator();
-                ui.vertical(|ui| {
-                    ui.strong("Manual Beam Test");
-                    if let Some(evt) = hold_to_fire.show(ui, dt_s) {
+                ui.horizontal_top(|ui| {
+                    if let Some(evt) = jog_pad.show(ui, now_ms) {
                         action = Some(WorkspaceAction::Safety(evt));
                     }
+                    ui.separator();
+                    ui.vertical(|ui| {
+                        ui.strong("Manual Beam Test");
+                        if let Some(evt) = hold_to_fire.show(ui, dt_s) {
+                            action = Some(WorkspaceAction::Safety(evt));
+                        }
+                    });
                 });
             });
         }

@@ -115,6 +115,11 @@ impl SecretStore {
         !self.get(name).is_empty()
     }
 
+    /// Delete the secret stored under `name` (no-op if absent).
+    pub fn delete(&self, name: &str) -> Result<(), SecretError> {
+        self.set(name, "")
+    }
+
     /// Store `value` under `name` (empty string deletes the secret).
     pub fn set(&self, name: &str, value: &str) -> Result<(), SecretError> {
         let kr_opt = self.keyring.lock().clone();

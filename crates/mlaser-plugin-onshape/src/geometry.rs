@@ -1,6 +1,6 @@
-//! 3D B-rep planar face grouping, pocket/boss tie-breaking, plane thickness calculation,
-//! and exact line/arc/circle/spline 2D projection matching
-//! `test-fixtures/domain_vectors.json["onshape_geometry"]`.
+//! 3D B-rep planar face extraction, automatic largest surface-area face selection,
+//! optional legacy pocket/boss side-sum selection, plane & volume thickness calculation,
+//! and exact line/arc/circle/spline projection (with optional `/tessellatededges` fallback).
 
 use mlaser_model::py312_fsum;
 use serde::{Deserialize, Serialize};
@@ -11,7 +11,8 @@ use thiserror::Error;
 const M2MM: f64 = 1000.0;
 const CHORD_TOL_MM: f64 = 0.02;
 const CLOSE_TOL_MM: f64 = 0.01;
-const TIE_REL: f64 = 0.01;
+const LEGACY_TIE_REL: f64 = 0.01;
+const EXACT_TIE_REL: f64 = 1e-4;
 const PARALLEL: f64 = 1.0 - 1e-6;
 const TAU: f64 = std::f64::consts::TAU;
 
@@ -103,10 +104,45 @@ const DIR_NAMES: [(Vec3, &str); 6] = [
 pub enum OnshapeGeometryError {
     #[error("invalid Onshape body JSON: {0}")]
     InvalidJson(String),
+    #[error("no SOLID body found for '{0}' (sheet, wire, and mesh bodies are rejected)")]
+    NoSolidBody(String),
     #[error("no planar faces found in body '{0}'")]
     NoPlanarFaces(String),
     #[error("unsupported curve geometry: {0}")]
     UnsupportedCurve(String),
+}
+
+/// Strategy for choosing which planar face of a solid body becomes the 2D cut profile.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FaceSelectionMode {
+    /// **Default**: pick the single planar face with the strictly largest surface area.
+    /// Blind pockets, counterbores, and recessed engravings shrink the pocketed face's area,
+    /// so the clean full-area opposite face wins automatically with zero pocket artifacts.
+    #[default]
+    LargestFace,
+    /// Legacy router-oriented heuristic: sum coplanar face areas by normal and prefer the side
+    /// with pockets/bosses on `<= 1%` area ties.
+    SideWithFeatures,
+    /// Manually override face selection by Onshape face ID (falls back to `LargestFace` if missing).
+    OverrideFaceId(String),
+}
+
+impl FaceSelectionMode {
+    pub fn as_config_str(&self) -> &'static str {
+        match self {
+            Self::LargestFace => "largest_face",
+            Self::SideWithFeatures => "side_with_features",
+            Self::OverrideFaceId(_) => "override",
+        }
+    }
+
+    pub fn from_config_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "side_with_features" => Self::SideWithFeatures,
+            _ => Self::LargestFace,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -224,7 +260,7 @@ pub struct ProjectedPrim {
 }
 
 impl ProjectedPrim {
-    fn start(&self) -> [f64; 2] {
+    pub fn start(&self) -> [f64; 2] {
         match self.kind.as_str() {
             "arc" => polar(
                 self.center,
@@ -236,7 +272,7 @@ impl ProjectedPrim {
         }
     }
 
-    fn end(&self) -> [f64; 2] {
+    pub fn end(&self) -> [f64; 2] {
         match self.kind.as_str() {
             "arc" => polar(
                 self.center,
@@ -264,7 +300,24 @@ impl ProjectedPrim {
         self.center = [self.center[0] + dx, self.center[1] + dy];
     }
 
-    fn bbox(&self) -> [f64; 4] {
+    pub fn sample_points(&self, tol_mm: f64) -> Vec<[f64; 2]> {
+        match self.kind.as_str() {
+            "line" | "poly" => self.pts.clone(),
+            "circle" => sample_arc(self.center, self.radius, 0.0, 360.0, tol_mm),
+            "arc" => {
+                let rem = (self.a1 - self.a0).rem_euclid(360.0);
+                let sweep = if rem == 0.0 { 360.0 } else { rem };
+                let mut pts = sample_arc(self.center, self.radius, self.a0, sweep, tol_mm);
+                if self.reversed {
+                    pts.reverse();
+                }
+                pts
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn bbox(&self) -> [f64; 4] {
         if self.kind == "circle" {
             let [cx, cy] = self.center;
             let r = self.radius;
@@ -312,28 +365,78 @@ pub struct ProjectedLoop {
 }
 
 impl ProjectedLoop {
-    fn bbox(&self) -> [f64; 4] {
-        let mut x0 = f64::INFINITY;
-        let mut y0 = f64::INFINITY;
-        let mut x1 = f64::NEG_INFINITY;
-        let mut y1 = f64::NEG_INFINITY;
+    pub fn bbox(&self) -> [f64; 4] {
+        loop_bbox(self)
+    }
+
+    /// Sampled polygon area (mm²) using CPython 3.12 `py312_fsum` shoelace summation.
+    pub fn area_mm2(&self) -> f64 {
+        let mut pts: Vec<[f64; 2]> = Vec::new();
         for p in &self.prims {
-            let b = p.bbox();
-            x0 = x0.min(b[0]);
-            y0 = y0.min(b[1]);
-            x1 = x1.max(b[2]);
-            y1 = y1.max(b[3]);
+            let s = p.sample_points(CHORD_TOL_MM);
+            if pts.is_empty() {
+                pts.extend(s);
+            } else if let Some(rest) = s.get(1..) {
+                pts.extend_from_slice(rest);
+            }
         }
-        if !x0.is_finite() {
-            [0.0, 0.0, 0.0, 0.0]
-        } else {
-            [x0, y0, x1, y1]
+        if pts.len() < 3 {
+            return 0.0;
         }
+        let n = pts.len();
+        let terms = (0..n).map(|i| {
+            let j = (i + 1) % n;
+            pts[i][0] * pts[j][1] - pts[j][0] * pts[i][1]
+        });
+        py312_fsum(terms).abs() * 0.5
+    }
+}
+
+/// Compute `[min_x, min_y, max_x, max_y]` of a projected loop.
+pub fn loop_bbox(lp: &ProjectedLoop) -> [f64; 4] {
+    let mut x0 = f64::INFINITY;
+    let mut y0 = f64::INFINITY;
+    let mut x1 = f64::NEG_INFINITY;
+    let mut y1 = f64::NEG_INFINITY;
+    for p in &lp.prims {
+        let b = p.bbox();
+        x0 = x0.min(b[0]);
+        y0 = y0.min(b[1]);
+        x1 = x1.max(b[2]);
+        y1 = y1.max(b[3]);
+    }
+    if !x0.is_finite() {
+        [0.0, 0.0, 0.0, 0.0]
+    } else {
+        [x0, y0, x1, y1]
+    }
+}
+
+/// Compute `[min_x, min_y, max_x, max_y]` of an entire [`ExtrudedProfile`].
+pub fn profile_bbox(profile: &ExtrudedProfile) -> [f64; 4] {
+    let mut x0 = f64::INFINITY;
+    let mut y0 = f64::INFINITY;
+    let mut x1 = f64::NEG_INFINITY;
+    let mut y1 = f64::NEG_INFINITY;
+    for lp in std::iter::once(&profile.outer).chain(profile.holes.iter()) {
+        if lp.prims.is_empty() {
+            continue;
+        }
+        let b = loop_bbox(lp);
+        x0 = x0.min(b[0]);
+        y0 = y0.min(b[1]);
+        x1 = x1.max(b[2]);
+        y1 = y1.max(b[3]);
+    }
+    if !x0.is_finite() {
+        [0.0, 0.0, 0.0, 0.0]
+    } else {
+        [x0, y0, x1, y1]
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct FaceCandidate {
+pub struct PlanarFaceCandidate {
     pub face_id: String,
     pub label: String,
     pub plane: FacePlane,
@@ -345,18 +448,39 @@ pub struct FaceCandidate {
     pub is_boss: bool,
 }
 
+/// Backward-compatible alias for [`PlanarFaceCandidate`].
+pub type FaceCandidate = PlanarFaceCandidate;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExtrudedProfile {
     pub body_id: String,
+    #[serde(default)]
+    pub body_material: String,
     pub chosen_face_id: String,
     pub face_label: String,
     pub choice_reason: String,
     pub planar_face_count: usize,
+    pub width_mm: f64,
+    pub height_mm: f64,
+    pub outer_area_mm2: f64,
+    pub face_area_mm2: f64,
+    pub hole_count: usize,
+    pub thickness_mm: Option<f64>,
     pub plane_thickness_mm: Option<f64>,
+    pub volume_thickness_mm: Option<f64>,
     pub exact_edges: usize,
+    pub evaluated_edges: usize,
     pub tessellated_edges: usize,
+    pub closed: bool,
+    pub max_gap_mm: f64,
+    #[serde(default)]
+    pub need_tessellation: Vec<String>,
+    #[serde(default)]
+    pub notes: Vec<String>,
     pub outer: ProjectedLoop,
     pub holes: Vec<ProjectedLoop>,
+    #[serde(default)]
+    pub available_faces: Vec<PlanarFaceCandidate>,
 }
 
 #[derive(Debug, Clone)]
@@ -375,6 +499,7 @@ impl PlanarFaceData<'_> {
 
 struct ParsedBody<'a> {
     id: String,
+    material: String,
     faces: Vec<&'a Value>,
     edges: BTreeMap<String, &'a Value>,
     vertices: BTreeMap<String, Vec3>,
@@ -401,9 +526,18 @@ fn pref_rank(n: Vec3) -> usize {
 
 fn parse_vec(v: &Value) -> Result<Vec3, OnshapeGeometryError> {
     if let Some(obj) = v.as_object() {
-        let x = obj.get("x").and_then(Value::as_f64).unwrap_or(0.0);
-        let y = obj.get("y").and_then(Value::as_f64).unwrap_or(0.0);
-        let z = obj.get("z").and_then(Value::as_f64).unwrap_or(0.0);
+        let x = obj
+            .get("x")
+            .and_then(Value::as_f64)
+            .ok_or_else(|| OnshapeGeometryError::InvalidJson("vector missing numeric x".into()))?;
+        let y = obj
+            .get("y")
+            .and_then(Value::as_f64)
+            .ok_or_else(|| OnshapeGeometryError::InvalidJson("vector missing numeric y".into()))?;
+        let z = obj
+            .get("z")
+            .and_then(Value::as_f64)
+            .ok_or_else(|| OnshapeGeometryError::InvalidJson("vector missing numeric z".into()))?;
         return Ok(Vec3 { x, y, z });
     }
     if let Some(arr) = v.as_array()
@@ -446,11 +580,28 @@ fn outward_normal(face: &Value, surf: &Value) -> Result<Vec3, OnshapeGeometryErr
     if flip { Ok(n) } else { Ok(n.mul(-1.0)) }
 }
 
+fn is_solid_body(b: &Value) -> bool {
+    let t = b
+        .get("type")
+        .or_else(|| b.get("bodyType"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    t.eq_ignore_ascii_case("SOLID")
+}
+
 fn parse_body_obj<'a>(body_val: &'a Value) -> ParsedBody<'a> {
     let id = body_val
         .get("id")
         .and_then(Value::as_str)
         .unwrap_or("")
+        .to_string();
+    let material = body_val
+        .get("properties")
+        .and_then(|p| p.get("material"))
+        .and_then(|m| m.get("displayName").or_else(|| m.get("name")))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
         .to_string();
     let faces: Vec<&'a Value> = body_val
         .get("faces")
@@ -500,7 +651,14 @@ fn parse_body_obj<'a>(body_val: &'a Value) -> ParsedBody<'a> {
         let Ok(plane) = FacePlane::from_origin_normal(origin, n) else {
             continue;
         };
-        let area_m2 = f.get("area").and_then(Value::as_f64).unwrap_or(0.0);
+        let area_m2 = f
+            .get("area")
+            .and_then(Value::as_f64)
+            .filter(|a| a.is_finite() && *a > 0.0)
+            .unwrap_or(0.0);
+        if area_m2 <= 0.0 {
+            continue;
+        }
         let loops: Vec<&'a Value> = f
             .get("loops")
             .and_then(Value::as_array)
@@ -520,6 +678,7 @@ fn parse_body_obj<'a>(body_val: &'a Value) -> ParsedBody<'a> {
     }
     ParsedBody {
         id,
+        material,
         faces,
         edges,
         vertices,
@@ -527,26 +686,50 @@ fn parse_body_obj<'a>(body_val: &'a Value) -> ParsedBody<'a> {
     }
 }
 
+/// Strictly select a `SOLID` body object from a body or `bodies` response.
+/// Rejects `SHEET`, `WIRE`, `MESH`, and construction bodies with [`OnshapeGeometryError::NoSolidBody`].
+pub fn parse_body_response(json: &Value, body_id: &str) -> Result<Value, OnshapeGeometryError> {
+    if json.get("faces").is_some() {
+        let has_type = json.get("type").is_some() || json.get("bodyType").is_some();
+        if has_type && !is_solid_body(json) {
+            return Err(OnshapeGeometryError::NoSolidBody(body_id.to_string()));
+        }
+        return Ok(json.clone());
+    }
+    let bodies = json
+        .get("bodies")
+        .and_then(Value::as_array)
+        .ok_or_else(|| OnshapeGeometryError::InvalidJson("missing 'bodies' array".into()))?;
+    let solids: Vec<&Value> = bodies
+        .iter()
+        .filter(|b| b.is_object() && is_solid_body(b))
+        .collect();
+    if solids.is_empty() {
+        return Err(OnshapeGeometryError::NoSolidBody(body_id.to_string()));
+    }
+    if !body_id.is_empty()
+        && let Some(hit) = solids
+            .iter()
+            .find(|b| b.get("id").and_then(Value::as_str) == Some(body_id))
+    {
+        return Ok((*hit).clone());
+    }
+    Ok(solids[0].clone())
+}
+
 fn unwrap_body<'a>(json: &'a Value) -> Result<&'a Value, OnshapeGeometryError> {
     if json.get("faces").is_some() {
+        let has_type = json.get("type").is_some() || json.get("bodyType").is_some();
+        if has_type && !is_solid_body(json) {
+            return Err(OnshapeGeometryError::NoSolidBody(String::new()));
+        }
         return Ok(json);
     }
     if let Some(bodies) = json.get("bodies").and_then(Value::as_array) {
-        let obj_bodies: Vec<&'a Value> = bodies.iter().filter(|b| b.is_object()).collect();
-        if obj_bodies.is_empty() {
-            return Err(OnshapeGeometryError::NoPlanarFaces(String::new()));
-        }
-        if let Some(solid) = obj_bodies.iter().find(|b| {
-            let t = b
-                .get("type")
-                .and_then(Value::as_str)
-                .unwrap_or("SOLID")
-                .to_ascii_uppercase();
-            t == "SOLID" || t.is_empty()
-        }) {
+        if let Some(solid) = bodies.iter().find(|b| b.is_object() && is_solid_body(b)) {
             return Ok(solid);
         }
-        return Ok(obj_bodies[0]);
+        return Err(OnshapeGeometryError::NoSolidBody(String::new()));
     }
     Err(OnshapeGeometryError::InvalidJson(
         "expected body object or bodies response".into(),
@@ -556,6 +739,27 @@ fn unwrap_body<'a>(json: &'a Value) -> Result<&'a Value, OnshapeGeometryError> {
 fn polar(c: [f64; 2], r: f64, deg: f64) -> [f64; 2] {
     let a = deg.to_radians();
     [c[0] + r * a.cos(), c[1] + r * a.sin()]
+}
+
+fn arc_step_rad(r: f64, tol: f64) -> f64 {
+    if r <= tol {
+        std::f64::consts::FRAC_PI_4
+    } else {
+        (2.0 * (1.0 - tol / r).max(-1.0).acos()).max(1e-4)
+    }
+}
+
+fn sample_arc(
+    center: [f64; 2],
+    radius: f64,
+    a0_deg: f64,
+    sweep_deg: f64,
+    tol: f64,
+) -> Vec<[f64; 2]> {
+    let n = ((sweep_deg.to_radians().abs() / arc_step_rad(radius, tol)).ceil() as usize).max(8);
+    (0..=n)
+        .map(|i| polar(center, radius, a0_deg + sweep_deg * (i as f64) / (n as f64)))
+        .collect()
 }
 
 fn dist2(a: [f64; 2], b: [f64; 2]) -> f64 {
@@ -581,6 +785,7 @@ fn adaptive_sample(
     min_seg: usize,
     depth: usize,
 ) -> Vec<[f64; 2]> {
+    #[allow(clippy::too_many_arguments)]
     fn rec(
         f: &dyn Fn(f64) -> [f64; 2],
         a: f64,
@@ -644,6 +849,9 @@ fn find_span(n: usize, p: usize, t: f64, knots: &[f64]) -> usize {
     let mut hi = n + 1;
     let mut mid = (lo + hi) / 2;
     while t < knots[mid] || t >= knots[mid + 1] {
+        if mid == lo && hi - lo <= 1 {
+            break;
+        }
         if t < knots[mid] {
             hi = mid;
         } else {
@@ -667,16 +875,39 @@ struct BSpline {
 impl BSpline {
     fn from_json(d: &Value) -> Result<Self, OnshapeGeometryError> {
         let p = d.get("degree").and_then(Value::as_u64).unwrap_or(0) as usize;
-        let knots: Vec<f64> = d
+        let raw_knots = d
             .get("knots")
             .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(Value::as_f64).collect())
-            .unwrap_or_default();
-        let cp: Vec<f64> = d
+            .ok_or_else(|| OnshapeGeometryError::UnsupportedCurve("spline missing knots".into()))?;
+        let mut knots = Vec::with_capacity(raw_knots.len());
+        for kv in raw_knots {
+            let k = kv.as_f64().filter(|x| x.is_finite()).ok_or_else(|| {
+                OnshapeGeometryError::UnsupportedCurve("spline contains non-numeric knot".into())
+            })?;
+            knots.push(k);
+        }
+        for w in knots.windows(2) {
+            if w[1] < w[0] {
+                return Err(OnshapeGeometryError::UnsupportedCurve(
+                    "spline knot vector is not non-decreasing".into(),
+                ));
+            }
+        }
+        let raw_cp = d
             .get("controlPoints")
             .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(Value::as_f64).collect())
-            .unwrap_or_default();
+            .ok_or_else(|| {
+                OnshapeGeometryError::UnsupportedCurve("spline missing controlPoints".into())
+            })?;
+        let mut cp = Vec::with_capacity(raw_cp.len());
+        for cv in raw_cp {
+            let c = cv.as_f64().filter(|x| x.is_finite()).ok_or_else(|| {
+                OnshapeGeometryError::UnsupportedCurve(
+                    "spline contains non-numeric control point".into(),
+                )
+            })?;
+            cp.push(c);
+        }
         if p < 1 || knots.len() <= p + 1 || cp.is_empty() {
             return Err(OnshapeGeometryError::UnsupportedCurve(
                 "spline without degree, knots or control points".into(),
@@ -688,27 +919,40 @@ impl BSpline {
                 "spline has too few control points".into(),
             ));
         }
-        let stride = cp.len() / n;
-        if stride * n != cp.len() || (stride != 3 && stride != 4) {
-            return Err(OnshapeGeometryError::UnsupportedCurve(format!(
-                "spline: {} control values for {} control points",
-                cp.len(),
-                n
-            )));
-        }
+        let is_periodic = d
+            .get("isPeriodic")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let is_rational = d
             .get("isRational")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        if is_rational && stride != 4 {
-            return Err(OnshapeGeometryError::UnsupportedCurve(
-                "rational spline without weights".into(),
-            ));
+        let stride = if is_rational {
+            4
+        } else if cp.len() == n * 4 {
+            4
+        } else {
+            3
+        };
+        if !cp.len().is_multiple_of(stride) {
+            return Err(OnshapeGeometryError::UnsupportedCurve(format!(
+                "spline: {} control values not divisible by stride {stride}",
+                cp.len()
+            )));
         }
+        let num_cp = cp.len() / stride;
+        if num_cp != n && !(is_periodic && num_cp + p == n) {
+            return Err(OnshapeGeometryError::UnsupportedCurve(format!(
+                "spline: {num_cp} control points for knot count {} and degree {p}",
+                knots.len()
+            )));
+        }
+
         let mut pts = Vec::with_capacity(n);
         let mut weights = Vec::with_capacity(n);
         for i in 0..n {
-            let base = i * stride;
+            let src_i = i % num_cp;
+            let base = src_i * stride;
             pts.push(Vec3 {
                 x: cp[base],
                 y: cp[base + 1],
@@ -745,7 +989,7 @@ impl BSpline {
         let k = find_span(self.n - 1, self.p, t, &self.knots);
         let mut d: Vec<[f64; 4]> = (0..=self.p)
             .map(|j| {
-                let i = k - self.p + j;
+                let i = (k - self.p + j).min(self.n - 1);
                 let w = self.weights[i];
                 let pt = self.pts[i];
                 [pt.x * w, pt.y * w, pt.z * w, w]
@@ -963,6 +1207,11 @@ fn ellipse_prim(
             OnshapeGeometryError::UnsupportedCurve("ellipse missing normal".into())
         })?)?
         .unit()?;
+    if n.dot(plane.normal).abs() < PARALLEL {
+        return Err(OnshapeGeometryError::UnsupportedCurve(
+            "ellipse not in the face plane".into(),
+        ));
+    }
     let maj = parse_vec(curve.get("majorAxis").ok_or_else(|| {
         OnshapeGeometryError::UnsupportedCurve("ellipse missing majorAxis".into())
     })?)?
@@ -1011,7 +1260,13 @@ fn ellipse_prim(
     let forward = if let Some(mv) = m {
         (par(mv) - t0).rem_euclid(TAU) < (t1 - t0).rem_euclid(TAU)
     } else {
-        true
+        let about_n = edge
+            .get("geometry")
+            .and_then(|g| g.get("arcIsClockwise"))
+            .and_then(Value::as_bool)
+            .map(|cw| !cw)
+            .unwrap_or(true);
+        about_n == (n.dot(plane.normal) > 0.0)
     };
     let pts = if forward {
         adaptive_sample(
@@ -1101,13 +1356,25 @@ fn spline_prim(
 enum EdgeKind {
     Exact,
     Evaluated,
+    Tessellated,
+}
+
+enum EdgeResult {
+    Prim(ProjectedPrim, EdgeKind),
+    NeedTessellation(String),
 }
 
 fn edge_to_prim(
     edge: &Value,
     body: &ParsedBody<'_>,
     plane: &FacePlane,
-) -> Result<(ProjectedPrim, EdgeKind), OnshapeGeometryError> {
+    tess: Option<&BTreeMap<String, Vec<[f64; 3]>>>,
+) -> Result<EdgeResult, OnshapeGeometryError> {
+    let eid = edge
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     let curve = edge
         .get("curve")
         .filter(|v| v.is_object())
@@ -1118,6 +1385,35 @@ fn edge_to_prim(
         .unwrap_or("")
         .to_ascii_uppercase();
     let (s, e, m) = edge_points(edge, body);
+    let fallback_tess = || -> Option<EdgeResult> {
+        let pts3 = tess?.get(&eid)?;
+        if pts3.len() < 2 {
+            return None;
+        }
+        let pts2: Vec<[f64; 2]> = pts3
+            .iter()
+            .map(|p| {
+                plane.p2(Vec3 {
+                    x: p[0],
+                    y: p[1],
+                    z: p[2],
+                })
+            })
+            .collect();
+        Some(EdgeResult::Prim(
+            ProjectedPrim {
+                kind: "poly".into(),
+                center: [0.0, 0.0],
+                radius: 0.0,
+                a0: 0.0,
+                a1: 0.0,
+                pts: pts2,
+                reversed: false,
+            },
+            EdgeKind::Tessellated,
+        ))
+    };
+
     match ctype.as_str() {
         "LINE" => {
             let (Some(sv), Some(ev)) = (s, e) else {
@@ -1125,7 +1421,7 @@ fn edge_to_prim(
                     "line without end points".into(),
                 ));
             };
-            Ok((
+            Ok(EdgeResult::Prim(
                 ProjectedPrim {
                     kind: "line".into(),
                     center: [0.0, 0.0],
@@ -1138,24 +1434,35 @@ fn edge_to_prim(
                 EdgeKind::Exact,
             ))
         }
-        "CIRCLE" => Ok((circle_prim(curve, edge, s, e, m, plane)?, EdgeKind::Exact)),
-        "ELLIPSE" => Ok((
-            ellipse_prim(curve, edge, s, e, m, plane)?,
-            EdgeKind::Evaluated,
+        "CIRCLE" => Ok(EdgeResult::Prim(
+            circle_prim(curve, edge, s, e, m, plane)?,
+            EdgeKind::Exact,
         )),
-        "BCURVE" => Ok((
-            spline_prim(curve, edge, s, e, m, plane)?,
-            EdgeKind::Evaluated,
-        )),
-        other => Err(OnshapeGeometryError::UnsupportedCurve(format!(
-            "unsupported curve type '{other}'"
-        ))),
+        "ELLIPSE" => match ellipse_prim(curve, edge, s, e, m, plane) {
+            Ok(p) => Ok(EdgeResult::Prim(p, EdgeKind::Evaluated)),
+            Err(_) => Ok(fallback_tess().unwrap_or(EdgeResult::NeedTessellation(eid))),
+        },
+        "BCURVE" => match spline_prim(curve, edge, s, e, m, plane) {
+            Ok(p) => Ok(EdgeResult::Prim(p, EdgeKind::Evaluated)),
+            Err(_) => Ok(fallback_tess().unwrap_or(EdgeResult::NeedTessellation(eid))),
+        },
+        _ => Ok(fallback_tess().unwrap_or(EdgeResult::NeedTessellation(eid))),
     }
 }
 
-fn chain_prims(prims: Vec<ProjectedPrim>) -> Vec<ProjectedPrim> {
-    if prims.len() <= 1 {
-        return prims;
+fn chain_prims(prims: Vec<ProjectedPrim>) -> (Vec<ProjectedPrim>, bool, f64) {
+    if prims.is_empty() {
+        return (prims, false, 0.0);
+    }
+    if prims.len() == 1 {
+        let p = &prims[0];
+        let closed = p.kind == "circle" || dist2(p.start(), p.end()) <= CLOSE_TOL_MM;
+        let gap = if p.kind == "circle" {
+            0.0
+        } else {
+            dist2(p.start(), p.end())
+        };
+        return (prims, closed, gap);
     }
     let mut rest = prims;
     let mut out = vec![rest.remove(0)];
@@ -1172,6 +1479,7 @@ fn chain_prims(prims: Vec<ProjectedPrim>) -> Vec<ProjectedPrim> {
             out[0].flip();
         }
     }
+    let mut max_gap = 0.0_f64;
     while !rest.is_empty() {
         let end = out.last().unwrap().end();
         let mut best_i = 0usize;
@@ -1195,18 +1503,40 @@ fn chain_prims(prims: Vec<ProjectedPrim>) -> Vec<ProjectedPrim> {
         if best_flip {
             q.flip();
         }
+        max_gap = max_gap.max(best_d);
         out.push(q);
     }
-    out
+    let close_gap = dist2(out.last().unwrap().end(), out[0].start());
+    max_gap = max_gap.max(close_gap);
+    (out, max_gap <= CLOSE_TOL_MM, max_gap)
+}
+
+struct ProjectedFaceDetails {
+    outer: ProjectedLoop,
+    holes: Vec<ProjectedLoop>,
+    exact_edges: usize,
+    evaluated_edges: usize,
+    tessellated_edges: usize,
+    width_mm: f64,
+    height_mm: f64,
+    outer_area_mm2: f64,
+    closed: bool,
+    max_gap_mm: f64,
+    need_tessellation: Vec<String>,
+    notes: Vec<String>,
 }
 
 fn project_planar_face(
     body: &ParsedBody<'_>,
     face: &PlanarFaceData<'_>,
-) -> Result<(ProjectedLoop, Vec<ProjectedLoop>, usize, usize, f64, f64), OnshapeGeometryError> {
-    let mut loops: Vec<(ProjectedLoop, bool)> = Vec::new();
+    tess: Option<&BTreeMap<String, Vec<[f64; 3]>>>,
+) -> Result<ProjectedFaceDetails, OnshapeGeometryError> {
+    let mut loops: Vec<(ProjectedLoop, bool, bool, f64)> = Vec::new();
     let mut exact_edges = 0usize;
-    let tessellated_edges = 0usize;
+    let mut evaluated_edges = 0usize;
+    let mut tessellated_edges = 0usize;
+    let mut need_tessellation = Vec::new();
+    let mut notes = Vec::new();
 
     for raw in &face.loops {
         let Some(coedges) = raw.get("coedges").and_then(Value::as_array) else {
@@ -1218,64 +1548,103 @@ fn project_planar_face(
                 continue;
             };
             let Some(edge) = body.edges.get(eid) else {
+                notes.push(format!("edge '{eid}' is missing from body details"));
                 continue;
             };
-            match edge_to_prim(edge, body, &face.plane) {
-                Ok((prim, kind)) => {
-                    if kind == EdgeKind::Exact {
-                        exact_edges += 1;
+            match edge_to_prim(edge, body, &face.plane, tess)? {
+                EdgeResult::Prim(prim, kind) => {
+                    match kind {
+                        EdgeKind::Exact => exact_edges += 1,
+                        EdgeKind::Evaluated => evaluated_edges += 1,
+                        EdgeKind::Tessellated => tessellated_edges += 1,
                     }
                     prims.push(prim);
                 }
-                Err(err) => return Err(err),
+                EdgeResult::NeedTessellation(missing_id) => {
+                    if !missing_id.is_empty() && !need_tessellation.contains(&missing_id) {
+                        need_tessellation.push(missing_id);
+                    }
+                }
             }
         }
         if !prims.is_empty() {
-            let chained = chain_prims(prims);
+            let (chained, closed, gap) = chain_prims(prims);
             let is_outer = raw.get("isOuter").and_then(Value::as_bool).unwrap_or(false);
-            loops.push((ProjectedLoop { prims: chained }, is_outer));
+            loops.push((ProjectedLoop { prims: chained }, is_outer, closed, gap));
         }
     }
 
     if loops.is_empty() {
+        if !need_tessellation.is_empty() {
+            return Ok(ProjectedFaceDetails {
+                outer: ProjectedLoop::default(),
+                holes: Vec::new(),
+                exact_edges,
+                evaluated_edges,
+                tessellated_edges,
+                width_mm: 0.0,
+                height_mm: 0.0,
+                outer_area_mm2: 0.0,
+                closed: false,
+                max_gap_mm: 0.0,
+                need_tessellation,
+                notes,
+            });
+        }
         return Err(OnshapeGeometryError::InvalidJson(format!(
             "face '{}' has no edges",
             face.id
         )));
     }
 
-    let outer_idx = if let Some(idx) = loops.iter().position(|(_, is_outer)| *is_outer) {
+    // Choose outer loop: prefer explicit `isOuter`, otherwise largest enclosed polygon area.
+    let outer_idx = if let Some(idx) = loops.iter().position(|(_, is_outer, _, _)| *is_outer) {
         idx
     } else {
         loops
             .iter()
             .enumerate()
-            .max_by(|(_, (a, _)), (_, (b, _))| {
-                let ba = a.bbox();
-                let bb = b.bbox();
-                let aa = (ba[2] - ba[0]) * (ba[3] - ba[1]);
-                let ab = (bb[2] - bb[0]) * (bb[3] - bb[1]);
-                aa.partial_cmp(&ab).unwrap_or(std::cmp::Ordering::Equal)
-            })
+            .max_by(|(_, (a, _, _, _)), (_, (b, _, _, _))| a.area_mm2().total_cmp(&b.area_mm2()))
             .map(|(i, _)| i)
             .unwrap_or(0)
     };
 
-    let b = loops[outer_idx].0.bbox();
+    let b = loop_bbox(&loops[outer_idx].0);
     let x0 = b[0];
     let y0 = b[1];
-    let width = b[2] - b[0];
-    let height = b[3] - b[1];
+    let width_mm = (b[2] - b[0]).max(0.0);
+    let height_mm = (b[3] - b[1]).max(0.0);
 
-    for (lp, _) in &mut loops {
+    let mut all_closed = true;
+    let mut max_gap_mm = 0.0_f64;
+    for (lp, _, closed, gap) in &mut loops {
+        if !*closed {
+            all_closed = false;
+            notes.push(format!("a loop is open (gap {gap:.3} mm)"));
+        }
+        max_gap_mm = max_gap_mm.max(*gap);
         for p in &mut lp.prims {
             p.translate(-x0, -y0);
         }
     }
 
     let outer = loops.remove(outer_idx).0;
-    let holes = loops.into_iter().map(|(lp, _)| lp).collect();
-    Ok((outer, holes, exact_edges, tessellated_edges, width, height))
+    let outer_area_mm2 = outer.area_mm2();
+    let holes = loops.into_iter().map(|(lp, _, _, _)| lp).collect();
+    Ok(ProjectedFaceDetails {
+        outer,
+        holes,
+        exact_edges,
+        evaluated_edges,
+        tessellated_edges,
+        width_mm,
+        height_mm,
+        outer_area_mm2,
+        closed: all_closed && need_tessellation.is_empty(),
+        max_gap_mm,
+        need_tessellation,
+        notes,
+    })
 }
 
 fn format_face_label(normal: Vec3, width_mm: f64, height_mm: f64) -> String {
@@ -1287,36 +1656,9 @@ fn format_face_label(normal: Vec3, width_mm: f64, height_mm: f64) -> String {
     )
 }
 
-pub fn parse_body_response(json: &Value, body_id: &str) -> Result<Value, OnshapeGeometryError> {
-    let bodies = json
-        .get("bodies")
-        .and_then(Value::as_array)
-        .ok_or_else(|| OnshapeGeometryError::InvalidJson("missing 'bodies' array".into()))?;
-    let objs: Vec<&Value> = bodies.iter().filter(|b| b.is_object()).collect();
-    if objs.is_empty() {
-        return Err(OnshapeGeometryError::NoPlanarFaces(body_id.to_string()));
-    }
-    if !body_id.is_empty()
-        && let Some(hit) = objs
-            .iter()
-            .find(|b| b.get("id").and_then(Value::as_str) == Some(body_id))
-    {
-        return Ok((*hit).clone());
-    }
-    if let Some(solid) = objs.iter().find(|b| {
-        let t = b
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or("SOLID")
-            .to_ascii_uppercase();
-        t == "SOLID" || t.is_empty()
-    }) {
-        return Ok((*solid).clone());
-    }
-    Ok(objs[0].clone())
-}
-
-pub fn group_planar_faces(body_json: &Value) -> Result<Vec<FaceCandidate>, OnshapeGeometryError> {
+pub fn group_planar_faces(
+    body_json: &Value,
+) -> Result<Vec<PlanarFaceCandidate>, OnshapeGeometryError> {
     let body_val = unwrap_body(body_json)?;
     let body = parse_body_obj(body_val);
     if body.planar.is_empty() {
@@ -1365,10 +1707,9 @@ pub fn group_planar_faces(body_json: &Value) -> Result<Vec<FaceCandidate>, Onsha
 
     let mut out = Vec::with_capacity(body.planar.len());
     for (i, f) in body.planar.iter().enumerate() {
-        let (width_mm, height_mm) = match project_planar_face(&body, f) {
-            Ok((_, _, _, _, w, h)) => (w, h),
-            Err(_) => {
-                // Fallback to axis-aligned 3D bounding box span if curve unsupported
+        let (width_mm, height_mm) = match project_planar_face(&body, f, None) {
+            Ok(det) if det.width_mm > 0.0 || det.height_mm > 0.0 => (det.width_mm, det.height_mm),
+            _ => {
                 let raw_face = body
                     .faces
                     .iter()
@@ -1386,7 +1727,7 @@ pub fn group_planar_faces(body_json: &Value) -> Result<Vec<FaceCandidate>, Onsha
             }
         };
         let label = format_face_label(f.plane.normal, width_mm, height_mm);
-        out.push(FaceCandidate {
+        out.push(PlanarFaceCandidate {
             face_id: f.id.clone(),
             label,
             plane: f.plane.clone(),
@@ -1401,13 +1742,73 @@ pub fn group_planar_faces(body_json: &Value) -> Result<Vec<FaceCandidate>, Onsha
     Ok(out)
 }
 
+/// Select the planar face index using [`FaceSelectionMode::LargestFace`] (the clean default).
 pub fn choose_profile_face(
-    candidates: &[FaceCandidate],
+    candidates: &[PlanarFaceCandidate],
+) -> Result<(usize, String), OnshapeGeometryError> {
+    choose_profile_face_with_mode(candidates, &FaceSelectionMode::LargestFace)
+}
+
+/// Select the planar face index according to `mode`.
+pub fn choose_profile_face_with_mode(
+    candidates: &[PlanarFaceCandidate],
+    mode: &FaceSelectionMode,
 ) -> Result<(usize, String), OnshapeGeometryError> {
     if candidates.is_empty() {
         return Err(OnshapeGeometryError::NoPlanarFaces(String::new()));
     }
 
+    match mode {
+        FaceSelectionMode::OverrideFaceId(fid) if !fid.is_empty() => {
+            if let Some(pos) = candidates.iter().position(|c| c.face_id == *fid) {
+                return Ok((pos, "manual override".to_string()));
+            }
+            let (idx, reason) = choose_largest_face(candidates);
+            Ok((idx, format!("{reason} (saved face '{fid}' missing)")))
+        }
+        FaceSelectionMode::SideWithFeatures => choose_side_with_features(candidates),
+        _ => Ok(choose_largest_face(candidates)),
+    }
+}
+
+/// Pick the single planar face with strictly largest `area_mm2`.
+/// Uses a tight `1e-4` (0.01%) tie tolerance so symmetric opposite faces pick canonical
+/// `+Z, -Y, +X, -Z, +Y, -X` while even small blind pockets/engravings lose cleanly to the
+/// untouched opposite face.
+fn choose_largest_face(candidates: &[PlanarFaceCandidate]) -> (usize, String) {
+    let max_area = candidates
+        .iter()
+        .map(|c| c.area_mm2)
+        .fold(0.0_f64, f64::max);
+    let mut ties: Vec<usize> = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| max_area - c.area_mm2 <= EXACT_TIE_REL * max_area.max(1e-9))
+        .map(|(i, _)| i)
+        .collect();
+    if ties.len() == 1 {
+        return (ties[0], "auto: largest planar face".to_string());
+    }
+    ties.sort_by(|&a, &b| {
+        let ca = &candidates[a];
+        let cb = &candidates[b];
+        pref_rank(ca.plane.normal)
+            .cmp(&pref_rank(cb.plane.normal))
+            .then_with(|| cb.loop_count.cmp(&ca.loop_count))
+            .then_with(|| cb.area_mm2.total_cmp(&ca.area_mm2))
+            .then_with(|| ca.face_id.cmp(&cb.face_id))
+    });
+    let best = ties[0];
+    let reason = format!(
+        "auto: symmetric, {}",
+        direction_name(candidates[best].plane.normal)
+    );
+    (best, reason)
+}
+
+fn choose_side_with_features(
+    candidates: &[PlanarFaceCandidate],
+) -> Result<(usize, String), OnshapeGeometryError> {
     struct SideGroup {
         normal: Vec3,
         indices: Vec<usize>,
@@ -1446,21 +1847,17 @@ pub fn choose_profile_face(
             .filter(|&&i| {
                 let c = &candidates[i];
                 let off = c.plane.origin_m.dot(c.plane.normal);
-                (top - off > 1e-7) || c.is_pocket || c.is_boss
+                top - off > 1e-7
             })
             .count();
     }
 
-    sides.sort_by(|a, b| {
-        b.area
-            .partial_cmp(&a.area)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    sides.sort_by(|a, b| b.area.total_cmp(&a.area));
 
     let best_area = sides[0].area;
     let mut ties: Vec<&SideGroup> = sides
         .iter()
-        .filter(|s| best_area - s.area <= TIE_REL * best_area)
+        .filter(|s| best_area - s.area <= LEGACY_TIE_REL * best_area)
         .collect();
 
     let (chosen_side, reason) = if ties.len() > 1 {
@@ -1492,10 +1889,10 @@ pub fn choose_profile_face(
 }
 
 pub fn compute_plane_thickness_mm(
-    chosen: &FaceCandidate,
-    all_faces: &[FaceCandidate],
+    chosen: &PlanarFaceCandidate,
+    all_faces: &[PlanarFaceCandidate],
 ) -> Option<f64> {
-    let mut opp: Option<&FaceCandidate> = None;
+    let mut opp: Option<&PlanarFaceCandidate> = None;
     for f in all_faces {
         if f.plane.normal.dot(chosen.plane.normal) < -PARALLEL
             && opp.is_none_or(|cur| f.area_mm2 > cur.area_mm2)
@@ -1515,13 +1912,22 @@ pub fn compute_plane_thickness_mm(
     )
 }
 
-/// Fallback thickness calculation from mass-properties volume (`volume_m3 / area_m2 * 1000`).
-pub fn compute_volume_thickness_mm(chosen: &FaceCandidate, volume_m3: Option<f64>) -> Option<f64> {
+/// Fallback thickness calculation from mass-properties volume (`volume_m3 / max_face_area_m2 * 1000`).
+pub fn compute_volume_thickness_mm(
+    all_faces: &[PlanarFaceCandidate],
+    volume_m3: Option<f64>,
+) -> Option<f64> {
     let vol = volume_m3?;
-    if vol <= 0.0 || chosen.area_mm2 <= 0.0 || !vol.is_finite() {
+    if vol <= 0.0 || !vol.is_finite() {
         return None;
     }
-    let area_m2 = chosen.area_mm2 / (M2MM * M2MM);
+    let max_face = all_faces
+        .iter()
+        .max_by(|a, b| a.area_mm2.total_cmp(&b.area_mm2))?;
+    if max_face.area_mm2 <= 0.0 {
+        return None;
+    }
+    let area_m2 = max_face.area_mm2 / (M2MM * M2MM);
     Some((vol / area_m2) * M2MM)
 }
 
@@ -1536,49 +1942,83 @@ pub fn project_face_to_2d(
         .iter()
         .find(|f| f.id == face_id)
         .ok_or_else(|| OnshapeGeometryError::NoPlanarFaces(face_id.to_string()))?;
-    let (outer, holes, exact_edges, tessellated_edges, _, _) = project_planar_face(&body, face)?;
-    Ok((outer, holes, exact_edges, tessellated_edges))
+    let det = project_planar_face(&body, face, None)?;
+    Ok((det.outer, det.holes, det.exact_edges, det.tessellated_edges))
 }
 
+/// Extract the clean 2D profile using default [`FaceSelectionMode::LargestFace`].
 pub fn extract_profile(
     body_response: &Value,
     body_id: &str,
 ) -> Result<ExtrudedProfile, OnshapeGeometryError> {
-    let body_val = if body_response.get("bodies").is_some() {
-        parse_body_response(body_response, body_id)?
-    } else if body_response.get("faces").is_some() {
-        body_response.clone()
-    } else {
-        return Err(OnshapeGeometryError::InvalidJson(
-            "expected BTExportModelBodiesResponse or body object".into(),
-        ));
-    };
+    extract_profile_with_options(
+        body_response,
+        body_id,
+        &FaceSelectionMode::LargestFace,
+        None,
+        None,
+    )
+}
 
+/// Extract the 2D cut profile with explicit face selection mode, optional pre-fetched
+/// `/tessellatededges` map, and optional mass-properties volume (m³).
+pub fn extract_profile_with_options(
+    body_response: &Value,
+    body_id: &str,
+    mode: &FaceSelectionMode,
+    tessellated: Option<&BTreeMap<String, Vec<[f64; 3]>>>,
+    volume_m3: Option<f64>,
+) -> Result<ExtrudedProfile, OnshapeGeometryError> {
+    let body_val = parse_body_response(body_response, body_id)?;
+    let parsed = parse_body_obj(&body_val);
     let candidates = group_planar_faces(&body_val)?;
-    let (chosen_idx, choice_reason) = choose_profile_face(&candidates)?;
+    let (chosen_idx, choice_reason) = choose_profile_face_with_mode(&candidates, mode)?;
     let chosen = &candidates[chosen_idx];
     let plane_thickness_mm = compute_plane_thickness_mm(chosen, &candidates);
+    let volume_thickness_mm = compute_volume_thickness_mm(&candidates, volume_m3);
+    let thickness_mm = plane_thickness_mm.or(volume_thickness_mm);
 
-    let (outer, holes, exact_edges, tessellated_edges) =
-        project_face_to_2d(&body_val, &chosen.face_id)?;
+    let face_data = parsed
+        .planar
+        .iter()
+        .find(|f| f.id == chosen.face_id)
+        .ok_or_else(|| OnshapeGeometryError::NoPlanarFaces(chosen.face_id.clone()))?;
+    let det = project_planar_face(&parsed, face_data, tessellated)?;
 
-    let resolved_body_id = body_val
-        .get("id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(body_id)
-        .to_string();
+    let mut available_faces = candidates.clone();
+    available_faces.sort_by(|a, b| b.area_mm2.total_cmp(&a.area_mm2));
+
+    let resolved_body_id = if !parsed.id.is_empty() {
+        parsed.id.clone()
+    } else {
+        body_id.to_string()
+    };
+    let hole_count = det.holes.len();
 
     Ok(ExtrudedProfile {
         body_id: resolved_body_id,
+        body_material: parsed.material,
         chosen_face_id: chosen.face_id.clone(),
         face_label: chosen.label.clone(),
         choice_reason,
         planar_face_count: candidates.len(),
+        width_mm: det.width_mm,
+        height_mm: det.height_mm,
+        outer_area_mm2: det.outer_area_mm2,
+        face_area_mm2: chosen.area_mm2,
+        hole_count,
+        thickness_mm,
         plane_thickness_mm,
-        exact_edges,
-        tessellated_edges,
-        outer,
-        holes,
+        volume_thickness_mm,
+        exact_edges: det.exact_edges,
+        evaluated_edges: det.evaluated_edges,
+        tessellated_edges: det.tessellated_edges,
+        closed: det.closed,
+        max_gap_mm: det.max_gap_mm,
+        need_tessellation: det.need_tessellation,
+        notes: det.notes,
+        outer: det.outer,
+        holes: det.holes,
+        available_faces,
     })
 }

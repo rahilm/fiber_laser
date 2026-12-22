@@ -423,6 +423,12 @@ impl ImportReviewDialog {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginManagerAction {
+    OpenOnshape,
+    OpenGamepad,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct PluginManagerDialog {
     pub open: bool,
@@ -430,18 +436,52 @@ pub struct PluginManagerDialog {
 }
 
 impl PluginManagerDialog {
-    pub fn show(&mut self, ctx: &egui::Context) {
+    pub fn show(&mut self, ctx: &egui::Context) -> Option<PluginManagerAction> {
+        self.show_with_status(ctx, "Disconnected", "No controller")
+    }
+
+    pub fn show_with_status(
+        &mut self,
+        ctx: &egui::Context,
+        onshape_status: &str,
+        gamepad_status: &str,
+    ) -> Option<PluginManagerAction> {
         if !self.open {
-            return;
+            return None;
         }
-        egui::Window::new("Plugin Manager (Wasmtime 52.0 Sandbox)")
+        let mut action = None;
+        egui::Window::new("Plugin Manager (Native & Wasmtime 52.0 Sandbox)")
             .collapsible(false)
-            .default_size(vec2(480.0, 300.0))
+            .default_size(vec2(540.0, 360.0))
             .show(ctx, |ui| {
+                ui.strong("Built-in native plugins:");
+                egui::Grid::new("native_plugins_grid")
+                    .num_columns(3)
+                    .striped(true)
+                    .spacing(vec2(12.0, 6.0))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("mlaser-plugin-onshape").monospace());
+                        ui.label(RichText::new(onshape_status).small().weak());
+                        if ui.button("Open Onshape…").clicked() {
+                            action = Some(PluginManagerAction::OpenOnshape);
+                            self.open = false;
+                        }
+                        ui.end_row();
+
+                        ui.label(RichText::new("mlaser-plugin-gamepad").monospace());
+                        ui.label(RichText::new(gamepad_status).small().weak());
+                        if ui.button("Configure MPG Pendant…").clicked() {
+                            action = Some(PluginManagerAction::OpenGamepad);
+                            self.open = false;
+                        }
+                        ui.end_row();
+                    });
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.strong("Wasmtime 52.0 sandboxed plugins:");
                 if self.installed_ids.is_empty() {
-                    ui.label("Installed built-in plugins:");
                     for id in [
-                        "mlaser-plugin-onshape",
                         "ext_automation",
                         "ext_diag",
                         "ext_notify",
@@ -463,6 +503,7 @@ impl PluginManagerDialog {
                     self.open = false;
                 }
             });
+        action
     }
 }
 
@@ -598,6 +639,9 @@ pub enum ActiveModal {
     ImportReview,
     PluginManager,
     Help,
+    OnshapeLogin,
+    OnshapeBrowser,
+    GamepadPendant,
 }
 
 #[derive(Debug, Clone)]

@@ -127,6 +127,24 @@ impl OrderBook {
         }
     }
 
+    /// Replace any existing order lines whose `id` matches an incoming line's `id` or starts
+    /// with `prefix` (when non-empty and matching an incoming ID), returning `(added, replaced)`.
+    pub fn replace_by_ids(&mut self, incoming: Vec<OrderLine>) -> (usize, usize) {
+        let before = self.lines.len();
+        let incoming_ids: std::collections::BTreeSet<String> = incoming
+            .iter()
+            .filter(|l| !l.id.trim().is_empty())
+            .map(|l| l.id.clone())
+            .collect();
+        self.lines.retain(|l| !incoming_ids.contains(&l.id));
+        let replaced = before.saturating_sub(self.lines.len());
+        let added = incoming.len();
+        for line in incoming {
+            self.add(line);
+        }
+        (added, replaced)
+    }
+
     pub fn group_by_material_thickness(&self) -> IndexMap<(String, String), Vec<OrderLine>> {
         let mut groups: IndexMap<(String, String), Vec<OrderLine>> = IndexMap::new();
         for line in &self.lines {

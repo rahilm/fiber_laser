@@ -471,12 +471,16 @@ impl DayChart {
     }
 }
 
-/// Nested sheet preview with skeleton/remnant cut lines and `120×72` thumbnail support.
+/// Nested sheet preview with real `NestJob` geometry rendering, skeleton/remnant cut lines,
+/// and `120×72` thumbnail support.
 #[derive(Debug, Clone)]
 pub struct SheetView {
     pub width_mm: f64,
     pub height_mm: f64,
     pub utilisation: f64,
+    /// Placed shapes transformed into sheet coordinates: `(rings, part_name, part_id)`.
+    /// `rings[0]` is the outer boundary and `rings[1..]` are interior through-holes.
+    pub placed_contours: Vec<(Vec<Vec<[f64; 2]>>, String, usize)>,
 }
 
 impl Default for SheetView {
@@ -485,11 +489,58 @@ impl Default for SheetView {
             width_mm: 3000.0,
             height_mm: 1500.0,
             utilisation: 0.74,
+            placed_contours: Vec::new(),
         }
     }
 }
 
 impl SheetView {
+    /// Populate `SheetView` from the first layout of a real [`mlaser_nest::NestJob`].
+    pub fn sync_from_nest_job(&mut self, job: &mlaser_nest::NestJob) {
+        self.placed_contours.clear();
+        if let Some(sheet) = job.sheets.first() {
+            self.width_mm = sheet.width;
+            self.height_mm = sheet.height;
+        }
+        let Some(layout) = job.result.layouts.first() else {
+            self.utilisation = 0.0;
+            return;
+        };
+        self.utilisation = layout.utilization;
+        let parts_by_id: std::collections::BTreeMap<usize, &mlaser_nest::NestPart> =
+            job.parts.iter().map(|p| (p.id, p)).collect();
+        for pl in &layout.placements {
+            let Some(np) = parts_by_id.get(&pl.part_id) else {
+                continue;
+            };
+            let mut rings: Vec<Vec<[f64; 2]>> = Vec::new();
+            for model_part in &np.parts {
+                for contour in &model_part.contours {
+                    let pts = mlaser_nest::shapes::contour_ring(contour, 0.5);
+                    if pts.len() >= 3 {
+                        let transformed: Vec<[f64; 2]> = pts
+                            .into_iter()
+                            .map(|xy| {
+                                let q = pl.apply(mlaser_model::Point::new(xy[0], xy[1]));
+                                [q.x, q.y]
+                            })
+                            .collect();
+                        rings.push(transformed);
+                    }
+                }
+            }
+            if !rings.is_empty() {
+                // Sort largest ring bbox area first so outer perimeter renders before holes.
+                rings.sort_by(|a, b| {
+                    let area_b = mlaser_nest::shapes::signed_ring_area(b).abs();
+                    let area_a = mlaser_nest::shapes::signed_ring_area(a).abs();
+                    area_b.total_cmp(&area_a)
+                });
+                self.placed_contours.push((rings, np.name.clone(), np.id));
+            }
+        }
+    }
+
     pub fn show(&self, ui: &mut egui::Ui) {
         let avail_w = ui.available_width().clamp(160.0, 520.0);
         let ratio = if self.width_mm > 1e-6 {
@@ -520,11 +571,8 @@ impl SheetView {
             )
         });
         let p = ui.painter_at(rect);
-        p.rect_filled(
-            rect,
-            CornerRadius::same(3),
-            Color32::from_rgb(0x18, 0x1B, 0x20),
-        );
+        let bg = Color32::from_rgb(0x18, 0x1B, 0x20);
+        p.rect_filled(rect, CornerRadius::same(3), bg);
         p.rect_stroke(
             rect,
             CornerRadius::same(3),
@@ -534,57 +582,124 @@ impl SheetView {
 
         let pad = 6.0;
         let inner = rect.shrink(pad);
-        let used_w = inner.width() * (self.utilisation.clamp(0.05, 1.0) as f32);
-
-        // Sample placed parts + remnant separator line
         let colors = [
             Color32::from_rgb(0x00, 0x72, 0xB2),
             Color32::from_rgb(0x00, 0x9E, 0x73),
             Color32::from_rgb(0x56, 0xB4, 0xE9),
         ];
-        let cols = 4;
-        let rows = 2;
-        let cw = (used_w - (cols - 1) as f32 * 3.0) / cols as f32;
-        let ch = (inner.height() - (rows - 1) as f32 * 3.0) / rows as f32;
-        for r in 0..rows {
-            for c in 0..cols {
-                let pr = Rect::from_min_size(
-                    pos2(
-                        inner.min.x + c as f32 * (cw + 3.0),
-                        inner.min.y + r as f32 * (ch + 3.0),
-                    ),
-                    vec2(cw.max(6.0), ch.max(6.0)),
-                );
-                let col = colors[(r * cols + c) % colors.len()];
-                p.rect_filled(pr, CornerRadius::same(2), col.linear_multiply(0.55));
-                p.rect_stroke(
-                    pr,
-                    CornerRadius::same(2),
-                    Stroke::new(1.0, col),
-                    StrokeKind::Inside,
-                );
-                if labels && cw > 28.0 {
-                    p.text(
-                        pr.center(),
-                        Align2::CENTER_CENTER,
-                        format!("P{}", r * cols + c + 1),
-                        FontId::monospace(10.0),
-                        Color32::WHITE,
-                    );
+
+        if !self.placed_contours.is_empty() && self.width_mm > 1e-6 && self.height_mm > 1e-6 {
+            let sx = inner.width() / self.width_mm as f32;
+            let sy = inner.height() / self.height_mm as f32;
+            let scale = sx.min(sy);
+            let ox = inner.min.x;
+            let oy = inner.max.y;
+            let to_px = |xy: [f64; 2]| -> Pos2 {
+                pos2(ox + xy[0] as f32 * scale, oy - xy[1] as f32 * scale)
+            };
+
+            let mut max_px_x = inner.min.x;
+            for (idx, (rings, name, part_id)) in self.placed_contours.iter().enumerate() {
+                let col = colors[(part_id + idx) % colors.len()];
+                for (r_idx, ring) in rings.iter().enumerate() {
+                    let mut pts: Vec<Pos2> = ring.iter().map(|&q| to_px(q)).collect();
+                    if pts.len() < 3 {
+                        continue;
+                    }
+                    let mut min_x = f32::INFINITY;
+                    let mut max_x = f32::NEG_INFINITY;
+                    let mut min_y = f32::INFINITY;
+                    let mut max_y = f32::NEG_INFINITY;
+                    for pt in &pts {
+                        min_x = min_x.min(pt.x);
+                        max_x = max_x.max(pt.x);
+                        min_y = min_y.min(pt.y);
+                        max_y = max_y.max(pt.y);
+                    }
+                    max_px_x = max_px_x.max(max_x);
+                    let fill = if r_idx == 0 {
+                        col.linear_multiply(0.55)
+                    } else {
+                        bg
+                    };
+                    p.add(egui::Shape::convex_polygon(pts.clone(), fill, Stroke::NONE));
+                    pts.push(pts[0]);
+                    let stroke = if r_idx == 0 {
+                        Stroke::new(1.2, col)
+                    } else {
+                        Stroke::new(1.0, Color32::from_rgb(0xFF, 0xB3, 0x00))
+                    };
+                    p.add(egui::Shape::line(pts, stroke));
+                    if labels && r_idx == 0 && (max_x - min_x) > 36.0 && (max_y - min_y) > 16.0 {
+                        p.text(
+                            pos2((min_x + max_x) * 0.5, (min_y + max_y) * 0.5),
+                            Align2::CENTER_CENTER,
+                            name,
+                            FontId::monospace(9.5),
+                            Color32::WHITE,
+                        );
+                    }
                 }
             }
-        }
 
-        // Remnant dashed cutoff line
-        let rem_x = inner.min.x + used_w + 2.0;
-        if rem_x < inner.max.x - 4.0 {
-            let mut y = inner.min.y;
-            while y < inner.max.y {
-                p.line_segment(
-                    [pos2(rem_x, y), pos2(rem_x, (y + 6.0).min(inner.max.y))],
-                    Stroke::new(1.5, Color32::from_rgb(0xE6, 0x9F, 0x00)),
-                );
-                y += 10.0;
+            let rem_x = max_px_x + 3.0;
+            if rem_x < inner.max.x - 4.0 {
+                let mut y = inner.min.y;
+                while y < inner.max.y {
+                    p.line_segment(
+                        [pos2(rem_x, y), pos2(rem_x, (y + 6.0).min(inner.max.y))],
+                        Stroke::new(1.5, Color32::from_rgb(0xE6, 0x9F, 0x00)),
+                    );
+                    y += 10.0;
+                }
+            }
+        } else {
+            // Fallback demo boxes when `nest_job.parts` is empty.
+            let used_w = inner.width() * (self.utilisation.clamp(0.05, 1.0) as f32);
+            let cols = 4;
+            let rows = 2;
+            let cw = (used_w - (cols - 1) as f32 * 3.0) / cols as f32;
+            let ch = (inner.height() - (rows - 1) as f32 * 3.0) / rows as f32;
+            for r in 0..rows {
+                for c in 0..cols {
+                    let pr = Rect::from_min_size(
+                        pos2(
+                            inner.min.x + c as f32 * (cw + 3.0),
+                            inner.min.y + r as f32 * (ch + 3.0),
+                        ),
+                        vec2(cw.max(6.0), ch.max(6.0)),
+                    );
+                    let col = colors[(r * cols + c) % colors.len()];
+                    p.rect_filled(pr, CornerRadius::same(2), col.linear_multiply(0.55));
+                    p.rect_stroke(
+                        pr,
+                        CornerRadius::same(2),
+                        Stroke::new(1.0, col),
+                        StrokeKind::Inside,
+                    );
+                    if labels && cw > 28.0 {
+                        p.text(
+                            pr.center(),
+                            Align2::CENTER_CENTER,
+                            format!("P{}", r * cols + c + 1),
+                            FontId::monospace(10.0),
+                            Color32::WHITE,
+                        );
+                    }
+                }
+            }
+
+            // Remnant dashed cutoff line
+            let rem_x = inner.min.x + used_w + 2.0;
+            if rem_x < inner.max.x - 4.0 {
+                let mut y = inner.min.y;
+                while y < inner.max.y {
+                    p.line_segment(
+                        [pos2(rem_x, y), pos2(rem_x, (y + 6.0).min(inner.max.y))],
+                        Stroke::new(1.5, Color32::from_rgb(0xE6, 0x9F, 0x00)),
+                    );
+                    y += 10.0;
+                }
             }
         }
 

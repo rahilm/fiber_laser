@@ -1,9 +1,47 @@
-//! Onshape assembly BOM extraction and grouping by material × thickness.
+//! Onshape assembly BOM extraction, process-property filtering, and grouping by material × thickness.
 
+use crate::client::{OnshapeResourceRef, WvmType};
 use crate::materials::{label_thickness_mm, normalize_material_name};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
+
+pub const DEFAULT_PROCESS_PROPS: [&str; 3] = ["Pre Process", "Process", "Process 2"];
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MachineFilterConfig {
+    pub mode: String, // "process" | "sheet"
+    pub values: Vec<String>,
+    pub slots: Vec<String>,
+    pub include_after_other: bool,
+    pub robots: u32,
+    pub spares: u32,
+    pub sheet_ratio: f64,
+    pub max_sheet_mm: f64,
+}
+
+impl Default for MachineFilterConfig {
+    fn default() -> Self {
+        Self {
+            mode: "sheet".to_string(),
+            values: vec!["laser".to_string(), "fiber laser".to_string()],
+            slots: vec!["Process".to_string(), "Process 2".to_string()],
+            include_after_other: true,
+            robots: 1,
+            spares: 0,
+            sheet_ratio: 4.0,
+            max_sheet_mm: 25.0,
+        }
+    }
+}
+
+/// Compute quantity to cut: `bom_qty * robots + spares - already_made` (never below 0).
+pub fn quantity_to_cut(bom_qty: u32, cfg: &MachineFilterConfig, already_made: u32) -> u32 {
+    bom_qty
+        .saturating_mul(cfg.robots.max(1))
+        .saturating_add(cfg.spares)
+        .saturating_sub(already_made)
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BomLine {
@@ -13,6 +51,22 @@ pub struct BomLine {
     pub material: String,
     pub thickness_mm: f64,
     pub quantity: u32,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub processes: BTreeMap<String, String>,
+    #[serde(default)]
+    pub source: Option<OnshapeResourceRef>,
+}
+
+impl BomLine {
+    pub fn stable_key(&self) -> String {
+        if let Some(ref src) = self.source {
+            src.stable_key(&self.part_id)
+        } else {
+            self.part_id.clone()
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -79,8 +133,13 @@ fn norm_header(s: &str) -> String {
 }
 
 /// Parse an Onshape `BTBillOfMaterialsInfo` response into flat `BomLine` entries
-/// (skipping non-part sub-assemblies and standard-content library items).
+/// (skipping non-part sub-assemblies and standard-content library items, while preserving
+/// `itemSource` coordinates, description, and process columns).
 pub fn parse_bom_json(bom_json: &Value) -> Vec<BomLine> {
+    parse_bom_json_with_props(bom_json, &DEFAULT_PROCESS_PROPS)
+}
+
+pub fn parse_bom_json_with_props(bom_json: &Value, process_props: &[&str]) -> Vec<BomLine> {
     let headers = match bom_json.get("headers").and_then(Value::as_array) {
         Some(a) => a,
         None => return Vec::new(),
@@ -105,7 +164,12 @@ pub fn parse_bom_json(bom_json: &Value) -> Vec<BomLine> {
     let pn_col = find(&["part number", "partnumber", "part no", "p/n", "pn"]);
     let qty_col = find(&["quantity", "qty"]);
     let mat_col = find(&["material"]);
+    let desc_col = find(&["description"]);
     let thick_col = find(&["thickness", "sheet thickness", "thickness mm"]);
+    let proc_cols: Vec<(&str, Option<String>)> = process_props
+        .iter()
+        .map(|&p| (p, by_name.get(&norm_header(p)).cloned()))
+        .collect();
 
     let Some(rows) = bom_json.get("rows").and_then(Value::as_array) else {
         return Vec::new();
@@ -146,6 +210,7 @@ pub fn parse_bom_json(bom_json: &Value) -> Vec<BomLine> {
         };
         let part_number = cell_text(get(&pn_col));
         let material = cell_text(get(&mat_col));
+        let description = cell_text(get(&desc_col));
         let thickness_mm = cell_text(get(&thick_col))
             .replace(',', ".")
             .parse::<f64>()
@@ -158,6 +223,43 @@ pub fn parse_bom_json(bom_json: &Value) -> Vec<BomLine> {
         } else {
             1
         };
+        let mut processes = BTreeMap::new();
+        for (prop_name, col_opt) in &proc_cols {
+            let val = cell_text(get(col_opt));
+            if !val.is_empty() {
+                processes.insert((*prop_name).to_string(), val);
+            }
+        }
+        let did = src.get("documentId").and_then(Value::as_str).unwrap_or("");
+        let eid = src.get("elementId").and_then(Value::as_str).unwrap_or("");
+        let wvm_type = src
+            .get("wvmType")
+            .and_then(Value::as_str)
+            .and_then(WvmType::parse)
+            .unwrap_or(WvmType::Workspace);
+        let wvm_id = src.get("wvmId").and_then(Value::as_str).unwrap_or("");
+        let source = if !did.is_empty() && !eid.is_empty() {
+            let mut r = OnshapeResourceRef::new(did, wvm_type, wvm_id, eid).with_part(part_id);
+            if let Some(cfg) = src
+                .get("fullConfiguration")
+                .or_else(|| src.get("configuration"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                r = r.with_configuration(cfg);
+            }
+            if let Some(link) = src
+                .get("linkDocumentId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                r = r.with_link_document(link);
+            }
+            Some(r)
+        } else {
+            None
+        };
+
         out.push(BomLine {
             part_id: part_id.to_string(),
             name,
@@ -165,6 +267,9 @@ pub fn parse_bom_json(bom_json: &Value) -> Vec<BomLine> {
             material,
             thickness_mm,
             quantity,
+            description,
+            processes,
+            source,
         });
     }
     out

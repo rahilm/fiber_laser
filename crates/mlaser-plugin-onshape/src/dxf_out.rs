@@ -1,10 +1,17 @@
-//! AutoCAD R12 (`AC1009`) and R2000 (`AC1015`) DXF writer for projected Onshape 2D profiles.
+//! Clean AutoCAD R12 (`AC1009`) and R2000 (`AC1015`) DXF writer and direct
+//! `mlaser_model::Part` converter for projected Onshape 2D profiles.
 
-use crate::geometry::{ExtrudedProfile, ProjectedPrim};
+use crate::geometry::{ExtrudedProfile, ProjectedLoop, ProjectedPrim, profile_bbox};
+use mlaser_model::{Arc as ModelArc, Contour, Craft, Line as ModelLine, Part, Point, Segment};
+use serde_json::Value;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::Path;
+use tempfile::NamedTempFile;
 use thiserror::Error;
+
+const DEG_TOL: f64 = 1e-6;
+const CLOSE_TOL_MM: f64 = 1e-4;
 
 #[derive(Debug, Error)]
 pub enum DxfOutError {
@@ -12,6 +19,8 @@ pub enum DxfOutError {
     Io(#[from] std::io::Error),
     #[error("empty profile: {0}")]
     EmptyProfile(String),
+    #[error("invalid DXF: {0}")]
+    InvalidDxf(String),
 }
 
 fn iter_prims(profile: &ExtrudedProfile) -> impl Iterator<Item = &ProjectedPrim> {
@@ -22,54 +31,28 @@ fn iter_prims(profile: &ExtrudedProfile) -> impl Iterator<Item = &ProjectedPrim>
         .chain(profile.holes.iter().flat_map(|h| h.prims.iter()))
 }
 
-fn profile_extents(profile: &ExtrudedProfile) -> ([f64; 2], [f64; 2]) {
-    let mut x0 = f64::INFINITY;
-    let mut y0 = f64::INFINITY;
-    let mut x1 = f64::NEG_INFINITY;
-    let mut y1 = f64::NEG_INFINITY;
-    for p in iter_prims(profile) {
-        match p.kind.as_str() {
-            "circle" => {
-                x0 = x0.min(p.center[0] - p.radius);
-                y0 = y0.min(p.center[1] - p.radius);
-                x1 = x1.max(p.center[0] + p.radius);
-                y1 = y1.max(p.center[1] + p.radius);
-            }
-            "arc" => {
-                let sweep_rem = (p.a1 - p.a0).rem_euclid(360.0);
-                let sweep = if sweep_rem == 0.0 { 360.0 } else { sweep_rem };
-                for deg in [p.a0, p.a1, 0.0, 90.0, 180.0, 270.0] {
-                    if deg == p.a0 || deg == p.a1 || (deg - p.a0).rem_euclid(360.0) <= sweep {
-                        let r = deg.to_radians();
-                        let x = p.center[0] + p.radius * r.cos();
-                        let y = p.center[1] + p.radius * r.sin();
-                        x0 = x0.min(x);
-                        y0 = y0.min(y);
-                        x1 = x1.max(x);
-                        y1 = y1.max(y);
-                    }
-                }
-            }
-            _ => {
-                for pt in &p.pts {
-                    x0 = x0.min(pt[0]);
-                    y0 = y0.min(pt[1]);
-                    x1 = x1.max(pt[0]);
-                    y1 = y1.max(pt[1]);
-                }
-            }
-        }
-    }
-    if !x0.is_finite() {
-        ([0.0, 0.0], [0.0, 0.0])
-    } else {
-        ([x0, y0], [x1, y1])
-    }
+fn fmt_num(v: f64) -> String {
+    let clean = if v == 0.0 || v.abs() < 1e-12 { 0.0 } else { v };
+    format!("{clean:.6}")
 }
 
-fn fmt_num(v: f64) -> String {
-    let clean = if v == 0.0 { 0.0 } else { v };
-    format!("{clean:.6}")
+fn dist2(a: [f64; 2], b: [f64; 2]) -> f64 {
+    (a[0] - b[0]).hypot(a[1] - b[1])
+}
+
+/// Remove consecutive duplicate vertices and detect whether the polyline is closed.
+fn clean_polyline(pts: &[[f64; 2]]) -> (Vec<[f64; 2]>, bool) {
+    let mut out: Vec<[f64; 2]> = Vec::with_capacity(pts.len());
+    for &p in pts {
+        if out.last().is_none_or(|&prev| dist2(prev, p) > DEG_TOL) {
+            out.push(p);
+        }
+    }
+    let closed = out.len() >= 3 && dist2(out[0], *out.last().unwrap()) <= CLOSE_TOL_MM;
+    if closed {
+        out.pop();
+    }
+    (out, closed)
 }
 
 /// Sanitize a part name or part number into a safe file name stem (no separators or reserved names).
@@ -114,12 +97,13 @@ pub fn safe_stem(text: &str, fallback: &str) -> String {
     }
 }
 
-/// Render a projected profile as AutoCAD R12 (`AC1009`) DXF bytes in millimetres (layer `0`).
-pub fn export_profile_r12_bytes(profile: &ExtrudedProfile) -> Result<Vec<u8>, DxfOutError> {
+/// Render a projected profile as a clean AutoCAD R12 (`AC1009`) DXF string in millimetres
+/// (layer `0` only, zero center marks/dimensions/text/construction geometry).
+pub fn profile_to_dxf_string(profile: &ExtrudedProfile) -> Result<String, DxfOutError> {
     if profile.outer.prims.is_empty() && profile.holes.is_empty() {
         return Err(DxfOutError::EmptyProfile(profile.body_id.clone()));
     }
-    let (ext_min, ext_max) = profile_extents(profile);
+    let [x0, y0, x1, y1] = profile_bbox(profile);
     let mut out = String::with_capacity(4096);
 
     out.push_str("  0\nSECTION\n  2\nHEADER\n");
@@ -128,14 +112,14 @@ pub fn export_profile_r12_bytes(profile: &ExtrudedProfile) -> Result<Vec<u8>, Dx
     let _ = write!(
         out,
         "  9\n$EXTMIN\n 10\n{}\n 20\n{}\n 30\n0.0\n",
-        fmt_num(ext_min[0]),
-        fmt_num(ext_min[1])
+        fmt_num(x0),
+        fmt_num(y0)
     );
     let _ = write!(
         out,
         "  9\n$EXTMAX\n 10\n{}\n 20\n{}\n 30\n0.0\n",
-        fmt_num(ext_max[0]),
-        fmt_num(ext_max[1])
+        fmt_num(x1),
+        fmt_num(y1)
     );
     out.push_str("  0\nENDSEC\n");
 
@@ -150,6 +134,9 @@ pub fn export_profile_r12_bytes(profile: &ExtrudedProfile) -> Result<Vec<u8>, Dx
             "line" if p.pts.len() >= 2 => {
                 let a = p.pts[0];
                 let b = p.pts[p.pts.len() - 1];
+                if dist2(a, b) <= DEG_TOL {
+                    continue;
+                }
                 let _ = write!(
                     out,
                     "  0\nLINE\n  8\n0\n 10\n{}\n 20\n{}\n 30\n0.0\n 11\n{}\n 21\n{}\n 31\n0.0\n",
@@ -159,7 +146,7 @@ pub fn export_profile_r12_bytes(profile: &ExtrudedProfile) -> Result<Vec<u8>, Dx
                     fmt_num(b[1])
                 );
             }
-            "circle" if p.radius > 0.0 => {
+            "circle" if p.radius > DEG_TOL && p.radius.is_finite() => {
                 let _ = write!(
                     out,
                     "  0\nCIRCLE\n  8\n0\n 10\n{}\n 20\n{}\n 30\n0.0\n 40\n{}\n",
@@ -168,7 +155,7 @@ pub fn export_profile_r12_bytes(profile: &ExtrudedProfile) -> Result<Vec<u8>, Dx
                     fmt_num(p.radius)
                 );
             }
-            "arc" if p.radius > 0.0 => {
+            "arc" if p.radius > DEG_TOL && p.radius.is_finite() => {
                 let _ = write!(
                     out,
                     "  0\nARC\n  8\n0\n 10\n{}\n 20\n{}\n 30\n0.0\n 40\n{}\n 50\n{}\n 51\n{}\n",
@@ -179,9 +166,17 @@ pub fn export_profile_r12_bytes(profile: &ExtrudedProfile) -> Result<Vec<u8>, Dx
                     fmt_num(p.a1)
                 );
             }
-            "poly" if p.pts.len() >= 2 => {
-                out.push_str("  0\nPOLYLINE\n  8\n0\n 66\n     1\n 10\n0.0\n 20\n0.0\n 30\n0.0\n 70\n     0\n");
-                for pt in &p.pts {
+            "poly" => {
+                let (clean, closed) = clean_polyline(&p.pts);
+                if clean.len() < 2 {
+                    continue;
+                }
+                let flag = if closed { 1 } else { 0 };
+                let _ = write!(
+                    out,
+                    "  0\nPOLYLINE\n  8\n0\n 66\n     1\n 10\n0.0\n 20\n0.0\n 30\n0.0\n 70\n     {flag}\n"
+                );
+                for pt in &clean {
                     let _ = write!(
                         out,
                         "  0\nVERTEX\n  8\n0\n 10\n{}\n 20\n{}\n 30\n0.0\n",
@@ -195,15 +190,25 @@ pub fn export_profile_r12_bytes(profile: &ExtrudedProfile) -> Result<Vec<u8>, Dx
         }
     }
     out.push_str("  0\nENDSEC\n  0\nEOF\n");
-    Ok(out.into_bytes())
+    Ok(out)
 }
 
-/// Render a projected profile as AutoCAD R2000 (`AC1015`) DXF bytes in millimetres (`$INSUNITS = 4`).
+/// Render a projected profile as clean AutoCAD R12 (`AC1009`) DXF bytes in millimetres.
+pub fn profile_to_dxf_bytes(profile: &ExtrudedProfile) -> Result<Vec<u8>, DxfOutError> {
+    profile_to_dxf_string(profile).map(String::into_bytes)
+}
+
+/// Alias for [`profile_to_dxf_bytes`].
+pub fn export_profile_r12_bytes(profile: &ExtrudedProfile) -> Result<Vec<u8>, DxfOutError> {
+    profile_to_dxf_bytes(profile)
+}
+
+/// Render a projected profile as clean AutoCAD R2000 (`AC1015`) DXF bytes (`$INSUNITS = 4`).
 pub fn export_profile_r2000_bytes(profile: &ExtrudedProfile) -> Result<Vec<u8>, DxfOutError> {
     if profile.outer.prims.is_empty() && profile.holes.is_empty() {
         return Err(DxfOutError::EmptyProfile(profile.body_id.clone()));
     }
-    let (ext_min, ext_max) = profile_extents(profile);
+    let [x0, y0, x1, y1] = profile_bbox(profile);
     let mut out = String::with_capacity(4096);
     let mut handle: u32 = 0x10;
     let mut next_h = || {
@@ -219,14 +224,14 @@ pub fn export_profile_r2000_bytes(profile: &ExtrudedProfile) -> Result<Vec<u8>, 
     let _ = write!(
         out,
         "  9\n$EXTMIN\n 10\n{}\n 20\n{}\n 30\n0.0\n",
-        fmt_num(ext_min[0]),
-        fmt_num(ext_min[1])
+        fmt_num(x0),
+        fmt_num(y0)
     );
     let _ = write!(
         out,
         "  9\n$EXTMAX\n 10\n{}\n 20\n{}\n 30\n0.0\n",
-        fmt_num(ext_max[0]),
-        fmt_num(ext_max[1])
+        fmt_num(x1),
+        fmt_num(y1)
     );
     out.push_str("  0\nENDSEC\n");
 
@@ -249,6 +254,9 @@ pub fn export_profile_r2000_bytes(profile: &ExtrudedProfile) -> Result<Vec<u8>, 
             "line" if p.pts.len() >= 2 => {
                 let a = p.pts[0];
                 let b = p.pts[p.pts.len() - 1];
+                if dist2(a, b) <= DEG_TOL {
+                    continue;
+                }
                 let _ = write!(
                     out,
                     "  0\nLINE\n  5\n{}\n100\nAcDbEntity\n  8\n0\n100\nAcDbLine\n 10\n{}\n 20\n{}\n 30\n0.0\n 11\n{}\n 21\n{}\n 31\n0.0\n",
@@ -259,7 +267,7 @@ pub fn export_profile_r2000_bytes(profile: &ExtrudedProfile) -> Result<Vec<u8>, 
                     fmt_num(b[1])
                 );
             }
-            "circle" if p.radius > 0.0 => {
+            "circle" if p.radius > DEG_TOL && p.radius.is_finite() => {
                 let _ = write!(
                     out,
                     "  0\nCIRCLE\n  5\n{}\n100\nAcDbEntity\n  8\n0\n100\nAcDbCircle\n 10\n{}\n 20\n{}\n 30\n0.0\n 40\n{}\n",
@@ -269,7 +277,7 @@ pub fn export_profile_r2000_bytes(profile: &ExtrudedProfile) -> Result<Vec<u8>, 
                     fmt_num(p.radius)
                 );
             }
-            "arc" if p.radius > 0.0 => {
+            "arc" if p.radius > DEG_TOL && p.radius.is_finite() => {
                 let _ = write!(
                     out,
                     "  0\nARC\n  5\n{}\n100\nAcDbEntity\n  8\n0\n100\nAcDbCircle\n 10\n{}\n 20\n{}\n 30\n0.0\n 40\n{}\n100\nAcDbArc\n 50\n{}\n 51\n{}\n",
@@ -281,14 +289,19 @@ pub fn export_profile_r2000_bytes(profile: &ExtrudedProfile) -> Result<Vec<u8>, 
                     fmt_num(p.a1)
                 );
             }
-            "poly" if p.pts.len() >= 2 => {
+            "poly" => {
+                let (clean, closed) = clean_polyline(&p.pts);
+                if clean.len() < 2 {
+                    continue;
+                }
+                let flag = if closed { 1 } else { 0 };
                 let _ = write!(
                     out,
-                    "  0\nLWPOLYLINE\n  5\n{}\n100\nAcDbEntity\n  8\n0\n100\nAcDbPolyline\n 90\n{}\n 70\n     0\n",
+                    "  0\nLWPOLYLINE\n  5\n{}\n100\nAcDbEntity\n  8\n0\n100\nAcDbPolyline\n 90\n{}\n 70\n     {flag}\n",
                     next_h(),
-                    p.pts.len()
+                    clean.len()
                 );
-                for pt in &p.pts {
+                for pt in &clean {
                     let _ = write!(out, " 10\n{}\n 20\n{}\n", fmt_num(pt[0]), fmt_num(pt[1]));
                 }
             }
@@ -300,33 +313,15 @@ pub fn export_profile_r2000_bytes(profile: &ExtrudedProfile) -> Result<Vec<u8>, 
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), DxfOutError> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp_name = format!(
-        ".dxf-{}-{}.tmp",
-        std::process::id(),
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("part")
-    );
-    let tmp_path = path
+    let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .map(|p| p.join(&tmp_name))
-        .unwrap_or_else(|| Path::new(&tmp_name).to_path_buf());
-    let result = (|| -> Result<(), std::io::Error> {
-        let mut f = std::fs::File::create(&tmp_path)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        drop(f);
-        std::fs::rename(&tmp_path, path)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
-    }
-    result?;
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let mut tmp = NamedTempFile::new_in(parent)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|e| DxfOutError::Io(e.error))?;
     Ok(())
 }
 
@@ -338,4 +333,116 @@ pub fn export_profile_r12_dxf(profile: &ExtrudedProfile, path: &Path) -> Result<
 pub fn export_profile_r2000_dxf(profile: &ExtrudedProfile, path: &Path) -> Result<(), DxfOutError> {
     let bytes = export_profile_r2000_bytes(profile)?;
     write_atomic(path, &bytes)
+}
+
+fn loop_to_contour(lp: &ProjectedLoop, ox: f64, oy: f64) -> Option<Contour> {
+    let mut segs: Vec<Segment> = Vec::new();
+    for p in &lp.prims {
+        match p.kind.as_str() {
+            "line" if p.pts.len() >= 2 => {
+                let a = [p.pts[0][0] - ox, p.pts[0][1] - oy];
+                let b = [
+                    p.pts[p.pts.len() - 1][0] - ox,
+                    p.pts[p.pts.len() - 1][1] - oy,
+                ];
+                if dist2(a, b) > DEG_TOL {
+                    segs.push(Segment::Line(ModelLine::new(
+                        Point::new(a[0], a[1]),
+                        Point::new(b[0], b[1]),
+                    )));
+                }
+            }
+            "circle" if p.radius > DEG_TOL && p.radius.is_finite() => {
+                let c = Point::new(p.center[0] - ox, p.center[1] - oy);
+                segs.push(Segment::Arc(ModelArc::from_center_radius_angles(
+                    c,
+                    p.radius,
+                    0.0,
+                    std::f64::consts::TAU,
+                )));
+            }
+            "arc" if p.radius > DEG_TOL && p.radius.is_finite() => {
+                let c = Point::new(p.center[0] - ox, p.center[1] - oy);
+                let s_pt = p.start();
+                let e_pt = p.end();
+                segs.push(Segment::Arc(ModelArc::new(
+                    Point::new(s_pt[0] - ox, s_pt[1] - oy),
+                    Point::new(e_pt[0] - ox, e_pt[1] - oy),
+                    c,
+                    !p.reversed,
+                )));
+            }
+            "poly" => {
+                let (clean, closed) = clean_polyline(&p.pts);
+                if clean.len() < 2 {
+                    continue;
+                }
+                for w in clean.windows(2) {
+                    segs.push(Segment::Line(ModelLine::new(
+                        Point::new(w[0][0] - ox, w[0][1] - oy),
+                        Point::new(w[1][0] - ox, w[1][1] - oy),
+                    )));
+                }
+                if closed {
+                    let last = clean[clean.len() - 1];
+                    let first = clean[0];
+                    if dist2(last, first) > DEG_TOL {
+                        segs.push(Segment::Line(ModelLine::new(
+                            Point::new(last[0] - ox, last[1] - oy),
+                            Point::new(first[0] - ox, first[1] - oy),
+                        )));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if segs.is_empty() {
+        return None;
+    }
+    let closed = if segs.len() == 1 {
+        segs[0].start().dist_to(segs[0].end()) <= 1e-2
+    } else {
+        segs.first()
+            .unwrap()
+            .start()
+            .dist_to(segs.last().unwrap().end())
+            <= 1e-2
+    };
+    let mut c = Contour::new(segs, closed);
+    c.layer = Some(1);
+    Some(c)
+}
+
+/// Convert a clean [`ExtrudedProfile`] directly into an `mlaser_model::Part` normalized to
+/// `(0, 0)` with exact closed `Line`/`Arc` contours and zero extraneous entities.
+pub fn profile_to_model_part(profile: &ExtrudedProfile, part_id: u64) -> Part {
+    let [x0, y0, _, _] = profile_bbox(profile);
+    let mut contours = Vec::with_capacity(1 + profile.holes.len());
+    if let Some(outer) = loop_to_contour(&profile.outer, x0, y0) {
+        contours.push(outer);
+    }
+    for hole in &profile.holes {
+        if let Some(hc) = loop_to_contour(hole, x0, y0) {
+            contours.push(hc);
+        }
+    }
+    let mut part = Part::new(
+        safe_stem(&profile.body_id, "part"),
+        contours,
+        Craft::default(),
+    );
+    if part_id != 0 {
+        part.uid = part_id;
+    }
+    part.layer = Some(1);
+    part.extra.insert(
+        "onshape_face_id".to_string(),
+        Value::String(profile.chosen_face_id.clone()),
+    );
+    if let Some(t) = profile.thickness_mm {
+        part.extra
+            .insert("onshape_thickness_mm".to_string(), serde_json::json!(t));
+    }
+    part
 }
