@@ -168,7 +168,7 @@ enforced by `deny.toml` via `cargo-deny`.
 
 Permissive licenses in use include MIT, Apache-2.0, Apache-2.0 WITH LLVM-exception,
 BSD-2-Clause, BSD-3-Clause, ISC, Zlib, Unicode-3.0, Unicode-DFS-2016, BSL-1.0,
-CC0-1.0, 0BSD, and CDLA-Permissive-2.0.
+CC0-1.0, 0BSD, CDLA-Permissive-2.0, OFL-1.1, and Ubuntu-font-1.0.
 
 File-level copyleft notice:
   - jagua-rs {jagua_ver} (MPL-2.0): https://crates.io/crates/jagua-rs/{jagua_ver}

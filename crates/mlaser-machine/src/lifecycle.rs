@@ -7,7 +7,7 @@ use serde_json::json;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
-use std::thread::{self, JoinHandle};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 pub trait HaltTarget: Send + Sync {
@@ -163,7 +163,7 @@ impl LifecycleRegistry {
             use signal_hook::iterator::Signals;
             if let Ok(mut signals) = Signals::new([SIGINT, SIGTERM, SIGHUP]) {
                 let reg_sig = Arc::clone(self);
-                if let Ok(handle) = thread::Builder::new()
+                if let Ok(handle) = std::thread::Builder::new()
                     .name("mlaser-signals".to_string())
                     .spawn(move || {
                         for sig in signals.forever() {

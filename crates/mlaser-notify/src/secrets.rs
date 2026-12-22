@@ -148,14 +148,14 @@ impl SecretStore {
     }
 
     fn read_file(&self) -> BTreeMap<String, String> {
-        let meta = match fs::metadata(&self.path) {
+        let _meta = match fs::metadata(&self.path) {
             Ok(m) => m,
             Err(_) => return BTreeMap::new(),
         };
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = meta.permissions().mode();
+            let mode = _meta.permissions().mode();
             if mode & 0o077 != 0 {
                 let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(FILE_MODE));
             }
