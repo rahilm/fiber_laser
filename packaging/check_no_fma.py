@@ -89,7 +89,7 @@ def _is_real_symbol(name: str) -> bool:
 
 
 def _is_parity_symbol(name: str) -> bool:
-    return bool(PARITY_SYM_RE.search(name)) or "19mlaser_parity_ports" in name
+    return "mlaser_parity_ports" in name or bool(PARITY_SYM_RE.search(name))
 
 
 def _is_mlaser_symbol(name: str) -> bool:

@@ -85,6 +85,14 @@ BANNED_SYM_RE = re.compile(
     r")(?:@.*)?$"
 )
 
+# On Windows x86_64-pc-windows-msvc with `panic = "unwind"`, Rust's own `std`
+# `panic_unwind` (library/panic_unwind/src/seh.rs) implements Rust panic stack
+# unwinding via SEH `_CxxThrowException` + `__CxxFrameHandler3` from pure-C
+# `VCRUNTIME140.dll` (zero `msvcp140.dll` C++ stdlib). Actual MSVC C++ code
+# pulls in `msvcp140*.dll`, `vcruntime140_1.dll` (`__CxxFrameHandler4`), or
+# `__std_terminate` / `std::` symbols.
+PE_RUST_SEH_UNWIND_SYMS = frozenset({"_CxxThrowException", "__CxxFrameHandler3"})
+
 
 def detect_format(path: Path) -> str:
     with path.open("rb") as f:
@@ -253,7 +261,11 @@ def inspect_binary(path: Path) -> dict[str, Any]:
 
     unique_libs = list(dict.fromkeys(libs))
     banned_libs = [lib for lib in unique_libs if BANNED_LIB_RE.search(lib)]
-    banned_syms = sorted({sym for sym in symbols if BANNED_SYM_RE.match(sym)})
+    banned_syms = sorted({
+        sym for sym in symbols
+        if BANNED_SYM_RE.match(sym)
+        and not (fmt == "pe" and sym in PE_RUST_SEH_UNWIND_SYMS)
+    })
 
     return {
         "path": str(path),

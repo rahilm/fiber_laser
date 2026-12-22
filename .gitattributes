@@ -1,0 +1,4 @@
+* text=auto eol=lf
+test-fixtures/** -text
+assets/** -text
+sdk/dist/** -text

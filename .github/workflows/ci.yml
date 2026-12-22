@@ -91,7 +91,7 @@ jobs:
         run: cargo check --workspace --tests
 
       - name: Run workspace test suite
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
 
       - name: Build release binaries (retain symbols for FMA audit)
         env:
