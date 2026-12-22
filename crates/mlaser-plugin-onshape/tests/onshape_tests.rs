@@ -802,12 +802,28 @@ fn mock_onshape_v6_server_end_to_end_and_worker() {
         while !stop_t.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
                     let mut buf = [0u8; 8192];
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    if n == 0 {
+                    let mut total = 0usize;
+                    while total < buf.len() {
+                        match stream.read(&mut buf[total..]) {
+                            Ok(0) => break,
+                            Ok(k) => {
+                                total += k;
+                                if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(_) => break,
+                        }
+                    }
+                    if total == 0 {
                         continue;
                     }
-                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let req = String::from_utf8_lossy(&buf[..total]);
                     let first = req.lines().next().unwrap_or("");
                     let path_q = first.split_whitespace().nth(1).unwrap_or("/");
                     let lower = req.to_ascii_lowercase();
