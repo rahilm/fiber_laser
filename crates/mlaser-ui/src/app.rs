@@ -2,9 +2,12 @@
 //! global emergency key filter, 350-command dispatcher, demo scene sync, and all 6 workspaces.
 
 use crate::commands_catalog::{self, parse_shortcut};
-use crate::dialogs_wizards::{ActiveModal, DialogState, PluginManagerAction};
-use crate::gamepad_ui::{AppGamepadControlSink, AppSafetyBridge, show_gamepad_modal};
-use crate::onshape_ui::{OnshapeUiAction, OnshapeUiState};
+use crate::dialogs_wizards::{ActiveModal, DialogState};
+use crate::plugin_host_ui::{
+    AppPendantBridge, AppPendantSink, PluginHostUiState, PluginUiAction,
+    build_pendant_machine_status, create_ephemeral_plugins_dir, create_ephemeral_secret_store,
+    normalize_effect_parts, render_plugin_manager_modal, render_plugin_workspace_modal,
+};
 use crate::safety_chrome::{
     RunBar, RunBarAction, SafetyChromeEvent, SafetyChromeState, StateBanner, StateBannerAction,
 };
@@ -28,11 +31,11 @@ use mlaser_nest::apply::apply_nest_result;
 use mlaser_nest::jagua_engine::nest_jagua;
 use mlaser_nest::{NestJob, NestOptions, NestPart, NestSheet};
 use mlaser_notify::secrets::SecretStore;
-use mlaser_plugin_gamepad::{
-    GamepadControlSink, GamepadMpgConfig, GamepadPendantService, MpgInterlockState,
+use mlaser_services::plugin_manager::{
+    DEFAULT_PLUGIN_REPO_URL, PendantHostSink, PendantMachineStatus, PluginManager,
 };
-use mlaser_services::config::ConfigService;
 use mlaser_services::usermodes::{UserMode, UserModeService};
+use mlaser_services::wasm_plugins::PluginHostEffect;
 use std::f64::consts::PI;
 use std::fmt;
 use std::path::PathBuf;
@@ -46,14 +49,11 @@ pub struct AppConfig {
     pub user_mode: UserMode,
     pub use_classic_ribbon: bool,
     pub simulator_mode: bool,
+    pub plugins_dir: Option<PathBuf>,
+    pub plugin_repo_urls: Option<Vec<String>>,
     pub secret_store: Option<Arc<SecretStore>>,
-    pub config_service: Option<ConfigService>,
-    pub onshape_config_path: Option<PathBuf>,
-    pub onshape_allow_insecure_localhost: bool,
-    pub onshape_default_base_url: Option<String>,
     pub machine_controller: Option<Arc<dyn MachineApi>>,
-    pub gamepad_service: Option<Arc<GamepadPendantService>>,
-    pub start_native_gamepad: bool,
+    pub restore_enabled_plugins: bool,
 }
 
 impl fmt::Debug for AppConfig {
@@ -65,17 +65,11 @@ impl fmt::Debug for AppConfig {
             .field("user_mode", &self.user_mode)
             .field("use_classic_ribbon", &self.use_classic_ribbon)
             .field("simulator_mode", &self.simulator_mode)
+            .field("plugins_dir", &self.plugins_dir)
+            .field("plugin_repo_urls", &self.plugin_repo_urls)
             .field("has_secret_store", &self.secret_store.is_some())
-            .field("has_config_service", &self.config_service.is_some())
-            .field("onshape_config_path", &self.onshape_config_path)
-            .field(
-                "onshape_allow_insecure_localhost",
-                &self.onshape_allow_insecure_localhost,
-            )
-            .field("onshape_default_base_url", &self.onshape_default_base_url)
             .field("has_machine_controller", &self.machine_controller.is_some())
-            .field("has_gamepad_service", &self.gamepad_service.is_some())
-            .field("start_native_gamepad", &self.start_native_gamepad)
+            .field("restore_enabled_plugins", &self.restore_enabled_plugins)
             .finish()
     }
 }
@@ -89,14 +83,11 @@ impl Default for AppConfig {
             user_mode: UserMode::Engineer,
             use_classic_ribbon: false,
             simulator_mode: true,
+            plugins_dir: None,
+            plugin_repo_urls: None,
             secret_store: None,
-            config_service: None,
-            onshape_config_path: None,
-            onshape_allow_insecure_localhost: false,
-            onshape_default_base_url: None,
             machine_controller: None,
-            gamepad_service: None,
-            start_native_gamepad: false,
+            restore_enabled_plugins: false,
         }
     }
 }
@@ -128,13 +119,13 @@ pub struct MlaserApp {
     nest_job: NestJob,
     run_canvas: RunCanvas,
     inherited_fields: Vec<InheritedField>,
-    onshape_ui: OnshapeUiState,
     machine_controller: Arc<dyn MachineApi>,
-    safety_bridge: Arc<AppSafetyBridge>,
-    gamepad_service: Option<Arc<GamepadPendantService>>,
-    last_gamepad_cmds: u64,
-    prev_gamepad_estop: bool,
-    last_bridge_estop_seq: u64,
+    pendant_bridge: Arc<AppPendantBridge>,
+    plugin_manager: PluginManager,
+    plugin_ui: PluginHostUiState,
+    last_pendant_estop_seq: u64,
+    last_pendant_motion_seq: u64,
+    last_pendant_status: Option<PendantMachineStatus>,
     translator: Translator,
     log_lines: Vec<String>,
     dirty: bool,
@@ -259,14 +250,6 @@ impl MlaserApp {
             result: Default::default(),
         };
 
-        let onshape_ui = OnshapeUiState::new(
-            config.secret_store.clone(),
-            config.config_service.clone(),
-            config.onshape_config_path.clone(),
-            config.onshape_allow_insecure_localhost,
-            config.onshape_default_base_url.clone(),
-        );
-
         let machine_controller: Arc<dyn MachineApi> = match config.machine_controller.clone() {
             Some(c) => c,
             None => {
@@ -278,23 +261,40 @@ impl MlaserApp {
             }
         };
 
-        let safety_bridge = Arc::new(AppSafetyBridge::default());
-        safety_bridge.sync_from_app(&safety.safety_state);
+        let pendant_bridge = Arc::new(AppPendantBridge::default());
+        let pendant_sink: Arc<dyn PendantHostSink> = Arc::new(AppPendantSink::new(
+            Arc::clone(&machine_controller),
+            Arc::clone(&pendant_bridge),
+        ));
 
-        let gamepad_service = match config.gamepad_service.clone() {
-            Some(svc) => Some(svc),
-            None if config.start_native_gamepad => {
-                let sink: Arc<dyn GamepadControlSink> = Arc::new(AppGamepadControlSink::new(
-                    Arc::clone(&machine_controller),
-                    Arc::clone(&safety_bridge),
-                ));
-                Some(GamepadPendantService::start_native(
-                    sink,
-                    GamepadMpgConfig::default(),
-                ))
+        let plugins_dir = config
+            .plugins_dir
+            .clone()
+            .unwrap_or_else(create_ephemeral_plugins_dir);
+        let secret_store = config
+            .secret_store
+            .clone()
+            .unwrap_or_else(create_ephemeral_secret_store);
+        let mut plugin_manager = PluginManager::new(plugins_dir);
+        plugin_manager.set_secret_store(secret_store);
+        plugin_manager.set_pendant_sink(pendant_sink);
+        if let Some(ref repos) = config.plugin_repo_urls {
+            let _ = plugin_manager.set_repositories(repos.clone());
+        }
+        let initial_repo = plugin_manager
+            .repositories()
+            .first()
+            .cloned()
+            .unwrap_or_else(|| DEFAULT_PLUGIN_REPO_URL.to_string());
+        let mut plugin_ui = PluginHostUiState::new(initial_repo);
+        if config.restore_enabled_plugins {
+            let errs = plugin_manager.restore_enabled_plugins();
+            if let Some((pid, msg)) = errs.first() {
+                plugin_ui.error_message = Some(format!("Failed restoring '{pid}': {msg}"));
             }
-            None => None,
-        };
+        }
+        let init_status = build_pendant_machine_status(&safety.safety_state, &machine_controller);
+        plugin_manager.push_machine_status(init_status.clone());
 
         let initial_user_mode = config.user_mode;
         Self {
@@ -330,13 +330,13 @@ impl MlaserApp {
                 laser_firing: false,
             },
             inherited_fields,
-            onshape_ui,
             machine_controller,
-            safety_bridge,
-            gamepad_service,
-            last_gamepad_cmds: 0,
-            prev_gamepad_estop: false,
-            last_bridge_estop_seq: 0,
+            pendant_bridge,
+            plugin_manager,
+            plugin_ui,
+            last_pendant_estop_seq: 0,
+            last_pendant_motion_seq: 0,
+            last_pendant_status: Some(init_status),
             translator,
             log_lines: vec![
                 "mlaser pure-Rust operator shell ready.".to_string(),
@@ -418,35 +418,24 @@ impl MlaserApp {
         &mut self.nest_job
     }
 
-    pub fn onshape_ui(&self) -> &OnshapeUiState {
-        &self.onshape_ui
+    pub fn plugin_manager(&self) -> &PluginManager {
+        &self.plugin_manager
     }
 
-    pub fn onshape_ui_mut(&mut self) -> &mut OnshapeUiState {
-        &mut self.onshape_ui
+    pub fn plugin_manager_mut(&mut self) -> &mut PluginManager {
+        &mut self.plugin_manager
+    }
+
+    pub fn plugin_ui(&self) -> &PluginHostUiState {
+        &self.plugin_ui
+    }
+
+    pub fn plugin_ui_mut(&mut self) -> &mut PluginHostUiState {
+        &mut self.plugin_ui
     }
 
     pub fn machine_controller(&self) -> &Arc<dyn MachineApi> {
         &self.machine_controller
-    }
-
-    pub fn gamepad_control_sink(&self) -> Arc<dyn GamepadControlSink> {
-        Arc::new(AppGamepadControlSink::new(
-            Arc::clone(&self.machine_controller),
-            Arc::clone(&self.safety_bridge),
-        ))
-    }
-
-    pub fn set_gamepad_service(&mut self, svc: Arc<GamepadPendantService>) {
-        let snap = svc.snapshot();
-        self.last_gamepad_cmds = snap.commands_dispatched;
-        self.prev_gamepad_estop = matches!(snap.interlock, MpgInterlockState::EStopLatched);
-        self.last_bridge_estop_seq = self.safety_bridge.estop_seq();
-        self.gamepad_service = Some(svc);
-    }
-
-    pub fn gamepad_service(&self) -> Option<&Arc<GamepadPendantService>> {
-        self.gamepad_service.as_ref()
     }
 
     pub fn head_xyz_mm(&self) -> [f64; 3] {
@@ -457,10 +446,13 @@ impl MlaserApp {
         &self.log_lines
     }
 
-    /// Entry point for Onshape import: skips login when credentials are already saved.
-    pub fn open_onshape_import(&mut self) {
-        let target = self.onshape_ui.open_import_flow();
-        self.open_modal(target);
+    pub fn open_plugin_workspace(&mut self, plugin_id: String, workspace_id: String) {
+        self.plugin_manager
+            .request_render(&plugin_id, &workspace_id, "{}");
+        self.open_modal(ActiveModal::PluginWorkspace {
+            plugin_id,
+            workspace_id,
+        });
     }
 
     /// Run true-shape nesting on `self.nest_job` using `jagua-rs` and refresh `SheetView`.
@@ -506,29 +498,24 @@ impl MlaserApp {
         }
     }
 
-    fn apply_onshape_actions(&mut self, actions: Vec<OnshapeUiAction>) {
-        for act in actions {
-            match act {
-                OnshapeUiAction::TransitionModal(modal) => {
-                    self.open_modal(modal);
-                }
-                OnshapeUiAction::CloseModal => {
-                    self.close_modal();
-                }
-                OnshapeUiAction::AddToNesting {
-                    preview,
+    fn drain_plugin_effects(&mut self) {
+        let effects = self.plugin_manager.drain_effects();
+        for eff in effects {
+            match eff {
+                PluginHostEffect::AddNestPart {
+                    plugin_id,
+                    name,
+                    parts,
                     quantity,
                     allow_rotations,
                 } => {
                     let next_id = self.nest_job.parts.iter().map(|p| p.id).max().unwrap_or(0) + 1;
-                    let part_name = if preview.part_summary.name.trim().is_empty() {
-                        format!("OnshapePart_{next_id}")
+                    let part_name = if name.trim().is_empty() {
+                        format!("PluginPart_{next_id}")
                     } else {
-                        preview.part_summary.name.trim().to_string()
+                        name.trim().to_string()
                     };
-                    let mut model_part = preview.model_part.clone();
-                    model_part.uid = next_id as u64;
-                    model_part.name = part_name.clone();
+                    let norm_parts = normalize_effect_parts(parts, next_id as u64);
                     let rotations_deg = if allow_rotations {
                         vec![0.0, 90.0, 180.0, 270.0]
                     } else {
@@ -537,7 +524,7 @@ impl MlaserApp {
                     self.nest_job.parts.push(NestPart {
                         id: next_id,
                         name: part_name.clone(),
-                        parts: vec![model_part],
+                        parts: norm_parts,
                         quantity: quantity.max(1),
                         allow_mirror: false,
                         rotations_deg,
@@ -546,50 +533,72 @@ impl MlaserApp {
                     self.run_nesting();
                     self.set_workspace(WorkspaceId::Nest);
                     self.workspaces.nest.sub_tab = 0;
-                    self.close_modal();
                     self.push_log(format!(
-                        "Imported '{part_name}' clean largest-face DXF into Nesting (qty {})",
+                        "Add-on '{plugin_id}' added '{part_name}' to Nesting (qty {}).",
                         quantity.max(1)
                     ));
                 }
-                OnshapeUiAction::CopyToMain { preview } => {
-                    let mut part = preview.model_part.clone();
-                    let name = if part.name.trim().is_empty() {
-                        preview.part_summary.name.clone()
-                    } else {
-                        part.name.clone()
-                    };
-                    part.uid = (self.document.parts.len() + 1) as u64;
-                    part.name = name.clone();
-                    self.document.parts.push(part);
+                PluginHostEffect::ApplyDocumentParts {
+                    plugin_id,
+                    label,
+                    parts,
+                } => {
+                    let base_uid = (self.document.parts.len() + 1) as u64;
+                    let norm_parts = normalize_effect_parts(parts, base_uid);
+                    let count = norm_parts.len();
+                    self.document.parts.extend(norm_parts);
                     self.sync_document_to_scene();
                     self.dirty = true;
                     self.push_log(format!(
-                        "Copied '{name}' clean largest-face DXF to Main Drawing."
+                        "Add-on '{plugin_id}' applied {count} part(s) ({label})."
                     ));
                 }
-                OnshapeUiAction::Log(msg) => {
-                    self.push_log(msg);
+                PluginHostEffect::SubmitOrders { plugin_id, rows } => {
+                    self.push_log(format!(
+                        "Add-on '{plugin_id}' submitted {} order row(s).",
+                        rows.len()
+                    ));
+                }
+                PluginHostEffect::EnqueueIntake {
+                    plugin_id, name, ..
+                } => {
+                    self.push_log(format!("Add-on '{plugin_id}' queued intake item '{name}'."));
+                }
+                PluginHostEffect::Notification {
+                    plugin_id, message, ..
+                } => {
+                    self.push_log(format!("[{plugin_id}] {message}"));
                 }
             }
         }
     }
 
-    fn trigger_emergency_halt(&mut self, source: &str, propagate_to_gamepad: bool) {
+    fn apply_plugin_ui_actions(&mut self, actions: Vec<PluginUiAction>) {
+        for act in actions {
+            match act {
+                PluginUiAction::OpenWorkspace {
+                    plugin_id,
+                    workspace_id,
+                } => {
+                    self.open_plugin_workspace(plugin_id, workspace_id);
+                }
+                PluginUiAction::Log(msg) => self.push_log(msg),
+            }
+        }
+    }
+
+    fn trigger_emergency_halt(&mut self, source: &str) {
         self.close_modal();
         self.shell.palette.open = false;
         self.safety.safety_state = SafetyState::Disarmed;
         self.safety.hold_to_fire.armed = false;
         self.run_canvas.laser_firing = false;
-        self.safety_bridge.sync_from_app(&self.safety.safety_state);
-        if propagate_to_gamepad {
-            self.machine_controller.safe_halt(source);
-            if let Some(ref svc) = self.gamepad_service {
-                svc.trigger_estop_from_ui();
-                self.prev_gamepad_estop = true;
-                self.last_bridge_estop_seq = self.safety_bridge.estop_seq();
-            }
-        }
+        self.machine_controller.jog_stop(None);
+        self.machine_controller.safe_halt(source);
+        let status =
+            build_pendant_machine_status(&self.safety.safety_state, &self.machine_controller);
+        self.plugin_manager.push_machine_status(status.clone());
+        self.last_pendant_status = Some(status);
         self.push_log(format!("EMERGENCY SAFE HALT ({source})"));
     }
 
@@ -693,8 +702,7 @@ impl MlaserApp {
     fn apply_safety_event(&mut self, evt: &SafetyChromeEvent) {
         match evt {
             SafetyChromeEvent::EmergencyHalt { source } => {
-                let from_gamepad = source.contains("Gamepad");
-                self.trigger_emergency_halt(source, !from_gamepad);
+                self.trigger_emergency_halt(source);
             }
             SafetyChromeEvent::OneWayHold => {
                 if let SafetyState::Running { armed } = self.safety.safety_state {
@@ -843,15 +851,33 @@ impl MlaserApp {
                 self.canvas.fit_table(28.0);
                 self.push_log("Zoom fit table.");
             }
-            "plugins.manager" | "app.plugin_manager" => {
+            "plugins.manager" | "app.plugin_manager" | "app.plugins" => {
                 self.open_modal(ActiveModal::PluginManager);
             }
             "dev.pendant" => {
-                self.open_modal(ActiveModal::GamepadPendant);
+                if let Some(first) = self
+                    .plugin_manager
+                    .pendant_contributions()
+                    .into_iter()
+                    .next()
+                {
+                    self.open_plugin_workspace(first.plugin_id, first.workspace.id);
+                } else {
+                    self.open_modal(ActiveModal::PluginManager);
+                }
             }
             "nest.import_part" => {
                 self.set_workspace(WorkspaceId::Nest);
-                self.open_onshape_import();
+                if let Some(first) = self
+                    .plugin_manager
+                    .nest_import_providers()
+                    .into_iter()
+                    .next()
+                {
+                    self.open_plugin_workspace(first.plugin_id, first.workspace.id);
+                } else {
+                    self.open_modal(ActiveModal::ImportReview);
+                }
             }
             "nest.run" | "nest.simple" => {
                 self.set_workspace(WorkspaceId::Nest);
@@ -913,41 +939,35 @@ impl MlaserApp {
         let dt_s = ctx.input(|i| i.unstable_dt).clamp(0.0, 0.25) as f64;
         self.now_ms = self.now_ms.saturating_add((dt_s * 1000.0) as u64);
 
-        // 0a. Poll background Onshape worker thread.
-        let onshape_bg_actions = self.onshape_ui.poll_worker();
-        if !onshape_bg_actions.is_empty() {
-            self.apply_onshape_actions(onshape_bg_actions);
+        // 0a. Push machine status updates to active add-ons & consume pendant E-stop/motion edges.
+        let cur_status =
+            build_pendant_machine_status(&self.safety.safety_state, &self.machine_controller);
+        if self.last_pendant_status.as_ref() != Some(&cur_status) {
+            self.plugin_manager.push_machine_status(cur_status.clone());
+            self.last_pendant_status = Some(cur_status);
         }
 
-        // 0b. Sync live safety state to gamepad bridge & poll lock-free Gamepad MPG snapshot.
-        self.safety_bridge.sync_from_app(&self.safety.safety_state);
-        let mut gamepad_snap = None;
-        if let Some(svc) = self.gamepad_service.clone() {
-            let snap = svc.step_once(self.now_ms);
-            let cur_bridge_seq = self.safety_bridge.estop_seq();
-            let bridge_estop = cur_bridge_seq != self.last_bridge_estop_seq;
-            let interlock_estop = matches!(snap.interlock, MpgInterlockState::EStopLatched)
-                && !self.prev_gamepad_estop;
-            self.last_bridge_estop_seq = cur_bridge_seq;
-            self.prev_gamepad_estop = matches!(snap.interlock, MpgInterlockState::EStopLatched);
-
-            if bridge_estop || interlock_estop {
-                let reason = self
-                    .safety_bridge
-                    .take_estop_reason()
-                    .unwrap_or_else(|| "Gamepad MPG E-Stop".to_string());
-                self.safety.halt_count += 1;
-                self.trigger_emergency_halt(&reason, false);
-            }
-
-            if snap.commands_dispatched != self.last_gamepad_cmds {
-                self.last_gamepad_cmds = snap.commands_dispatched;
-                let st = self.machine_controller.state();
-                self.head_xyz_mm = [st.x, st.y, st.z];
-                self.homed = st.homed;
-            }
-            gamepad_snap = Some(snap);
+        let estop_seq = self.pendant_bridge.estop_seq();
+        if estop_seq != self.last_pendant_estop_seq {
+            self.last_pendant_estop_seq = estop_seq;
+            let reason = self
+                .pendant_bridge
+                .take_estop_reason()
+                .unwrap_or_else(|| "Pendant E-Stop".to_string());
+            self.safety.halt_count += 1;
+            self.trigger_emergency_halt(&reason);
         }
+
+        let motion_seq = self.pendant_bridge.motion_seq();
+        if motion_seq != self.last_pendant_motion_seq {
+            self.last_pendant_motion_seq = motion_seq;
+            let st = self.machine_controller.state();
+            self.head_xyz_mm = [st.x, st.y, st.z];
+            self.homed = st.homed;
+        }
+
+        // 0b. Drain host effects queued by enabled Wasm / native-ipc add-ons.
+        self.drain_plugin_effects();
 
         // 1. GLOBAL EMERGENCY KEY FILTER (processed BEFORE modals or widgets!)
         let text_focused = ctx.egui_wants_keyboard_input();
@@ -1190,8 +1210,10 @@ impl MlaserApp {
             });
 
         // 6. CENTRAL WORKSPACE VIEW
+        let nest_import_contribs = self.plugin_manager.nest_import_providers();
+        let pendant_contribs = self.plugin_manager.pendant_contributions();
+        let general_contribs = self.plugin_manager.general_workspaces();
         let mut ws_action: Option<WorkspaceAction> = None;
-        let mut nest_onshape_actions: Vec<OnshapeUiAction> = Vec::new();
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -1206,7 +1228,7 @@ impl MlaserApp {
                         &mut self.canvas,
                         &mut self.part_list,
                         &mut self.safety.jog_pad,
-                        gamepad_snap.as_deref(),
+                        &pendant_contribs,
                         &self.log_lines,
                         fold,
                         self.now_ms,
@@ -1227,8 +1249,10 @@ impl MlaserApp {
                         &mut self.workspaces.nest,
                         &mut self.sheet_view,
                         &self.nest_job,
-                        &mut self.onshape_ui,
-                        &mut nest_onshape_actions,
+                        &nest_import_contribs,
+                        &general_contribs,
+                        &self.plugin_manager,
+                        &mut self.plugin_ui,
                     );
                 }
                 WorkspaceId::Run => {
@@ -1251,25 +1275,25 @@ impl MlaserApp {
                         self.shell.user_mode,
                         &mut self.safety.jog_pad,
                         &mut self.safety.hold_to_fire,
-                        self.gamepad_service.as_ref(),
+                        &pendant_contribs,
+                        &self.plugin_manager,
+                        &mut self.plugin_ui,
                         self.now_ms,
                         dt_s,
                     );
                 }
             });
 
-        if !nest_onshape_actions.is_empty() {
-            self.apply_onshape_actions(nest_onshape_actions);
-        }
-
         if let Some(act) = ws_action {
             match act {
                 WorkspaceAction::Safety(evt) => self.apply_safety_event(&evt),
                 WorkspaceAction::OpenWizard(k) => self.open_modal(ActiveModal::Wizard(k)),
                 WorkspaceAction::OpenImportReview => self.open_modal(ActiveModal::ImportReview),
-                WorkspaceAction::OpenOnshapeImport => self.open_onshape_import(),
-                WorkspaceAction::OpenGamepadPendant => {
-                    self.open_modal(ActiveModal::GamepadPendant);
+                WorkspaceAction::OpenPluginWorkspace {
+                    plugin_id,
+                    workspace_id,
+                } => {
+                    self.open_plugin_workspace(plugin_id, workspace_id);
                 }
                 WorkspaceAction::RunNest => self.run_nesting(),
                 WorkspaceAction::OpenSettings => self.open_modal(ActiveModal::Settings),
@@ -1313,76 +1337,34 @@ impl MlaserApp {
         }
         self.dialogs.bitmap.show(&ctx);
         self.dialogs.import_review.show(&ctx);
-        let onshape_status = if self.onshape_ui.is_signed_in() {
-            format!("Signed in: {}", self.onshape_ui.signed_in_label())
-        } else {
-            "Not signed in".to_string()
-        };
-        let gamepad_status = if let Some(ref snap) = gamepad_snap {
-            if snap.connected {
-                format!("{} ({})", snap.device_name, snap.interlock.badge_label())
-            } else {
-                snap.interlock.badge_label().to_string()
+        if self.dialogs.active_modal == ActiveModal::PluginManager {
+            let (open, plug_actions) =
+                render_plugin_manager_modal(&ctx, &mut self.plugin_ui, &mut self.plugin_manager);
+            self.dialogs.plugins.open = open;
+            if !open && self.dialogs.active_modal == ActiveModal::PluginManager {
+                self.dialogs.active_modal = ActiveModal::None;
             }
-        } else {
-            "Not started".to_string()
-        };
-        if let Some(plug_act) =
-            self.dialogs
-                .plugins
-                .show_with_status(&ctx, &onshape_status, &gamepad_status)
-        {
-            match plug_act {
-                PluginManagerAction::OpenOnshape => self.open_onshape_import(),
-                PluginManagerAction::OpenGamepad => {
-                    self.open_modal(ActiveModal::GamepadPendant);
-                }
+            if !plug_actions.is_empty() {
+                self.apply_plugin_ui_actions(plug_actions);
             }
-        }
-        if !self.dialogs.plugins.open && self.dialogs.active_modal == ActiveModal::PluginManager {
-            self.dialogs.active_modal = ActiveModal::None;
         }
         self.dialogs.help.show(&ctx);
 
-        // Onshape One-Time Login Modal
-        if self.dialogs.active_modal == ActiveModal::OnshapeLogin {
-            let (open, acts) = self.onshape_ui.show_login_modal(&ctx);
-            if !open && self.dialogs.active_modal == ActiveModal::OnshapeLogin {
+        // Generic declarative add-on workspace modal
+        if let ActiveModal::PluginWorkspace {
+            plugin_id,
+            workspace_id,
+        } = self.dialogs.active_modal.clone()
+        {
+            let still_open = render_plugin_workspace_modal(
+                &ctx,
+                &mut self.plugin_ui,
+                &self.plugin_manager,
+                &plugin_id,
+                &workspace_id,
+            );
+            if !still_open {
                 self.dialogs.active_modal = ActiveModal::None;
-            }
-            self.apply_onshape_actions(acts);
-        }
-
-        // Onshape File Browser & Clean Largest-Face DXF Preview Modal
-        if self.dialogs.active_modal == ActiveModal::OnshapeBrowser {
-            let (open, acts) = self.onshape_ui.show_browser_modal(&ctx);
-            if !open && self.dialogs.active_modal == ActiveModal::OnshapeBrowser {
-                self.dialogs.active_modal = ActiveModal::None;
-            }
-            self.apply_onshape_actions(acts);
-        }
-
-        // Gamepad MPG Pendant Configuration Modal
-        if self.dialogs.active_modal == ActiveModal::GamepadPendant {
-            if let Some(svc) = self.gamepad_service.clone() {
-                let (open, estop) = show_gamepad_modal(&ctx, &svc);
-                if estop {
-                    self.safety.halt_count += 1;
-                    self.trigger_emergency_halt("Gamepad MPG E-Stop", false);
-                } else if !open && self.dialogs.active_modal == ActiveModal::GamepadPendant {
-                    self.dialogs.active_modal = ActiveModal::None;
-                }
-            } else {
-                let mut open = true;
-                egui::Window::new("Gamepad MPG Pendant — Safety & Configuration")
-                    .collapsible(false)
-                    .open(&mut open)
-                    .show(&ctx, |ui| {
-                        ui.label("No gamepad service attached in headless mode.");
-                    });
-                if !open && self.dialogs.active_modal == ActiveModal::GamepadPendant {
-                    self.dialogs.active_modal = ActiveModal::None;
-                }
             }
         }
 
@@ -1434,7 +1416,12 @@ impl MlaserApp {
         if let Some(cmd_id) = pending_cmd {
             self.dispatch_command(&cmd_id);
         }
-        self.safety_bridge.sync_from_app(&self.safety.safety_state);
+        let post_status =
+            build_pendant_machine_status(&self.safety.safety_state, &self.machine_controller);
+        if self.last_pendant_status.as_ref() != Some(&post_status) {
+            self.plugin_manager.push_machine_status(post_status.clone());
+            self.last_pendant_status = Some(post_status);
+        }
     }
 }
 

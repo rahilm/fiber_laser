@@ -1,31 +1,50 @@
-//! Onshape REST API client (configurable `/api/{ver}`, default `v6`), allowlisted TLS transport
-//! with redirect host protection, concurrency gate, `429`/`503` retry, microversion disk cache,
-//! and full document/workspace/version/element/part/body/thumbnail browser endpoints.
+//! Standalone Onshape REST API client (configurable `/api/{ver}`, default `v6`),
+//! abstracted over [`HttpTransport`] so the exact same allowlisted client runs on both
+//! zero-WASI `wasm32-unknown-unknown` (`host-http`) and native Rust (`UreqTransport` / mocks).
 
 use crate::auth::{
     OnshapeCredentials, OnshapeSessionInfo, build_auth_headers, normalize_api_version,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::io::Write as _;
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime};
-use tempfile::NamedTempFile;
 use thiserror::Error;
-use ureq::tls::{TlsConfig, TlsProvider};
 
-const MAX_CONCURRENCY: usize = 2;
 const MAX_REDIRECTS: usize = 5;
-const MAX_CACHE_FILES: usize = 4_000;
-const DEFAULT_TIMEOUT_SECS: u64 = 30;
-const DEFAULT_MAX_RETRIES: u32 = 2;
+
+/// Raw HTTP response returned by an [`HttpTransport`] implementation.
+#[derive(Debug, Clone, Default)]
+pub struct RawHttpResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl RawHttpResponse {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).to_string()
+    }
+}
+
+/// Transport abstraction allowing `host-http` on Wasm and `ureq` or mocks on native.
+pub trait HttpTransport {
+    fn request(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(String, String)],
+        body: Option<&[u8]>,
+    ) -> Result<RawHttpResponse, String>;
+}
 
 #[derive(Debug, Error)]
 pub enum OnshapeClientError {
@@ -123,7 +142,6 @@ impl OnshapeResourceRef {
         self
     }
 
-    /// Unique cache/order key for this resource and optional part.
     pub fn stable_key(&self, part_id: &str) -> String {
         format!(
             "{}/{}/{}/{}/{}/{}",
@@ -189,9 +207,9 @@ impl DocFilter {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Recent => "Recent",
-            Self::MyDocuments => "My Documents",
-            Self::CreatedByMe => "Created by Me",
-            Self::SharedWithMe => "Shared with Me",
+            Self::MyDocuments => "My Docs",
+            Self::CreatedByMe => "Created",
+            Self::SharedWithMe => "Shared",
             Self::Public => "Public",
         }
     }
@@ -281,46 +299,6 @@ pub struct PartSummary {
     pub configuration: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct OnshapeBodyExportDto {
-    pub bodies: Vec<Value>,
-}
-
-struct ConcurrencyGate {
-    state: Mutex<usize>,
-    cvar: Condvar,
-    max: usize,
-}
-
-impl ConcurrencyGate {
-    fn new(max: usize) -> Self {
-        Self {
-            state: Mutex::new(0),
-            cvar: Condvar::new(),
-            max: max.max(1),
-        }
-    }
-
-    fn acquire(&self) -> GatePermit<'_> {
-        let mut active = self.state.lock();
-        while *active >= self.max {
-            self.cvar.wait(&mut active);
-        }
-        *active += 1;
-        GatePermit(self)
-    }
-}
-
-struct GatePermit<'a>(&'a ConcurrencyGate);
-
-impl Drop for GatePermit<'_> {
-    fn drop(&mut self) {
-        let mut active = self.0.state.lock();
-        *active = active.saturating_sub(1);
-        self.0.cvar.notify_one();
-    }
-}
-
 fn is_localhost(host: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
 }
@@ -343,7 +321,7 @@ fn split_host_port(authority: &str) -> (&str, Option<&str>) {
     }
 }
 
-fn validate_and_normalize_base_url(
+pub fn validate_and_normalize_base_url(
     raw: &str,
     allow_localhost: bool,
 ) -> Result<String, OnshapeClientError> {
@@ -398,7 +376,7 @@ fn validate_and_normalize_base_url(
     }
 }
 
-fn validate_absolute_redirect(
+fn validate_redirect(
     location: &str,
     current_origin: &str,
     allow_localhost: bool,
@@ -562,16 +540,6 @@ pub fn parse_document_url_with_options(
     Ok(res)
 }
 
-fn parse_retry_after_ms(header_val: Option<&str>) -> u64 {
-    let Some(raw) = header_val else {
-        return 500;
-    };
-    if let Ok(secs) = raw.trim().parse::<u64>() {
-        return (secs.min(10)) * 1_000;
-    }
-    500
-}
-
 fn parse_error_message(body: &str) -> String {
     if let Ok(v) = serde_json::from_str::<Value>(body)
         && let Some(msg) = v.get("message").and_then(Value::as_str)
@@ -609,360 +577,118 @@ fn parse_color_rgba(item: &Value) -> Option<[u8; 4]> {
     Some([r, g, b, a])
 }
 
-/// Builder for [`OnshapeClient`].
-pub struct OnshapeClientBuilder {
-    creds: OnshapeCredentials,
-    cache_dir: Option<PathBuf>,
-    timeout: Duration,
-    max_retries: u32,
-    allow_localhost: bool,
+/// Extract solid volume (m³) from an Onshape `BTMassPropertiesBulkInfo` JSON response.
+pub fn extract_mass_volume_m3(resp: &Value, part_id: &str) -> Option<f64> {
+    let bodies = resp.get("bodies")?.as_object()?;
+    let b = bodies.get(part_id).or_else(|| bodies.values().next())?;
+    let vol = b.get("volume")?;
+    if let Some(arr) = vol.as_array() {
+        arr.first()?.as_f64().filter(|v| *v > 0.0 && v.is_finite())
+    } else {
+        vol.as_f64().filter(|v| *v > 0.0 && v.is_finite())
+    }
 }
 
-impl OnshapeClientBuilder {
-    pub fn new(creds: OnshapeCredentials) -> Self {
-        Self {
+/// Zero-WASI Onshape REST client parameterized by [`HttpTransport`].
+pub struct OnshapeClient<'a, T: HttpTransport + ?Sized> {
+    creds: OnshapeCredentials,
+    transport: &'a T,
+    allow_localhost: bool,
+    now_unix_secs: u64,
+}
+
+impl<'a, T: HttpTransport + ?Sized> OnshapeClient<'a, T> {
+    pub fn new(
+        mut creds: OnshapeCredentials,
+        transport: &'a T,
+        now_unix_secs: u64,
+        allow_localhost: bool,
+    ) -> Result<Self, OnshapeClientError> {
+        creds.base_url = validate_and_normalize_base_url(&creds.base_url, allow_localhost)?;
+        creds.api_version = normalize_api_version(&creds.api_version);
+        Ok(Self {
             creds,
-            cache_dir: None,
-            timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECS),
-            max_retries: DEFAULT_MAX_RETRIES,
-            allow_localhost: false,
-        }
-    }
-
-    pub fn cache_dir(mut self, path: impl Into<PathBuf>) -> Self {
-        self.cache_dir = Some(path.into());
-        self
-    }
-
-    pub fn timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
-        self
-    }
-
-    pub fn max_retries(mut self, retries: u32) -> Self {
-        self.max_retries = retries;
-        self
-    }
-
-    /// Enable plaintext `http://127.0.0.1|localhost|::1` for local mock-server tests only.
-    pub fn allow_insecure_localhost_for_tests(mut self, yes: bool) -> Self {
-        self.allow_localhost = yes;
-        self
-    }
-
-    pub fn build(mut self) -> Result<OnshapeClient, OnshapeClientError> {
-        self.creds.base_url =
-            validate_and_normalize_base_url(&self.creds.base_url, self.allow_localhost)?;
-        self.creds.api_version = normalize_api_version(&self.creds.api_version);
-        let config = ureq::Agent::config_builder()
-            .tls_config(TlsConfig::builder().provider(TlsProvider::Rustls).build())
-            .timeout_global(Some(self.timeout))
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .build();
-        let agent: ureq::Agent = config.into();
-        Ok(OnshapeClient {
-            creds: self.creds,
-            agent: Arc::new(agent),
-            gate: Arc::new(ConcurrencyGate::new(MAX_CONCURRENCY)),
-            cache_dir: self.cache_dir,
-            max_retries: self.max_retries,
-            allow_localhost: self.allow_localhost,
-            calls: Arc::new(AtomicU64::new(0)),
-            cache_hits: Arc::new(AtomicU64::new(0)),
-            microversions: Arc::new(Mutex::new(BTreeMap::new())),
+            transport,
+            allow_localhost,
+            now_unix_secs,
         })
-    }
-}
-
-/// Thread-safe Onshape REST client.
-#[derive(Clone)]
-pub struct OnshapeClient {
-    creds: OnshapeCredentials,
-    agent: Arc<ureq::Agent>,
-    gate: Arc<ConcurrencyGate>,
-    cache_dir: Option<PathBuf>,
-    max_retries: u32,
-    allow_localhost: bool,
-    calls: Arc<AtomicU64>,
-    cache_hits: Arc<AtomicU64>,
-    microversions: Arc<Mutex<BTreeMap<String, String>>>,
-}
-
-impl std::fmt::Debug for OnshapeClient {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OnshapeClient")
-            .field("creds", &self.creds)
-            .field("api_calls", &self.api_calls())
-            .field("cache_hits", &self.cache_hits())
-            .finish()
-    }
-}
-
-impl OnshapeClient {
-    pub fn new(creds: OnshapeCredentials) -> Result<Self, OnshapeClientError> {
-        OnshapeClientBuilder::new(creds).build()
     }
 
     pub fn base_url(&self) -> &str {
         &self.creds.base_url
     }
 
-    pub fn api_version(&self) -> &str {
-        &self.creds.api_version
-    }
-
     pub fn api_prefix(&self) -> String {
         format!("/api/{}", self.creds.api_version)
-    }
-
-    pub fn credentials(&self) -> &OnshapeCredentials {
-        &self.creds
-    }
-
-    pub fn api_calls(&self) -> u64 {
-        self.calls.load(Ordering::Relaxed)
-    }
-
-    pub fn cache_hits(&self) -> u64 {
-        self.cache_hits.load(Ordering::Relaxed)
-    }
-
-    // ------------------------------------------------------------------ disk cache
-    fn cache_file(&self, key: &str) -> Option<PathBuf> {
-        let dir = self.cache_dir.as_ref()?;
-        let mut h = Sha256::new();
-        h.update(self.creds.base_url.as_bytes());
-        h.update(b"|");
-        h.update(self.creds.api_version.as_bytes());
-        h.update(b"|");
-        h.update(key.as_bytes());
-        let hex = h
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
-        Some(dir.join(&hex[..2]).join(format!("{hex}.json")))
-    }
-
-    fn cache_get(&self, key: &str) -> Option<Value> {
-        let path = self.cache_file(key)?;
-        let bytes = std::fs::read(&path).ok()?;
-        let envelope: Value = serde_json::from_slice(&bytes).ok()?;
-        if envelope.get("key").and_then(Value::as_str) == Some(key) {
-            envelope.get("data").cloned()
-        } else {
-            None
-        }
-    }
-
-    fn cache_put(&self, key: &str, data: &Value) {
-        let Some(path) = self.cache_file(key) else {
-            return;
-        };
-        let Some(parent) = path.parent() else {
-            return;
-        };
-        if std::fs::create_dir_all(parent).is_err() {
-            return;
-        }
-        let payload = serde_json::json!({
-            "key": key,
-            "saved_s": SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0),
-            "data": data,
-        });
-        let Ok(bytes) = serde_json::to_vec(&payload) else {
-            return;
-        };
-        if let Ok(mut tmp) = NamedTempFile::new_in(parent)
-            && tmp.write_all(&bytes).is_ok()
-            && tmp.as_file().sync_all().is_ok()
-        {
-            let _ = tmp.persist(&path);
-        }
-    }
-
-    pub fn clear_cache(&self) {
-        self.microversions.lock().clear();
-        let Some(ref dir) = self.cache_dir else {
-            return;
-        };
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for ent in entries.flatten() {
-                let p = ent.path();
-                if p.is_dir() {
-                    let _ = std::fs::remove_dir_all(&p);
-                } else {
-                    let _ = std::fs::remove_file(&p);
-                }
-            }
-        }
-    }
-
-    pub fn prune_cache(&self, keep: usize) -> usize {
-        let Some(ref dir) = self.cache_dir else {
-            return 0;
-        };
-        let mut files: Vec<(SystemTime, PathBuf)> = Vec::new();
-        if let Ok(subdirs) = std::fs::read_dir(dir) {
-            for sub in subdirs.flatten() {
-                if let Ok(ents) = std::fs::read_dir(sub.path()) {
-                    for ent in ents.flatten() {
-                        let p = ent.path();
-                        if p.extension().and_then(|s| s.to_str()) == Some("json")
-                            && let Ok(meta) = std::fs::metadata(&p)
-                            && let Ok(mt) = meta.modified()
-                        {
-                            files.push((mt, p));
-                        }
-                    }
-                }
-            }
-        }
-        if files.len() <= keep {
-            return 0;
-        }
-        files.sort_by_key(|(mt, _)| *mt);
-        let to_remove = files.len() - keep;
-        let mut removed = 0usize;
-        for (_, p) in files.into_iter().take(to_remove) {
-            if std::fs::remove_file(p).is_ok() {
-                removed += 1;
-            }
-        }
-        removed
-    }
-
-    // ------------------------------------------------------------------ transport
-    fn send_get_raw(
-        &self,
-        rel_path: &str,
-        params: &[(&str, &str)],
-        accept: &str,
-    ) -> Result<(u16, String), OnshapeClientError> {
-        let mut origin = self.creds.base_url.clone();
-        let mut path = format!("{}{}", self.api_prefix(), rel_path);
-        let mut query = encode_query(params);
-        let mut redirects = 0usize;
-        let mut attempt = 0u32;
-
-        loop {
-            let url = if query.is_empty() {
-                format!("{origin}{path}")
-            } else {
-                format!("{origin}{path}?{query}")
-            };
-            let content_type = "application/json";
-            let auth_headers = build_auth_headers(&self.creds, "GET", &path, &query, content_type);
-
-            let (status, retry_after, location, body_text) = {
-                let _permit = self.gate.acquire();
-                self.calls.fetch_add(1, Ordering::Relaxed);
-                let mut req = self.agent.get(&url).header("Accept", accept);
-                for (k, v) in &auth_headers {
-                    req = req.header(k.as_str(), v.as_str());
-                }
-                let mut resp = req
-                    .call()
-                    .map_err(|e| OnshapeClientError::Network(e.to_string()))?;
-                let status = resp.status().as_u16();
-                let retry_after = resp
-                    .headers()
-                    .get("retry-after")
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::to_string);
-                let location = resp
-                    .headers()
-                    .get("location")
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::to_string);
-                let body = resp
-                    .body_mut()
-                    .read_to_string()
-                    .map_err(|e| OnshapeClientError::Network(e.to_string()))?;
-                (status, retry_after, location, body)
-            };
-
-            if matches!(status, 301 | 302 | 303 | 307 | 308)
-                && let Some(loc) = location
-            {
-                if redirects >= MAX_REDIRECTS {
-                    return Err(OnshapeClientError::Http {
-                        status,
-                        message: "too many redirects".into(),
-                    });
-                }
-                let (next_origin, next_path, next_query) =
-                    validate_absolute_redirect(&loc, &origin, self.allow_localhost)?;
-                origin = next_origin;
-                path = next_path;
-                query = next_query;
-                redirects += 1;
-                continue;
-            }
-
-            if (status == 429 || status == 503) && attempt < self.max_retries {
-                let wait_ms = parse_retry_after_ms(retry_after.as_deref());
-                std::thread::sleep(Duration::from_millis(wait_ms));
-                attempt += 1;
-                continue;
-            }
-
-            return Ok((status, body_text));
-        }
     }
 
     fn get_json(
         &self,
         rel_path: &str,
         params: &[(&str, &str)],
-        cache_key: Option<&str>,
     ) -> Result<Value, OnshapeClientError> {
-        if let Some(key) = cache_key
-            && let Some(hit) = self.cache_get(key)
-        {
-            self.cache_hits.fetch_add(1, Ordering::Relaxed);
-            return Ok(hit);
-        }
-        let (status, body_text) = self.send_get_raw(rel_path, params, "application/json")?;
-        match status {
-            401 | 403 => {
-                return Err(OnshapeClientError::Auth {
-                    status,
-                    message: parse_error_message(&body_text),
-                });
+        let mut origin = self.creds.base_url.clone();
+        let mut path = format!("{}{}", self.api_prefix(), rel_path);
+        let mut query = encode_query(params);
+
+        for _ in 0..=MAX_REDIRECTS {
+            let url = if query.is_empty() {
+                format!("{origin}{path}")
+            } else {
+                format!("{origin}{path}?{query}")
+            };
+            let content_type = "application/json";
+            let mut headers = build_auth_headers(
+                &self.creds,
+                "GET",
+                &path,
+                &query,
+                content_type,
+                self.now_unix_secs,
+            );
+            headers.push(("Accept".to_string(), "application/json".to_string()));
+            let resp = self
+                .transport
+                .request("GET", &url, &headers, None)
+                .map_err(OnshapeClientError::Network)?;
+
+            if matches!(resp.status, 301 | 302 | 303 | 307 | 308)
+                && let Some(loc) = resp.header("location")
+            {
+                let (next_origin, next_path, next_query) =
+                    validate_redirect(loc, &origin, self.allow_localhost)?;
+                origin = next_origin;
+                path = next_path;
+                query = next_query;
+                continue;
             }
-            404 => {
-                return Err(OnshapeClientError::NotFound(format!(
+
+            let body_text = resp.text();
+            return match resp.status {
+                401 | 403 => Err(OnshapeClientError::Auth {
+                    status: resp.status,
+                    message: parse_error_message(&body_text),
+                }),
+                404 => Err(OnshapeClientError::NotFound(format!(
                     "{rel_path}: {}",
                     parse_error_message(&body_text)
-                )));
-            }
-            429 => {
-                return Err(OnshapeClientError::Quota(parse_error_message(&body_text)));
-            }
-            s if s >= 400 => {
-                return Err(OnshapeClientError::Http {
+                ))),
+                429 => Err(OnshapeClientError::Quota(parse_error_message(&body_text))),
+                s if s >= 400 => Err(OnshapeClientError::Http {
                     status: s,
                     message: parse_error_message(&body_text),
-                });
-            }
-            _ => {}
+                }),
+                _ => Ok(serde_json::from_str(&body_text)?),
+            };
         }
-        let val: Value = serde_json::from_str(&body_text)?;
-        if let Some(key) = cache_key {
-            self.cache_put(key, &val);
-            let _ = self.prune_cache(MAX_CACHE_FILES);
-        }
-        Ok(val)
+        Err(OnshapeClientError::Http {
+            status: 310,
+            message: "too many redirects".into(),
+        })
     }
 
-    // ------------------------------------------------------------------ auth & browser API
     pub fn verify_session(&self) -> Result<OnshapeSessionInfo, OnshapeClientError> {
-        let val = self.get_json("/users/sessioninfo", &[], None)?;
+        let val = self.get_json("/users/sessioninfo", &[])?;
         Ok(OnshapeSessionInfo::from_json(&val))
     }
 
@@ -973,38 +699,18 @@ impl OnshapeClient {
         offset: usize,
         limit: usize,
     ) -> Result<DocumentPage, OnshapeClientError> {
-        self.list_documents_in(Some(filter), query, "", "", offset, limit)
-    }
-
-    pub fn list_documents_in(
-        &self,
-        filter: Option<DocFilter>,
-        query: &str,
-        parent_id: &str,
-        project_id: &str,
-        offset: usize,
-        limit: usize,
-    ) -> Result<DocumentPage, OnshapeClientError> {
-        let filter_s = filter.map(|f| f.api_code().to_string()).unwrap_or_default();
+        let filter_s = filter.api_code().to_string();
         let off_s = offset.to_string();
         let lim_s = limit.clamp(1, 20).to_string();
-        let mut params = vec![
+        let params = vec![
             ("q", query.trim()),
+            ("filter", filter_s.as_str()),
             ("sortColumn", "modifiedAt"),
             ("sortOrder", "desc"),
             ("offset", off_s.as_str()),
             ("limit", lim_s.as_str()),
         ];
-        if !filter_s.is_empty() && parent_id.is_empty() && project_id.is_empty() {
-            params.push(("filter", filter_s.as_str()));
-        }
-        if !parent_id.is_empty() {
-            params.push(("parentId", parent_id));
-        }
-        if !project_id.is_empty() {
-            params.push(("project", project_id));
-        }
-        let val = self.get_json("/documents", &params, None)?;
+        let val = self.get_json("/documents", &params)?;
         let items = val
             .get("items")
             .and_then(Value::as_array)
@@ -1084,7 +790,7 @@ impl OnshapeClient {
 
     pub fn get_document(&self, did: &str) -> Result<DocumentDetail, OnshapeClientError> {
         let path = format!("/documents/{}", percent_encode_segment(did));
-        let val = self.get_json(&path, &[], None)?;
+        let val = self.get_json(&path, &[])?;
         let dw = val.get("defaultWorkspace");
         Ok(DocumentDetail {
             id: val
@@ -1128,7 +834,7 @@ impl OnshapeClient {
 
     pub fn list_workspaces(&self, did: &str) -> Result<Vec<WorkspaceInfo>, OnshapeClientError> {
         let path = format!("/documents/d/{}/workspaces", percent_encode_segment(did));
-        let val = self.get_json(&path, &[], None)?;
+        let val = self.get_json(&path, &[])?;
         let out = val
             .as_array()
             .map(|arr| {
@@ -1167,7 +873,7 @@ impl OnshapeClient {
 
     pub fn list_versions(&self, did: &str) -> Result<Vec<VersionInfo>, OnshapeClientError> {
         let path = format!("/documents/d/{}/versions", percent_encode_segment(did));
-        let val = self.get_json(&path, &[], None)?;
+        let val = self.get_json(&path, &[])?;
         let out = val
             .as_array()
             .map(|arr| {
@@ -1205,45 +911,7 @@ impl OnshapeClient {
         Ok(out)
     }
 
-    pub fn current_microversion(
-        &self,
-        did: &str,
-        wvm: WvmType,
-        wvm_id: &str,
-        refresh: bool,
-    ) -> Result<String, OnshapeClientError> {
-        if matches!(wvm, WvmType::Version | WvmType::Microversion) {
-            return Ok(format!("{}:{wvm_id}", wvm.as_str()));
-        }
-        let map_key = format!("{did}/{}/{wvm_id}", wvm.as_str());
-        if !refresh && let Some(cached) = self.microversions.lock().get(&map_key).cloned() {
-            return Ok(cached);
-        }
-        let path = format!(
-            "/documents/d/{}/{}/{}/currentmicroversion",
-            percent_encode_segment(did),
-            wvm.as_str(),
-            percent_encode_segment(wvm_id)
-        );
-        let val = self.get_json(&path, &[], None)?;
-        let mv = format!(
-            "m:{}",
-            val.get("microversion")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-        );
-        self.microversions.lock().insert(map_key, mv.clone());
-        Ok(mv)
-    }
-
     pub fn list_elements(
-        &self,
-        res: &OnshapeResourceRef,
-    ) -> Result<Vec<ElementInfo>, OnshapeClientError> {
-        self.list_elements_of_type(res, "")
-    }
-
-    pub fn list_elements_of_type(
         &self,
         res: &OnshapeResourceRef,
         element_type: &str,
@@ -1258,7 +926,7 @@ impl OnshapeClient {
         } else {
             vec![("elementType", element_type)]
         };
-        let val = self.get_json(&path, &params, None)?;
+        let val = self.get_json(&path, &params)?;
         let out = val
             .as_array()
             .map(|arr| {
@@ -1321,7 +989,7 @@ impl OnshapeClient {
         if !res.link_document_id.is_empty() {
             params.push(("linkDocumentId", res.link_document_id.as_str()));
         }
-        let val = self.get_json(&path, &params, None)?;
+        let val = self.get_json(&path, &params)?;
         let out = val
             .as_array()
             .map(|arr| {
@@ -1395,30 +1063,11 @@ impl OnshapeClient {
         )
     }
 
-    fn part_cache_key(
-        &self,
-        what: &str,
-        res: &OnshapeResourceRef,
-        part_id: &str,
-        mv: &str,
-    ) -> Option<String> {
-        if mv.is_empty() {
-            return None;
-        }
-        Some(format!(
-            "{what}|{}|{mv}|{}|{part_id}|{}|{}",
-            res.document_id, res.element_id, res.configuration, res.link_document_id
-        ))
-    }
-
     pub fn fetch_part_bodies(
         &self,
         res: &OnshapeResourceRef,
         part_id: &str,
     ) -> Result<Value, OnshapeClientError> {
-        let mv = self
-            .current_microversion(&res.document_id, res.wvm_type, &res.wvm_id, false)
-            .unwrap_or_default();
         let path = self.part_path(res, part_id, "bodydetails");
         let mut params = vec![("includeGeometricData", "true")];
         if !res.configuration.is_empty() {
@@ -1427,8 +1076,7 @@ impl OnshapeClient {
         if !res.link_document_id.is_empty() {
             params.push(("linkDocumentId", res.link_document_id.as_str()));
         }
-        let ck = self.part_cache_key("bodydetails", res, part_id, &mv);
-        self.get_json(&path, &params, ck.as_deref())
+        self.get_json(&path, &params)
     }
 
     pub fn fetch_mass_properties(
@@ -1436,9 +1084,6 @@ impl OnshapeClient {
         res: &OnshapeResourceRef,
         part_id: &str,
     ) -> Result<Option<f64>, OnshapeClientError> {
-        let mv = self
-            .current_microversion(&res.document_id, res.wvm_type, &res.wvm_id, false)
-            .unwrap_or_default();
         let path = self.part_path(res, part_id, "massproperties");
         let mut params = Vec::new();
         if !res.configuration.is_empty() {
@@ -1447,8 +1092,7 @@ impl OnshapeClient {
         if !res.link_document_id.is_empty() {
             params.push(("linkDocumentId", res.link_document_id.as_str()));
         }
-        let ck = self.part_cache_key("massproperties", res, part_id, &mv);
-        let val = self.get_json(&path, &params, ck.as_deref())?;
+        let val = self.get_json(&path, &params)?;
         Ok(extract_mass_volume_m3(&val, part_id))
     }
 
@@ -1476,7 +1120,7 @@ impl OnshapeClient {
         if !res.link_document_id.is_empty() {
             params.push(("linkDocumentId", res.link_document_id.as_str()));
         }
-        let val = self.get_json(&path, &params, None)?;
+        let val = self.get_json(&path, &params)?;
         let mut map = BTreeMap::new();
         if let Some(bodies) = val.get("bodies").and_then(Value::as_array) {
             for b in bodies {
@@ -1520,7 +1164,6 @@ impl OnshapeClient {
     }
 
     /// Fetch a small isometric shaded PNG thumbnail for a part via `/shadedviews`.
-    /// Returns `Ok(None)` gracefully when the server returns no image or 404.
     pub fn fetch_part_thumbnail_png(
         &self,
         res: &OnshapeResourceRef,
@@ -1541,7 +1184,7 @@ impl OnshapeClient {
         if !res.link_document_id.is_empty() {
             params.push(("linkDocumentId", res.link_document_id.as_str()));
         }
-        let val = match self.get_json(&path, &params, None) {
+        let val = match self.get_json(&path, &params) {
             Ok(v) => v,
             Err(OnshapeClientError::NotFound(_)) => return Ok(None),
             Err(e) => return Err(e),
@@ -1560,33 +1203,73 @@ impl OnshapeClient {
         };
         Ok(BASE64.decode(b64.trim()).ok())
     }
+}
 
-    pub fn fetch_bom(&self, res: &OnshapeResourceRef) -> Result<Value, OnshapeClientError> {
-        let path = format!(
-            "/assemblies/d/{}/{}/e/{}/bom",
-            percent_encode_segment(&res.document_id),
-            res.wvm_segment(),
-            percent_encode_segment(&res.element_id),
-        );
-        let mut params = vec![("indented", "false"), ("onlyVisibleColumns", "false")];
-        if !res.configuration.is_empty() {
-            params.push(("configuration", res.configuration.as_str()));
-        }
-        if !res.link_document_id.is_empty() {
-            params.push(("linkDocumentId", res.link_document_id.as_str()));
-        }
-        self.get_json(&path, &params, None)
+/// Native `ureq` transport for tests and non-Wasm callers.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct UreqTransport {
+    agent: ureq::Agent,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Default for UreqTransport {
+    fn default() -> Self {
+        Self::new(std::time::Duration::from_secs(30))
     }
 }
 
-/// Extract solid volume (m³) from an Onshape `BTMassPropertiesBulkInfo` JSON response.
-pub fn extract_mass_volume_m3(resp: &Value, part_id: &str) -> Option<f64> {
-    let bodies = resp.get("bodies")?.as_object()?;
-    let b = bodies.get(part_id).or_else(|| bodies.values().next())?;
-    let vol = b.get("volume")?;
-    if let Some(arr) = vol.as_array() {
-        arr.first()?.as_f64().filter(|v| *v > 0.0 && v.is_finite())
-    } else {
-        vol.as_f64().filter(|v| *v > 0.0 && v.is_finite())
+#[cfg(not(target_arch = "wasm32"))]
+impl UreqTransport {
+    pub fn new(timeout: std::time::Duration) -> Self {
+        let config = ureq::Agent::config_builder()
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .provider(ureq::tls::TlsProvider::Rustls)
+                    .build(),
+            )
+            .timeout_global(Some(timeout))
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .build();
+        Self {
+            agent: config.into(),
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl HttpTransport for UreqTransport {
+    fn request(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(String, String)],
+        body: Option<&[u8]>,
+    ) -> Result<RawHttpResponse, String> {
+        let resp = if method.eq_ignore_ascii_case("POST") {
+            let mut req = self.agent.post(url);
+            for (k, v) in headers {
+                req = req.header(k.as_str(), v.as_str());
+            }
+            req.send(body.unwrap_or(&[])).map_err(|e| e.to_string())?
+        } else {
+            let mut req = self.agent.get(url);
+            for (k, v) in headers {
+                req = req.header(k.as_str(), v.as_str());
+            }
+            req.call().map_err(|e| e.to_string())?
+        };
+        let status = resp.status().as_u16();
+        let resp_headers: Vec<(String, String)> = resp
+            .headers()
+            .iter()
+            .filter_map(|(k, v)| Some((k.to_string(), v.to_str().ok()?.to_string())))
+            .collect();
+        let bytes = resp.into_body().read_to_vec().map_err(|e| e.to_string())?;
+        Ok(RawHttpResponse {
+            status,
+            headers: resp_headers,
+            body: bytes,
+        })
     }
 }

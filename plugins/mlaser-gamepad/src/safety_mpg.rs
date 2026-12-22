@@ -13,10 +13,8 @@
 use crate::backend::{BackendPoll, RawGamepadState};
 use crate::config::{ButtonMask, GamepadButton, GamepadMpgConfig, JogAxisPolicy};
 use crate::mapping::{MpgAxis, MpgJogMode, axis_inverted, resolve_analog_axis};
-use mlaser_machine::MachineApi;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 /// Machine state subset read by [`MpgSafetyEngine`] on every tick.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -278,96 +276,6 @@ pub trait GamepadControlSink: Send + Sync {
     fn jog_step(&self, axis: MpgAxis, direction: i32, step_mm: f64, fast: bool);
     fn set_red_light(&self, on: bool) -> Result<(), String>;
     fn home_xy(&self);
-}
-
-/// [`GamepadControlSink`] backed by any [`MachineApi`] (`DemoController`, `UiController`, etc.).
-pub struct MachineApiControlSink {
-    api: Arc<dyn MachineApi>,
-}
-
-impl MachineApiControlSink {
-    pub fn new(api: Arc<dyn MachineApi>) -> Self {
-        Self { api }
-    }
-
-    pub fn api(&self) -> &Arc<dyn MachineApi> {
-        &self.api
-    }
-}
-
-impl GamepadControlSink for MachineApiControlSink {
-    fn machine_snapshot(&self) -> GamepadMachineSnapshot {
-        let state = self.api.snapshot();
-        let safety = self.api.safety();
-        let phase = self.api.job_phase();
-        let job_busy = self.api.job_active()
-            || phase.is_live()
-            || matches!(
-                state.mode.as_str(),
-                "process" | "dry_run" | "frame" | "origin" | "pause"
-            );
-        let red_light_on = state.outputs.get("red_light").copied().unwrap_or(false);
-        GamepadMachineSnapshot {
-            connected: state.connected && safety.state.is_connected(),
-            faulted: safety.state.is_faulted() || !state.fault.is_empty(),
-            armed: safety.armed,
-            homed: state.homed,
-            require_homed: self.api.require_homed(),
-            job_busy,
-            red_light_on,
-        }
-    }
-
-    fn emergency_stop(&self, reason: &str) {
-        self.api.safe_halt(reason);
-        self.api.stop(false);
-    }
-
-    fn pause_job(&self) {
-        self.api.pause();
-    }
-
-    fn jog_start(&self, axis: MpgAxis, direction: i32, fast: bool) {
-        if !axis.is_motion_axis() || direction == 0 {
-            return;
-        }
-        self.api
-            .jog_start(axis.as_str(), if direction > 0 { 1 } else { -1 }, fast);
-    }
-
-    fn jog_stop(&self, axis: Option<MpgAxis>) {
-        let mapped = match axis {
-            Some(MpgAxis::Off) => None,
-            Some(a) => Some(a.as_str()),
-            None => None,
-        };
-        self.api.jog_stop(mapped);
-    }
-
-    fn jog_keepalive(&self) {
-        self.api.jog_keepalive();
-    }
-
-    fn jog_step(&self, axis: MpgAxis, direction: i32, step_mm: f64, fast: bool) {
-        if !axis.is_motion_axis() || direction == 0 || !step_mm.is_finite() || step_mm <= 0.0 {
-            return;
-        }
-        self.api.jog_step(
-            axis.as_str(),
-            if direction > 0 { 1 } else { -1 },
-            step_mm,
-            fast,
-        );
-    }
-
-    fn set_red_light(&self, on: bool) -> Result<(), String> {
-        // Hardcoded literal ensures only the non-emission aiming pointer can ever be toggled.
-        self.api.set_output("red_light", on)
-    }
-
-    fn home_xy(&self) {
-        self.api.home("XY");
-    }
 }
 
 /// Pure, deterministic industrial MPG pendant safety state machine.

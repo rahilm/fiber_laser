@@ -58,7 +58,8 @@ fn main() -> eframe::Result<()> {
     } else {
         args.sim || args.demo || args.fake
     };
-    let (secret_store, config_service, cfg_path) = mlaser_ui::open_persistent_onshape_stores();
+    let secret_store = mlaser_ui::open_persistent_secret_store();
+    let plugins_dir = mlaser_ui::default_plugins_dir();
     let cfg = AppConfig {
         language: args.lang,
         rtl_override: args.rtl,
@@ -66,10 +67,9 @@ fn main() -> eframe::Result<()> {
         user_mode: UserMode::parse(&args.mode),
         use_classic_ribbon: args.classic,
         simulator_mode,
+        plugins_dir: Some(plugins_dir),
         secret_store: Some(secret_store),
-        config_service: Some(config_service),
-        onshape_config_path: Some(cfg_path),
-        start_native_gamepad: !args.smoke_test,
+        restore_enabled_plugins: !args.smoke_test,
         ..AppConfig::default()
     };
 

@@ -2,7 +2,7 @@
 //! optional legacy pocket/boss side-sum selection, plane & volume thickness calculation,
 //! and exact line/arc/circle/spline projection (with optional `/tessellatededges` fallback).
 
-use mlaser_model::py312_fsum;
+use crate::dto::py312_fsum;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;

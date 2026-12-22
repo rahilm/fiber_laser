@@ -17,7 +17,22 @@ fn parses_all_subcommands_and_global_flags() {
     assert!(parse_cli(["mlaser-cli", "queue", "list"]).is_ok());
     assert!(parse_cli(["mlaser-cli", "plugin", "list"]).is_ok());
     assert!(parse_cli(["mlaser-cli", "plugin", "verify", "p.mlplugin"]).is_ok());
+    assert!(
+        parse_cli([
+            "mlaser-cli",
+            "plugin",
+            "verify",
+            "p.mlplugin",
+            "--pubkey",
+            "p.pub"
+        ])
+        .is_ok()
+    );
+    assert!(parse_cli(["mlaser-cli", "plugin", "catalog"]).is_ok());
     assert!(parse_cli(["mlaser-cli", "plugin", "install", "p.mlplugin"]).is_ok());
+    assert!(parse_cli(["mlaser-cli", "plugin", "enable", "box_maker"]).is_ok());
+    assert!(parse_cli(["mlaser-cli", "plugin", "disable", "box_maker"]).is_ok());
+    assert!(parse_cli(["mlaser-cli", "plugin", "uninstall", "box_maker"]).is_ok());
     assert!(parse_cli(["mlaser-cli", "diag-bundle", "out.zip"]).is_ok());
 }
 
@@ -156,4 +171,84 @@ fn plugin_and_diag_bundle_subcommands_produce_expected_output() {
     ]);
     assert_eq!(diag.exit_code, EXIT_OK);
     assert!(diag_out.exists());
+}
+
+#[test]
+fn plugin_cli_install_verify_enable_disable_uninstall_lifecycle() {
+    let dir = tempdir().unwrap();
+    let plugins_dir = dir.path().join("plugins");
+    let box_pkg = "../../test-fixtures/files/mlaser-box-maker-0.1.0.mlplugin";
+    let box_pub = "../../sdk/dist/mlaser-box-maker.pub";
+
+    let verify_ok = run_cli(&[
+        "mlaser-cli",
+        "--json",
+        "plugin",
+        "verify",
+        box_pkg,
+        "--pubkey",
+        box_pub,
+    ]);
+    assert_eq!(verify_ok.exit_code, EXIT_OK);
+    let env: Value = serde_json::from_str(&verify_ok.stdout).unwrap();
+    assert_eq!(env["data"]["signature_verified"], true);
+
+    let install = run_cli(&[
+        "mlaser-cli",
+        "--json",
+        "plugin",
+        "install",
+        box_pkg,
+        "--plugins-dir",
+        plugins_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(install.exit_code, EXIT_OK);
+    let env: Value = serde_json::from_str(&install.stdout).unwrap();
+    assert_eq!(env["data"]["id"], "box_maker");
+    assert_eq!(env["data"]["enabled"], false);
+
+    let enable = run_cli(&[
+        "mlaser-cli",
+        "--json",
+        "plugin",
+        "enable",
+        "box_maker",
+        "--plugins-dir",
+        plugins_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(enable.exit_code, EXIT_OK);
+
+    let list = run_cli(&[
+        "mlaser-cli",
+        "--json",
+        "plugin",
+        "list",
+        "--plugins-dir",
+        plugins_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(list.exit_code, EXIT_OK);
+    let env: Value = serde_json::from_str(&list.stdout).unwrap();
+    assert_eq!(env["data"]["plugins"][0]["enabled"], true);
+
+    let disable = run_cli(&[
+        "mlaser-cli",
+        "--json",
+        "plugin",
+        "disable",
+        "box_maker",
+        "--plugins-dir",
+        plugins_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(disable.exit_code, EXIT_OK);
+
+    let uninstall = run_cli(&[
+        "mlaser-cli",
+        "--json",
+        "plugin",
+        "uninstall",
+        "box_maker",
+        "--plugins-dir",
+        plugins_dir.to_str().unwrap(),
+    ]);
+    assert_eq!(uninstall.exit_code, EXIT_OK);
 }

@@ -1,17 +1,115 @@
-use mlaser_machine::{DemoController, MachineApi};
 use mlaser_plugin_gamepad::{
     BackendPoll, BatteryStatus, ButtonMask, ControllerPreset, DeviceId, DriverPreference,
     GamepadBackend, GamepadButton, GamepadControlSink, GamepadDeviceInfo, GamepadDriverKind,
     GamepadMachineSnapshot, GamepadMpgConfig, GamepadPendantService, GilrsBackend, JOY_POVCENTERED,
-    JOY_RETURNALL, JogAxisPolicy, JoyCapsRange, MachineApiControlSink, MpgAxis, MpgCommand,
-    MpgInterlockState, MpgJogMode, MpgSafetyEngine, NativeGamepadBackend, NeutralLatchReason,
-    RawGamepadState, RawJoyInfoEx, VirtualGamepadBackend, apply_expo_curve, button_label,
-    decode_pov_hat, decode_winmm_buttons, decode_winmm_joyinfoex, normalize_axis_u32,
-    pressed_button_numbers,
+    JOY_RETURNALL, JogAxisPolicy, JoyCapsRange, MpgAxis, MpgCommand, MpgInterlockState, MpgJogMode,
+    MpgSafetyEngine, NativeGamepadBackend, NeutralLatchReason, RawGamepadState, RawJoyInfoEx,
+    VirtualGamepadBackend, apply_expo_curve, button_label, decode_pov_hat, decode_winmm_buttons,
+    decode_winmm_joyinfoex, normalize_axis_u32, pressed_button_numbers,
 };
+use parking_lot::Mutex;
 use proptest::prelude::*;
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::sync::mpsc;
+use std::thread;
 use std::time::{Duration, Instant};
+
+#[derive(Default)]
+struct RecordingState {
+    machine: GamepadMachineSnapshot,
+    head_x: f64,
+    head_y: f64,
+    head_z: f64,
+    head_w: f64,
+    halts: Vec<String>,
+    jog_stops: Vec<Option<MpgAxis>>,
+    keepalives: u64,
+    pauses: u64,
+    homes: u64,
+}
+
+struct RecordingControlSink {
+    inner: Mutex<RecordingState>,
+}
+
+impl RecordingControlSink {
+    fn connected_idle() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(RecordingState {
+                machine: idle_machine(),
+                ..RecordingState::default()
+            }),
+        })
+    }
+
+    fn halts(&self) -> Vec<String> {
+        self.inner.lock().halts.clone()
+    }
+
+    fn jog_stops(&self) -> Vec<Option<MpgAxis>> {
+        self.inner.lock().jog_stops.clone()
+    }
+
+    fn head_x(&self) -> f64 {
+        self.inner.lock().head_x
+    }
+
+    fn red_light_on(&self) -> bool {
+        self.inner.lock().machine.red_light_on
+    }
+}
+
+impl GamepadControlSink for RecordingControlSink {
+    fn machine_snapshot(&self) -> GamepadMachineSnapshot {
+        self.inner.lock().machine
+    }
+
+    fn emergency_stop(&self, reason: &str) {
+        self.inner.lock().halts.push(reason.to_string());
+    }
+
+    fn pause_job(&self) {
+        self.inner.lock().pauses += 1;
+    }
+
+    fn jog_start(&self, _axis: MpgAxis, _direction: i32, _fast: bool) {}
+
+    fn jog_stop(&self, axis: Option<MpgAxis>) {
+        self.inner.lock().jog_stops.push(axis);
+    }
+
+    fn jog_keepalive(&self) {
+        self.inner.lock().keepalives += 1;
+    }
+
+    fn jog_step(&self, axis: MpgAxis, direction: i32, step_mm: f64, _fast: bool) {
+        let delta = if direction > 0 { step_mm } else { -step_mm };
+        let mut st = self.inner.lock();
+        match axis {
+            MpgAxis::X => st.head_x += delta,
+            MpgAxis::Y => st.head_y += delta,
+            MpgAxis::Z => st.head_z += delta,
+            MpgAxis::W => st.head_w += delta,
+            MpgAxis::Off => {}
+        }
+    }
+
+    fn set_red_light(&self, on: bool) -> Result<(), String> {
+        self.inner.lock().machine.red_light_on = on;
+        Ok(())
+    }
+
+    fn home_xy(&self) {
+        let mut st = self.inner.lock();
+        st.homes += 1;
+        st.head_x = 0.0;
+        st.head_y = 0.0;
+    }
+}
 
 fn idle_machine() -> GamepadMachineSnapshot {
     GamepadMachineSnapshot {
@@ -588,21 +686,22 @@ fn unconditional_estop_works_without_deadman_in_all_states() {
         );
     }
 
-    // Verify DemoController receives safe_halt + stop via MachineApiControlSink.
-    let demo = Arc::new(DemoController::new(None, false));
-    demo.connect(None, None);
-    let sink = Arc::new(MachineApiControlSink::new(demo.clone()));
+    // Verify RecordingControlSink receives emergency_stop via GamepadControlSink.
+    let rec = RecordingControlSink::connected_idle();
     let (backend, handle) = VirtualGamepadBackend::pair();
     let id = handle.connect_default("Virtual Pad");
-    let svc =
-        GamepadPendantService::new_manual(Box::new(backend), sink, GamepadMpgConfig::default());
+    let svc = GamepadPendantService::new_manual(
+        Box::new(backend),
+        rec.clone(),
+        GamepadMpgConfig::default(),
+    );
     svc.step_once(0);
     handle.update_state(id, |s| s.pressed.insert(GamepadButton::East));
     let snap = svc.step_once(10);
     assert_eq!(snap.interlock, MpgInterlockState::EStopLatched);
     assert_eq!(snap.active_axis, MpgAxis::Off);
-    assert!(!demo.halts().is_empty());
-    assert!(demo.halts()[0].contains("E-Stop"));
+    assert!(!rec.halts().is_empty());
+    assert!(rec.halts()[0].contains("E-Stop"));
 }
 
 #[test]
@@ -1435,15 +1534,16 @@ fn config_validation_clamps_malformed_json_and_labels_work() {
 }
 
 #[test]
-fn end_to_end_service_with_demo_controller_manual_and_threaded() {
-    // 1. Deterministic manual stepping with DemoController + VirtualGamepadHandle.
-    let demo = Arc::new(DemoController::new(None, false));
-    demo.connect(None, None);
-    let sink: Arc<dyn GamepadControlSink> = Arc::new(MachineApiControlSink::new(demo.clone()));
+fn end_to_end_service_manual_and_threaded() {
+    // 1. Deterministic manual stepping with RecordingControlSink + VirtualGamepadHandle.
+    let rec = RecordingControlSink::connected_idle();
     let (backend, handle) = VirtualGamepadBackend::pair();
     let id = handle.connect_default("Mock MPG Gamepad");
-    let svc =
-        GamepadPendantService::new_manual(Box::new(backend), sink, GamepadMpgConfig::default());
+    let svc = GamepadPendantService::new_manual(
+        Box::new(backend),
+        rec.clone(),
+        GamepadMpgConfig::default(),
+    );
 
     let snap = svc.step_once(0);
     assert!(snap.connected);
@@ -1461,7 +1561,7 @@ fn end_to_end_service_with_demo_controller_manual_and_threaded() {
     svc.step_once(25);
     handle.update_state(id, |s| s.pressed.insert(GamepadButton::DPadRight));
     svc.step_once(30);
-    assert!((demo.head_position(true).0 - 1.0).abs() < 1e-6);
+    assert!((rec.head_x() - 1.0).abs() < 1e-6);
 
     // Freeze reports -> watchdog trips after >150 ms.
     handle.set_frozen(true);
@@ -1472,7 +1572,7 @@ fn end_to_end_service_with_demo_controller_manual_and_threaded() {
     );
     assert_eq!(snap.active_axis, MpgAxis::Off);
 
-    // Unfreeze, verify red light toggle, disable stops cleanly, trigger UI E-Stop.
+    // Unfreeze, verify red light toggle, disable stops cleanly.
     handle.set_frozen(false);
     handle.set_state(id, RawGamepadState::default());
     svc.step_once(260);
@@ -1481,22 +1581,20 @@ fn end_to_end_service_with_demo_controller_manual_and_threaded() {
         s.pressed.insert(GamepadButton::Start);
     });
     svc.step_once(270);
-    assert_eq!(demo.state().outputs.get("red_light").copied(), Some(true));
+    assert!(rec.red_light_on());
 
     // Toggle disabled -> stops cleanly and reports Disabled.
     svc.set_enabled(false);
     assert_eq!(svc.snapshot().interlock, MpgInterlockState::Disabled);
     assert!(!handle.rumbles().is_empty());
 
-    // 2. Real background OS thread start + clean shutdown.
-    let demo2 = Arc::new(DemoController::new(None, false));
-    demo2.connect(None, None);
-    let sink2: Arc<dyn GamepadControlSink> = Arc::new(MachineApiControlSink::new(demo2.clone()));
+    // 2. Real background OS thread start + clean shutdown guarantees final jog_stop(None).
+    let rec2 = RecordingControlSink::connected_idle();
     let (backend2, handle2) = VirtualGamepadBackend::pair();
     let id2 = handle2.connect_default("Threaded Pad");
     let threaded = GamepadPendantService::start_with_backend(
         Box::new(backend2),
-        sink2,
+        rec2.clone(),
         GamepadMpgConfig::default(),
     );
 
@@ -1508,11 +1606,212 @@ fn end_to_end_service_with_demo_controller_manual_and_threaded() {
 
     handle2.update_state(id2, |s| s.pressed.insert(GamepadButton::East));
     let deadline = Instant::now() + Duration::from_secs(2);
-    while demo2.halts().is_empty() && Instant::now() < deadline {
+    while rec2.halts().is_empty() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(!demo2.halts().is_empty());
+    assert!(!rec2.halts().is_empty());
     threaded.stop();
+    assert!(rec2.jog_stops().contains(&None));
+}
+
+#[test]
+fn native_ipc_addon_binary_end_to_end_via_virtual_tcp() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind virtual tcp");
+    let tcp_addr = listener.local_addr().expect("local addr").to_string();
+
+    let exe = env!("CARGO_BIN_EXE_mlaser-gamepad-addon");
+    let mut child = Command::new(exe)
+        .env("MLASER_GAMEPAD_VIRTUAL_TCP", &tcp_addr)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn mlaser-gamepad-addon");
+
+    let (mut tcp_stream, _) = listener.accept().expect("accept virtual tcp");
+    tcp_stream.set_nodelay(true).expect("nodelay");
+
+    let mut stdin = child.stdin.take().expect("child stdin");
+    let stdout = child.stdout.take().expect("child stdout");
+    let (tx, rx) = mpsc::channel::<Value>();
+    let reader_thread = thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if let Ok(val) = serde_json::from_str::<Value>(&line) {
+                let _ = tx.send(val);
+            }
+        }
+    });
+
+    let send_ipc = |stdin: &mut std::process::ChildStdin, val: Value| {
+        let s = serde_json::to_string(&val).expect("serialize");
+        writeln!(stdin, "{s}").expect("write stdin");
+        stdin.flush().expect("flush stdin");
+    };
+    let send_tcp = |stream: &mut std::net::TcpStream, val: Value| {
+        let s = serde_json::to_string(&val).expect("serialize");
+        writeln!(stream, "{s}").expect("write tcp");
+        stream.flush().expect("flush tcp");
+    };
+    let recv_matching = |rx: &mpsc::Receiver<Value>, pred: &dyn Fn(&Value) -> bool| -> Value {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            if let Ok(msg) = rx.recv_timeout(Duration::from_millis(50))
+                && pred(&msg)
+            {
+                return msg;
+            }
+        }
+        panic!("timed out waiting for expected IPC message");
+    };
+
+    // 1. Init & describe.
+    send_ipc(
+        &mut stdin,
+        json!({"op": "init", "plugin_id": "gamepad", "settings": {}}),
+    );
+    send_ipc(&mut stdin, json!({"op": "describe", "req_id": 1}));
+    let desc = recv_matching(&rx, &|m| {
+        m.get("op").and_then(|v| v.as_str()) == Some("response")
+            && m.get("req_id").and_then(|v| v.as_u64()) == Some(1)
+    });
+    assert_eq!(desc["ok"], json!(true));
+    assert_eq!(desc["metadata"]["id"], json!("gamepad"));
+    assert_eq!(
+        desc["metadata"]["workspaces"][0]["slot"],
+        json!("machine.pendant")
+    );
+    assert_eq!(
+        desc["metadata"]["commands"][0]["id"],
+        json!("plugin.gamepad.estop")
+    );
+
+    // 2. Heartbeat emitted over stdout.
+    let _hb = recv_matching(&rx, &|m| {
+        m.get("op").and_then(|v| v.as_str()) == Some("heartbeat")
+    });
+
+    // 3. Activate + render_workspace schema check.
+    send_ipc(&mut stdin, json!({"op": "activate", "req_id": 2}));
+    let _act = recv_matching(&rx, &|m| {
+        m.get("req_id").and_then(|v| v.as_u64()) == Some(2)
+    });
+    send_ipc(
+        &mut stdin,
+        json!({"op": "render_workspace", "req_id": 3, "workspace_id": "ws_gamepad", "state_json": "{}"}),
+    );
+    let render = recv_matching(&rx, &|m| {
+        m.get("req_id").and_then(|v| v.as_u64()) == Some(3)
+    });
+    let panel: Value = serde_json::from_str(render["result_json"].as_str().expect("result_json"))
+        .expect("parse panel json");
+    assert_eq!(panel["title"], json!("Gamepad MPG Pendant"));
+    assert!(panel["status_pill"].as_str().is_some());
+    assert!(
+        panel["left_elements"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+    );
+    assert!(panel["elements"].as_array().is_some_and(|a| !a.is_empty()));
+    assert!(
+        panel["left_elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|el| el.get("xy_pad_gauge").is_some())
+    );
+
+    // 4. UI preset change emits save_setting and updates labels dynamically.
+    let ev_json = serde_json::to_string(&json!({
+        "type": "change",
+        "field": "preset",
+        "value": "DualSense / PlayStation",
+        "values": {}
+    }))
+    .unwrap();
+    send_ipc(
+        &mut stdin,
+        json!({"op": "ui_event", "req_id": 4, "workspace_id": "ws_gamepad", "event_json": ev_json}),
+    );
+    let saved = recv_matching(&rx, &|m| {
+        m.get("op").and_then(|v| v.as_str()) == Some("save_setting")
+            && m.get("key").and_then(|v| v.as_str()) == Some("plugin.gamepad.config")
+    });
+    assert_eq!(saved["value"]["preset"], json!("DualSensePlayStation"));
+    let ui_resp = recv_matching(&rx, &|m| {
+        m.get("req_id").and_then(|v| v.as_u64()) == Some(4)
+    });
+    let updated_panel: Value =
+        serde_json::from_str(ui_resp["result_json"].as_str().unwrap()).unwrap();
+    let table_json = updated_panel.to_string();
+    assert!(table_json.contains("\"L1\""));
+
+    // 5. Push connected idle machine status, connect virtual gamepad, select X, hold LB, step right!
+    send_ipc(
+        &mut stdin,
+        json!({
+            "op": "machine_status",
+            "connected": true,
+            "faulted": false,
+            "armed": false,
+            "homed": true,
+            "require_homed": false,
+            "job_busy": false,
+            "red_light_on": false
+        }),
+    );
+    send_tcp(&mut tcp_stream, json!({"connect": "Virtual Xbox MPG"}));
+    thread::sleep(Duration::from_millis(40));
+    send_tcp(&mut tcp_stream, json!({"state": {"buttons": ["West"]}}));
+    thread::sleep(Duration::from_millis(40));
+    send_tcp(&mut tcp_stream, json!({"state": {"buttons": []}}));
+    thread::sleep(Duration::from_millis(40));
+    send_tcp(
+        &mut tcp_stream,
+        json!({"state": {"buttons": ["LeftBumper"]}}),
+    );
+    thread::sleep(Duration::from_millis(40));
+    send_tcp(
+        &mut tcp_stream,
+        json!({"state": {"buttons": ["LeftBumper"], "dpad_x": 1, "dpad_y": 0}}),
+    );
+    let step_cmd = recv_matching(&rx, &|m| {
+        m.get("op").and_then(|v| v.as_str()) == Some("pendant_cmd")
+            && m["cmd"]["kind"] == json!("jog_step")
+    });
+    assert_eq!(step_cmd["cmd"]["axis"], json!("X"));
+    assert_eq!(step_cmd["cmd"]["direction"], json!(1));
+    assert_eq!(step_cmd["cmd"]["step_mm"], json!(1.0));
+    assert_eq!(step_cmd["cmd"]["fast"], json!(false));
+
+    // 6. Unconditional E-Stop (East / Circle without Deadman) fires emergency_stop immediately.
+    send_tcp(&mut tcp_stream, json!({"state": {"buttons": ["East"]}}));
+    let estop_cmd = recv_matching(&rx, &|m| {
+        m.get("op").and_then(|v| v.as_str()) == Some("pendant_cmd")
+            && m["cmd"]["kind"] == json!("emergency_stop")
+    });
+    assert!(estop_cmd["cmd"]["reason"].as_str().is_some());
+
+    // Live panel_push reflects E-Stop latched.
+    let estop_panel = recv_matching(&rx, &|m| {
+        m.get("op").and_then(|v| v.as_str()) == Some("panel_push")
+            && m["panel"]["status_pill"] == json!("MPG: E-STOP LATCHED")
+    });
+    assert_eq!(estop_panel["workspace_id"], json!("ws_gamepad"));
+
+    // 7. Shutdown emits final jog_stop(null) and exits cleanly with 0.
+    send_ipc(&mut stdin, json!({"op": "shutdown"}));
+    let final_stop = recv_matching(&rx, &|m| {
+        m.get("op").and_then(|v| v.as_str()) == Some("pendant_cmd")
+            && m["cmd"]["kind"] == json!("jog_stop")
+            && m["cmd"]["axis"].is_null()
+    });
+    assert!(final_stop["cmd"]["axis"].is_null());
+
+    let status = child.wait().expect("wait child");
+    assert!(status.success(), "child exited with {status}");
+    drop(tcp_stream);
+    let _ = reader_thread.join();
 }
 
 // Property-based fuzzing strategy generating arbitrary inputs, disconnects, clock steps, and machine states.

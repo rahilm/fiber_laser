@@ -11,6 +11,9 @@ mlaser-toolpath = { workspace = true }
 mlaser-parity-ports = { workspace = true }
 mlaser-formats-cad = { workspace = true }
 mlaser-cam-nc = { workspace = true }
+mlaser-machine = { workspace = true }
+mlaser-notify = { workspace = true }
+base64 = { workspace = true }
 rusqlite = { workspace = true }
 wasmtime = { workspace = true }
 ureq = { workspace = true }

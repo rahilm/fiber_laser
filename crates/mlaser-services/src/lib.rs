@@ -15,6 +15,8 @@ pub mod jobs;
 pub mod material_check;
 pub mod orders;
 pub mod parts;
+pub mod plugin_manager;
+pub mod plugin_ui;
 pub mod practice;
 pub mod preview;
 pub mod procedures;

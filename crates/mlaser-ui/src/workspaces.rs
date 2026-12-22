@@ -3,8 +3,9 @@
 
 use crate::commands_catalog::{self, HARDWARE_SETTINGS_SECTIONS};
 use crate::dialogs_wizards::WizardKind;
-use crate::gamepad_ui::{show_gamepad_inline_panel, show_mpg_status_pill};
-use crate::onshape_ui::{OnshapeUiAction, OnshapeUiState};
+use crate::plugin_host_ui::{
+    PluginHostUiState, render_plugin_panel_inline, show_slot_contribution_pill,
+};
 use crate::safety_chrome::{HoldToFireButton, JogPad, SafetyChromeEvent};
 use crate::shell::{DockFoldState, format_machine_coord_ltr};
 use crate::widgets::{
@@ -13,10 +14,9 @@ use crate::widgets::{
 use egui::{Color32, RichText, Role, WidgetInfo, vec2};
 use mlaser_canvas::{CadCanvasState, CraftPickKind, DrawToolKind};
 use mlaser_nest::NestJob;
-use mlaser_plugin_gamepad::{GamepadHudSnapshot, GamepadPendantService};
+use mlaser_services::plugin_manager::{ActiveSlotContribution, PluginManager};
 use mlaser_services::usermodes::UserMode;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -81,7 +81,7 @@ pub struct ProcessWorkspace {
 pub struct NestWorkspace {
     pub sheet_width_mm: f64,
     pub sheet_height_mm: f64,
-    pub sub_tab: usize, // 0 = Nest, 1 = Orders, 2 = Onshape, 3 = Plugin panel
+    pub sub_tab: usize, // 0 = Nest, 1 = Orders, 2 = Plugins UI
 }
 
 impl Default for NestWorkspace {
@@ -128,8 +128,10 @@ pub enum WorkspaceAction {
     Safety(SafetyChromeEvent),
     OpenWizard(WizardKind),
     OpenImportReview,
-    OpenOnshapeImport,
-    OpenGamepadPendant,
+    OpenPluginWorkspace {
+        plugin_id: String,
+        workspace_id: String,
+    },
     RunNest,
     OpenSettings,
     RunCommand(String),
@@ -147,7 +149,7 @@ pub fn show_design_workspace(
     canvas: &mut CadCanvasState,
     part_list: &mut PartList,
     jog_pad: &mut JogPad,
-    gamepad_snap: Option<&GamepadHudSnapshot>,
+    pendant_contribs: &[ActiveSlotContribution],
     log_lines: &[String],
     fold: DockFoldState,
     now_ms: u64,
@@ -265,7 +267,7 @@ pub fn show_design_workspace(
             canvas: &'a mut CadCanvasState,
             part_list: &'a mut PartList,
             jog_pad: &'a mut JogPad,
-            gamepad_snap: Option<&'a GamepadHudSnapshot>,
+            pendant_contribs: &'a [ActiveSlotContribution],
             log_lines: &'a [String],
             now_ms: u64,
             inherited_fields: &'a mut [InheritedField],
@@ -287,8 +289,13 @@ pub fn show_design_workspace(
                     2 => self.part_list.show(ui),
                     3 => show_properties_panel(ui, self.inherited_fields),
                     4 => {
-                        if show_mpg_status_pill(ui, self.gamepad_snap) {
-                            *self.action = Some(WorkspaceAction::OpenGamepadPendant);
+                        for contrib in self.pendant_contribs {
+                            if show_slot_contribution_pill(ui, contrib) {
+                                *self.action = Some(WorkspaceAction::OpenPluginWorkspace {
+                                    plugin_id: contrib.plugin_id.clone(),
+                                    workspace_id: contrib.workspace.id.clone(),
+                                });
+                            }
                         }
                         if let Some(evt) = self.jog_pad.show(ui, self.now_ms) {
                             *self.action = Some(WorkspaceAction::Safety(evt));
@@ -314,7 +321,7 @@ pub fn show_design_workspace(
             canvas,
             part_list,
             jog_pad,
-            gamepad_snap,
+            pendant_contribs,
             log_lines,
             now_ms,
             inherited_fields,
@@ -356,8 +363,13 @@ pub fn show_design_workspace(
                 show_properties_panel(ui, inherited_fields);
                 ui.separator();
                 ui.strong("Quick Jog");
-                if show_mpg_status_pill(ui, gamepad_snap) {
-                    action = Some(WorkspaceAction::OpenGamepadPendant);
+                for contrib in pendant_contribs {
+                    if show_slot_contribution_pill(ui, contrib) {
+                        action = Some(WorkspaceAction::OpenPluginWorkspace {
+                            plugin_id: contrib.plugin_id.clone(),
+                            workspace_id: contrib.workspace.id.clone(),
+                        });
+                    }
                 }
                 if let Some(evt) = jog_pad.show(ui, now_ms) {
                     action = Some(WorkspaceAction::Safety(evt));
@@ -535,22 +547,25 @@ fn show_cost_card(ui: &mut egui::Ui) {
         });
 }
 
-/// Render the **Nest** workspace (`Ctrl+3`): `Nest`, `Orders`, `Onshape` plugin workspace,
-/// and dynamic Wasm plugin declarative `ui-panel` slot.
+/// Render the **Nest** workspace (`Ctrl+3`): `Nest`, `Orders`, and dynamic `Plugins UI`
+/// populated exclusively from enabled add-ons in [`PluginManager`].
+#[allow(clippy::too_many_arguments)]
 pub fn show_nest_workspace(
     ui: &mut egui::Ui,
     ws: &mut NestWorkspace,
     sheet_view: &mut SheetView,
     nest_job: &NestJob,
-    onshape_ui: &mut OnshapeUiState,
-    onshape_actions: &mut Vec<OnshapeUiAction>,
+    nest_import_contribs: &[ActiveSlotContribution],
+    general_contribs: &[ActiveSlotContribution],
+    plugin_manager: &PluginManager,
+    plugin_ui: &mut PluginHostUiState,
 ) -> Option<WorkspaceAction> {
     let mut action = None;
+    if ws.sub_tab > 2 {
+        ws.sub_tab = 0;
+    }
     ui.horizontal_wrapped(|ui| {
-        for (i, label) in ["Nest", "Orders", "Onshape", "Plugins UI"]
-            .iter()
-            .enumerate()
-        {
+        for (i, label) in ["Nest", "Orders", "Plugins UI"].iter().enumerate() {
             if ui.selectable_label(ws.sub_tab == i, *label).clicked() {
                 ws.sub_tab = i;
             }
@@ -573,26 +588,23 @@ pub fn show_nest_workspace(
                         .range(100.0..=3000.0)
                         .suffix(" mm"),
                 );
-                if ui.button("Import File…").clicked() {
+                if ui.button("Import File...").clicked() {
                     action = Some(WorkspaceAction::OpenImportReview);
                 }
-                let onshape_btn = ui.button("Import from Onshape…");
-                onshape_btn.widget_info(|| {
-                    WidgetInfo::labeled(Role::Button, true, "Import from Onshape…")
-                });
-                if onshape_btn.clicked() {
-                    action = Some(WorkspaceAction::OpenOnshapeImport);
+                for contrib in nest_import_contribs {
+                    let lbl = contrib.workspace.title.clone();
+                    let btn = ui.button(&lbl);
+                    btn.widget_info({
+                        let l = lbl.clone();
+                        move || WidgetInfo::labeled(Role::Button, true, l.clone())
+                    });
+                    if btn.clicked() {
+                        action = Some(WorkspaceAction::OpenPluginWorkspace {
+                            plugin_id: contrib.plugin_id.clone(),
+                            workspace_id: contrib.workspace.id.clone(),
+                        });
+                    }
                 }
-                ui.menu_button("Import...", |ui| {
-                    if ui.button("Import Local DXF / SVG…").clicked() {
-                        action = Some(WorkspaceAction::OpenImportReview);
-                        ui.close();
-                    }
-                    if ui.button("Import from Onshape…").clicked() {
-                        action = Some(WorkspaceAction::OpenOnshapeImport);
-                        ui.close();
-                    }
-                });
                 if ui.button("Run Nest").clicked() {
                     action = Some(WorkspaceAction::RunNest);
                 }
@@ -632,26 +644,23 @@ pub fn show_nest_workspace(
         1 => {
             ui.heading("Order Book");
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Import File…").clicked() {
+                if ui.button("Import File...").clicked() {
                     action = Some(WorkspaceAction::OpenImportReview);
                 }
-                let onshape_btn = ui.button("Import from Onshape…");
-                onshape_btn.widget_info(|| {
-                    WidgetInfo::labeled(Role::Button, true, "Import from Onshape…")
-                });
-                if onshape_btn.clicked() {
-                    action = Some(WorkspaceAction::OpenOnshapeImport);
+                for contrib in nest_import_contribs {
+                    let lbl = contrib.workspace.title.clone();
+                    let btn = ui.button(&lbl);
+                    btn.widget_info({
+                        let l = lbl.clone();
+                        move || WidgetInfo::labeled(Role::Button, true, l.clone())
+                    });
+                    if btn.clicked() {
+                        action = Some(WorkspaceAction::OpenPluginWorkspace {
+                            plugin_id: contrib.plugin_id.clone(),
+                            workspace_id: contrib.workspace.id.clone(),
+                        });
+                    }
                 }
-                ui.menu_button("Import...", |ui| {
-                    if ui.button("Import Local DXF / SVG…").clicked() {
-                        action = Some(WorkspaceAction::OpenImportReview);
-                        ui.close();
-                    }
-                    if ui.button("Import from Onshape…").clicked() {
-                        action = Some(WorkspaceAction::OpenOnshapeImport);
-                        ui.close();
-                    }
-                });
             });
             egui::Grid::new("orders_grid")
                 .striped(true)
@@ -675,12 +684,41 @@ pub fn show_nest_workspace(
                     }
                 });
         }
-        2 => {
-            onshape_actions.extend(onshape_ui.show_inline_panel(ui));
-        }
         _ => {
-            ui.heading("Declarative Wasm Plugin Panels");
-            ui.label("Wasmtime 52.0 WIT component ui-panel slots render cleanly here without unrestricted native UI access.");
+            ui.heading("Enabled Add-on Panels");
+            let combined: Vec<&ActiveSlotContribution> = nest_import_contribs
+                .iter()
+                .chain(general_contribs.iter())
+                .collect();
+            if combined.is_empty() {
+                ui.label(
+                    "No UI add-ons enabled. Open Tools -> Plugin Manager to download and enable extensions.",
+                );
+            } else {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    for contrib in combined {
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.strong(&contrib.plugin_name);
+                                if show_slot_contribution_pill(ui, contrib) {
+                                    action = Some(WorkspaceAction::OpenPluginWorkspace {
+                                        plugin_id: contrib.plugin_id.clone(),
+                                        workspace_id: contrib.workspace.id.clone(),
+                                    });
+                                }
+                            });
+                            render_plugin_panel_inline(
+                                ui,
+                                plugin_ui,
+                                plugin_manager,
+                                &contrib.plugin_id,
+                                &contrib.workspace.id,
+                            );
+                        });
+                        ui.add_space(6.0);
+                    }
+                });
+            }
         }
     }
     action
@@ -914,7 +952,9 @@ pub fn show_machine_workspace(
     mode: UserMode,
     jog_pad: &mut JogPad,
     hold_to_fire: &mut HoldToFireButton,
-    gamepad_service: Option<&Arc<GamepadPendantService>>,
+    pendant_contribs: &[ActiveSlotContribution],
+    plugin_manager: &PluginManager,
+    plugin_ui: &mut PluginHostUiState,
     now_ms: u64,
     dt_s: f64,
 ) -> Option<WorkspaceAction> {
@@ -955,21 +995,27 @@ pub fn show_machine_workspace(
         1 => {
             ui.heading("Homing & Manual Jog");
             egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.strong("Native Gamepad MPG Pendant");
-                if let Some(svc) = gamepad_service {
-                    let (estop_clicked, open_modal) = show_gamepad_inline_panel(ui, svc);
-                    if estop_clicked {
-                        action = Some(WorkspaceAction::Safety(SafetyChromeEvent::EmergencyHalt {
-                            source: "Gamepad MPG E-Stop".to_string(),
-                        }));
-                    } else if open_modal {
-                        action = Some(WorkspaceAction::OpenGamepadPendant);
+                if !pendant_contribs.is_empty() {
+                    for contrib in pendant_contribs {
+                        if show_slot_contribution_pill(ui, contrib) {
+                            action = Some(WorkspaceAction::OpenPluginWorkspace {
+                                plugin_id: contrib.plugin_id.clone(),
+                                workspace_id: contrib.workspace.id.clone(),
+                            });
+                        }
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                            render_plugin_panel_inline(
+                                ui,
+                                plugin_ui,
+                                plugin_manager,
+                                &contrib.plugin_id,
+                                &contrib.workspace.id,
+                            );
+                        });
+                        ui.add_space(6.0);
                     }
-                } else if show_mpg_status_pill(ui, None) {
-                    action = Some(WorkspaceAction::OpenGamepadPendant);
+                    ui.separator();
                 }
-                ui.add_space(8.0);
-                ui.separator();
                 ui.horizontal_top(|ui| {
                     if let Some(evt) = jog_pad.show(ui, now_ms) {
                         action = Some(WorkspaceAction::Safety(evt));

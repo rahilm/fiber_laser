@@ -8,8 +8,7 @@
 pub mod app;
 pub mod commands_catalog;
 pub mod dialogs_wizards;
-pub mod gamepad_ui;
-pub mod onshape_ui;
+pub mod plugin_host_ui;
 pub mod safety_chrome;
 pub mod shell;
 pub mod widgets;
@@ -23,16 +22,15 @@ pub use commands_catalog::{
     verify_catalog_integrity,
 };
 pub use dialogs_wizards::{
-    ActiveModal, BitmapDialog, DialogState, HelpBrowser, ImportReviewDialog, PluginManagerAction,
-    PluginManagerDialog, SettingsDialog, WizardDialog, WizardKind,
+    ActiveModal, BitmapDialog, DialogState, HelpBrowser, ImportReviewDialog, PluginManagerDialog,
+    SettingsDialog, WizardDialog, WizardKind,
 };
-pub use gamepad_ui::{
-    AppGamepadControlSink, AppSafetyBridge, interlock_colors, show_gamepad_body,
-    show_gamepad_inline_panel, show_gamepad_modal, show_mpg_status_pill,
-};
-pub use onshape_ui::{
-    OnshapeUiAction, OnshapeUiState, create_ephemeral_secret_store, default_config_dir,
-    draw_clean_profile_preview, open_persistent_onshape_stores,
+pub use plugin_host_ui::{
+    AppPendantBridge, AppPendantSink, PluginHostUiState, PluginUiAction,
+    build_pendant_machine_status, create_ephemeral_plugins_dir, create_ephemeral_secret_store,
+    default_config_dir, default_plugins_dir, open_persistent_secret_store, permissions_summary,
+    render_plugin_manager_modal, render_plugin_panel_inline, render_plugin_workspace_modal,
+    show_slot_contribution_pill,
 };
 pub use safety_chrome::{
     BannerTone, GLOBAL_HALT_KEYS, HOLD_TO_FIRE_SECS, HoldToFireButton, JOG_KEEPALIVE_MS,

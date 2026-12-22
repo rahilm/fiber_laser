@@ -19,8 +19,9 @@ use mlaser_nest::project::dumps_nestproj;
 use mlaser_nest::{NestJob, NestOptions, NestPart, NestSheet};
 use mlaser_services::costing::{CostInput, CostRates, estimate_cost};
 use mlaser_services::intake::{IntakeError, IntakeStore};
+use mlaser_services::plugin_manager::PluginManager;
 use mlaser_services::repair::{FindingKind, RepairOptions, analyze};
-use mlaser_services::wasm_plugins::verify_mlplugin_zip;
+use mlaser_services::wasm_plugins::{load_verifying_key_file, verify_mlplugin_zip};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -133,17 +134,49 @@ pub enum QueueCommand {
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum PluginCommand {
+    /// List installed add-ons in `plugins_dir`.
     List {
-        #[arg(long)]
-        plugin_dir: Option<PathBuf>,
+        #[arg(long = "plugins-dir", alias = "plugin-dir")]
+        plugins_dir: Option<PathBuf>,
     },
+    /// Verify a `.mlplugin` archive's manifest, integrity, and optional Ed25519 signature.
     Verify {
         package: PathBuf,
-    },
-    Install {
-        package: PathBuf,
         #[arg(long)]
-        plugin_dir: Option<PathBuf>,
+        pubkey: Option<PathBuf>,
+    },
+    /// Refresh and display compatible add-ons from configured repository index URL(s).
+    Catalog {
+        #[arg(long)]
+        repo: Option<String>,
+        #[arg(long = "plugins-dir", alias = "plugin-dir")]
+        plugins_dir: Option<PathBuf>,
+    },
+    /// Install an add-on from a local `.mlplugin` file or repository plugin ID.
+    Install {
+        target: String,
+        #[arg(long)]
+        repo: Option<String>,
+        #[arg(long = "plugins-dir", alias = "plugin-dir")]
+        plugins_dir: Option<PathBuf>,
+    },
+    /// Enable an installed add-on.
+    Enable {
+        id: String,
+        #[arg(long = "plugins-dir", alias = "plugin-dir")]
+        plugins_dir: Option<PathBuf>,
+    },
+    /// Disable an installed add-on.
+    Disable {
+        id: String,
+        #[arg(long = "plugins-dir", alias = "plugin-dir")]
+        plugins_dir: Option<PathBuf>,
+    },
+    /// Uninstall an installed add-on and delete its extracted files.
+    Uninstall {
+        id: String,
+        #[arg(long = "plugins-dir", alias = "plugin-dir")]
+        plugins_dir: Option<PathBuf>,
     },
 }
 
@@ -207,7 +240,11 @@ fn command_name(cmd: &Command) -> &'static str {
         Command::Plugin { action } => match action {
             PluginCommand::List { .. } => "plugin list",
             PluginCommand::Verify { .. } => "plugin verify",
+            PluginCommand::Catalog { .. } => "plugin catalog",
             PluginCommand::Install { .. } => "plugin install",
+            PluginCommand::Enable { .. } => "plugin enable",
+            PluginCommand::Disable { .. } => "plugin disable",
+            PluginCommand::Uninstall { .. } => "plugin uninstall",
         },
         Command::DiagBundle { .. } => "diag-bundle",
     }
@@ -1093,75 +1130,53 @@ fn resolve_plugin_dir(opt: Option<&Path>) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("plugins"))
 }
 
-fn run_plugin_list(plugin_dir: Option<&Path>) -> Result<(i32, Value, String), CliErr> {
-    let dir = resolve_plugin_dir(plugin_dir);
-    let mut plugins: Vec<Value> = Vec::new();
-    if dir.is_dir() {
-        let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
-            .map_err(|e| CliErr::new(EXIT_INPUT, "unreadable", format!("{}: {e}", dir.display())))?
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .filter(|p| ext_lower(p) == "mlplugin")
-            .collect();
-        paths.sort();
-        for p in paths {
-            match verify_mlplugin_zip(&p, &[]) {
-                Ok(res) => plugins.push(json!({
-                    "file": p.display().to_string(),
-                    "id": res.manifest.id,
-                    "name": res.manifest.name,
-                    "version": res.manifest.version,
-                    "sha256": res.wasm_sha256_hex,
-                    "signature_verified": res.signature_verified,
-                    "valid": true,
-                })),
-                Err(e) => plugins.push(json!({
-                    "file": p.display().to_string(),
-                    "valid": false,
-                    "error": e.to_string(),
-                })),
-            }
-        }
-    }
+fn run_plugin_list(plugins_dir: Option<&Path>) -> Result<(i32, Value, String), CliErr> {
+    let dir = resolve_plugin_dir(plugins_dir);
+    let manager = PluginManager::new(&dir);
+    let installed = manager.installed();
+    let plugins: Vec<Value> = installed
+        .iter()
+        .map(|rec| {
+            json!({
+                "id": rec.manifest.id,
+                "name": rec.manifest.name,
+                "version": rec.manifest.version,
+                "runtime": rec.manifest.runtime,
+                "platform": rec.manifest.platform,
+                "enabled": rec.enabled,
+                "sha256": rec.wasm_or_entry_sha256,
+                "signature_verified": rec.signature_verified,
+                "install_dir": rec.install_dir.display().to_string(),
+            })
+        })
+        .collect();
     let count = plugins.len();
     let data = json!({
-        "plugin_dir": dir.display().to_string(),
+        "plugins_dir": dir.display().to_string(),
         "plugins": plugins,
     });
     let text = if count == 0 {
         "no plugins installed".to_string()
     } else {
-        format!("{count} plugin package(s) found in {}", dir.display())
+        let mut lines = Vec::with_capacity(count);
+        for rec in &installed {
+            lines.push(format!(
+                "{} v{} [{} / {}] enabled={}",
+                rec.manifest.id,
+                rec.manifest.version,
+                rec.manifest.runtime,
+                rec.manifest.platform,
+                rec.enabled
+            ));
+        }
+        lines.join("\n")
     };
     Ok((EXIT_OK, data, text))
 }
 
-fn run_plugin_verify(package: &Path) -> Result<(i32, Value, String), CliErr> {
-    if !package.is_file() {
-        return Err(CliErr::new(
-            EXIT_INPUT,
-            "not_found",
-            format!("{}: package not found", package.display()),
-        ));
-    }
-    let res = verify_mlplugin_zip(package, &[])
-        .map_err(|e| CliErr::new(EXIT_REFUSED, "plugin_invalid", e.to_string()))?;
-    let data = json!({
-        "package": package.display().to_string(),
-        "manifest": res.manifest,
-        "wasm_sha256_hex": res.wasm_sha256_hex,
-        "signature_verified": res.signature_verified,
-    });
-    let text = format!(
-        "verified {} {} (sha256 {})",
-        res.manifest.id, res.manifest.version, res.wasm_sha256_hex
-    );
-    Ok((EXIT_OK, data, text))
-}
-
-fn run_plugin_install(
+fn run_plugin_verify(
     package: &Path,
-    plugin_dir: Option<&Path>,
+    pubkey: Option<&Path>,
 ) -> Result<(i32, Value, String), CliErr> {
     if !package.is_file() {
         return Err(CliErr::new(
@@ -1170,41 +1185,165 @@ fn run_plugin_install(
             format!("{}: package not found", package.display()),
         ));
     }
-    let res = verify_mlplugin_zip(package, &[])
+    let keys = match pubkey {
+        Some(pk_path) => vec![
+            load_verifying_key_file(pk_path)
+                .map_err(|e| CliErr::new(EXIT_INPUT, "bad_pubkey", e.to_string()))?,
+        ],
+        None => Vec::new(),
+    };
+    let res = verify_mlplugin_zip(package, &keys)
         .map_err(|e| CliErr::new(EXIT_REFUSED, "plugin_invalid", e.to_string()))?;
-    let dir = resolve_plugin_dir(plugin_dir);
-    std::fs::create_dir_all(&dir).map_err(|e| {
-        CliErr::new(
-            EXIT_OUTPUT,
-            "write_failed",
-            format!("{}: cannot create plugin dir ({e})", dir.display()),
-        )
-    })?;
-    let dest = dir.join(format!(
-        "{}-{}.mlplugin",
-        res.manifest.id, res.manifest.version
-    ));
-    std::fs::copy(package, &dest).map_err(|e| {
-        CliErr::new(
-            EXIT_OUTPUT,
-            "write_failed",
-            format!("{}: cannot install ({e})", dest.display()),
-        )
-    })?;
     let data = json!({
-        "id": res.manifest.id,
-        "version": res.manifest.version,
-        "sha256": res.wasm_sha256_hex,
-        "installed_path": dest.display().to_string(),
-        "enabled": false,
+        "package": package.display().to_string(),
+        "manifest": res.manifest,
+        "wasm_sha256_hex": res.wasm_sha256_hex,
+        "signature_verified": res.signature_verified,
     });
     let text = format!(
-        "installed {} {} -> {} (not enabled)",
+        "verified {} {} [{} / {}] (sha256 {}, sig_verified={})",
         res.manifest.id,
         res.manifest.version,
-        dest.display()
+        res.manifest.runtime,
+        res.manifest.platform,
+        res.wasm_sha256_hex,
+        res.signature_verified
     );
     Ok((EXIT_OK, data, text))
+}
+
+fn run_plugin_catalog(
+    repo: Option<&str>,
+    plugins_dir: Option<&Path>,
+) -> Result<(i32, Value, String), CliErr> {
+    let dir = resolve_plugin_dir(plugins_dir);
+    let mut manager = PluginManager::new(&dir);
+    if let Some(repo_url) = repo {
+        manager
+            .set_repositories(vec![repo_url.to_string()])
+            .map_err(|e| CliErr::new(EXIT_OUTPUT, "write_failed", e.to_string()))?;
+    }
+    let entries = manager
+        .refresh_catalog()
+        .map_err(|e| CliErr::new(EXIT_FAILED, "catalog_failed", e.to_string()))?;
+    let data = json!({
+        "plugins_dir": dir.display().to_string(),
+        "repositories": manager.repositories(),
+        "catalog": entries,
+    });
+    let text = if entries.is_empty() {
+        "no compatible plugins found in catalog".to_string()
+    } else {
+        entries
+            .iter()
+            .map(|e| {
+                format!(
+                    "{} v{} [{} / {}] - {}",
+                    e.id,
+                    e.selected_version.version,
+                    e.selected_version.runtime,
+                    e.selected_version.platform,
+                    e.name
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    Ok((EXIT_OK, data, text))
+}
+
+fn run_plugin_install(
+    target: &str,
+    repo: Option<&str>,
+    plugins_dir: Option<&Path>,
+) -> Result<(i32, Value, String), CliErr> {
+    let dir = resolve_plugin_dir(plugins_dir);
+    let mut manager = PluginManager::new(&dir);
+    let looks_like_path = Path::new(target).is_file()
+        || target.ends_with(".mlplugin")
+        || target.contains('/')
+        || target.contains('\\');
+    let rec = if looks_like_path {
+        let path = Path::new(target);
+        if !path.is_file() {
+            return Err(CliErr::new(
+                EXIT_INPUT,
+                "not_found",
+                format!("{}: package not found", path.display()),
+            ));
+        }
+        manager
+            .install_from_file(path)
+            .map_err(|e| CliErr::new(EXIT_REFUSED, "plugin_invalid", e.to_string()))?
+    } else {
+        if let Some(repo_url) = repo {
+            manager
+                .set_repositories(vec![repo_url.to_string()])
+                .map_err(|e| CliErr::new(EXIT_OUTPUT, "write_failed", e.to_string()))?;
+        }
+        manager
+            .refresh_catalog()
+            .map_err(|e| CliErr::new(EXIT_FAILED, "catalog_failed", e.to_string()))?;
+        manager
+            .download_and_install(target, None)
+            .map_err(|e| CliErr::new(EXIT_REFUSED, "plugin_install_failed", e.to_string()))?
+    };
+    let data = json!({
+        "id": rec.manifest.id,
+        "version": rec.manifest.version,
+        "runtime": rec.manifest.runtime,
+        "platform": rec.manifest.platform,
+        "sha256": rec.wasm_or_entry_sha256,
+        "install_dir": rec.install_dir.display().to_string(),
+        "enabled": rec.enabled,
+        "signature_verified": rec.signature_verified,
+    });
+    let text = format!(
+        "installed {} {} [{} / {}] -> {} (enabled={})",
+        rec.manifest.id,
+        rec.manifest.version,
+        rec.manifest.runtime,
+        rec.manifest.platform,
+        rec.install_dir.display(),
+        rec.enabled
+    );
+    Ok((EXIT_OK, data, text))
+}
+
+fn run_plugin_set_enabled(
+    id: &str,
+    enabled: bool,
+    plugins_dir: Option<&Path>,
+) -> Result<(i32, Value, String), CliErr> {
+    let dir = resolve_plugin_dir(plugins_dir);
+    let mut manager = PluginManager::new(&dir);
+    manager
+        .set_enabled(id, enabled)
+        .map_err(|e| CliErr::new(EXIT_FAILED, "plugin_toggle_failed", e.to_string()))?;
+    let data = json!({
+        "id": id,
+        "enabled": enabled,
+        "plugins_dir": dir.display().to_string(),
+    });
+    let state_word = if enabled { "enabled" } else { "disabled" };
+    Ok((EXIT_OK, data, format!("{id}: {state_word}")))
+}
+
+fn run_plugin_uninstall(
+    id: &str,
+    plugins_dir: Option<&Path>,
+) -> Result<(i32, Value, String), CliErr> {
+    let dir = resolve_plugin_dir(plugins_dir);
+    let mut manager = PluginManager::new(&dir);
+    manager
+        .uninstall(id)
+        .map_err(|e| CliErr::new(EXIT_INPUT, "plugin_uninstall_failed", e.to_string()))?;
+    let data = json!({
+        "id": id,
+        "uninstalled": true,
+        "plugins_dir": dir.display().to_string(),
+    });
+    Ok((EXIT_OK, data, format!("{id}: uninstalled")))
 }
 
 fn run_diag_bundle(
@@ -1343,12 +1482,27 @@ pub fn run_cli_parsed(cli: &Cli) -> CliOutput {
             QueueCommand::List { intake_dir } => run_queue_list(intake_dir.as_deref()),
         },
         Command::Plugin { action } => match action {
-            PluginCommand::List { plugin_dir } => run_plugin_list(plugin_dir.as_deref()),
-            PluginCommand::Verify { package } => run_plugin_verify(package),
+            PluginCommand::List { plugins_dir } => run_plugin_list(plugins_dir.as_deref()),
+            PluginCommand::Verify { package, pubkey } => {
+                run_plugin_verify(package, pubkey.as_deref())
+            }
+            PluginCommand::Catalog { repo, plugins_dir } => {
+                run_plugin_catalog(repo.as_deref(), plugins_dir.as_deref())
+            }
             PluginCommand::Install {
-                package,
-                plugin_dir,
-            } => run_plugin_install(package, plugin_dir.as_deref()),
+                target,
+                repo,
+                plugins_dir,
+            } => run_plugin_install(target, repo.as_deref(), plugins_dir.as_deref()),
+            PluginCommand::Enable { id, plugins_dir } => {
+                run_plugin_set_enabled(id, true, plugins_dir.as_deref())
+            }
+            PluginCommand::Disable { id, plugins_dir } => {
+                run_plugin_set_enabled(id, false, plugins_dir.as_deref())
+            }
+            PluginCommand::Uninstall { id, plugins_dir } => {
+                run_plugin_uninstall(id, plugins_dir.as_deref())
+            }
         },
         Command::DiagBundle {
             output,

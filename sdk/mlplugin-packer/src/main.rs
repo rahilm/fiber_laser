@@ -72,6 +72,32 @@ enum Command {
         #[arg(long)]
         allow_wasi: bool,
     },
+    /// Bundle a native IPC executable into a `.mlplugin` archive (`runtime = "native-ipc"`)
+    /// with `mlaser-plugin.toml`, `<entry>`, optional `icon.svg`, `SHA256SUMS`, `RECORD`,
+    /// and optional `SIGNATURE.ed25519`.
+    PackNative {
+        /// Path to `mlaser-plugin.toml` (`runtime = "native-ipc"`).
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Compiled native add-on executable.
+        #[arg(long)]
+        binary: PathBuf,
+        /// Override `plugin.entry` filename inside the archive.
+        #[arg(long)]
+        entry_name: Option<String>,
+        /// Override `plugin.platform` (e.g., `linux-x86_64`, `windows-x86_64`, `macos-aarch64`).
+        #[arg(long)]
+        platform: Option<String>,
+        /// Optional icon file bundled at `icon.svg` (or matching its filename).
+        #[arg(long)]
+        icon: Option<PathBuf>,
+        /// Optional Ed25519 signing key file (raw 32 bytes or 64-char hex).
+        #[arg(long)]
+        signing_key: Option<PathBuf>,
+        /// Output `.mlplugin` path.
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// Add or replace `SIGNATURE.ed25519` inside an existing `.mlplugin` archive.
     Sign {
         /// Input `.mlplugin` archive.
@@ -135,6 +161,14 @@ enum Command {
     },
 }
 
+fn default_runtime() -> String {
+    "wasm".to_string()
+}
+
+fn default_platform() -> String {
+    "any".to_string()
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Permissions {
     #[serde(default)]
@@ -151,6 +185,8 @@ struct Permissions {
     machine: bool,
     #[serde(default)]
     secrets: bool,
+    #[serde(default)]
+    pendant: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,6 +195,10 @@ struct PluginManifest {
     name: String,
     version: String,
     entry: String,
+    #[serde(default = "default_runtime")]
+    runtime: String,
+    #[serde(default = "default_platform")]
+    platform: String,
     api: String,
     mlaser: String,
     #[serde(default)]
@@ -203,9 +243,11 @@ struct IndexPlugin {
     versions: Vec<IndexVersion>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct IndexVersion {
     version: String,
+    runtime: String,
+    platform: String,
     url: String,
     sha256: String,
     size: u64,
@@ -355,6 +397,24 @@ fn parse_and_validate_manifest(toml_text: &str) -> Result<PluginManifest> {
     if !is_safe_relative_path(&m.entry) {
         errs.push("plugin.entry must be a safe relative module path".to_string());
     }
+    if !matches!(m.runtime.as_str(), "wasm" | "native-ipc") {
+        errs.push(format!(
+            "plugin.runtime '{}' must be 'wasm' or 'native-ipc'",
+            m.runtime
+        ));
+    }
+    let plat = m.platform.as_str();
+    let valid_platform = plat == "any"
+        || (plat.contains('-')
+            && plat
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_'));
+    if !valid_platform {
+        errs.push(format!(
+            "plugin.platform '{}' must be 'any' or an os-arch identifier",
+            m.platform
+        ));
+    }
     if m.api.trim().is_empty() {
         errs.push("plugin.api is required".to_string());
     }
@@ -485,6 +545,7 @@ fn build_integrity_files(entries: &[(String, Vec<u8>)]) -> (Vec<u8>, Vec<u8>) {
 fn write_mlplugin_archive(
     out_path: &Path,
     payload_entries: Vec<(String, Vec<u8>)>,
+    executable_entry: Option<&str>,
     signature: Option<Vec<u8>>,
 ) -> Result<()> {
     if let Some(parent) = out_path.parent()
@@ -502,7 +563,12 @@ fn write_mlplugin_archive(
         if !is_safe_relative_path(name) {
             bail!("refusing unsafe archive path '{name}'");
         }
-        zw.start_file(name, opts)?;
+        let entry_opts = if executable_entry == Some(name.as_str()) {
+            opts.unix_permissions(0o755)
+        } else {
+            opts
+        };
+        zw.start_file(name, entry_opts)?;
         zw.write_all(data)?;
     }
     zw.start_file("SHA256SUMS", opts)?;
@@ -543,31 +609,40 @@ fn verify_archive(
     let manifest_text = std::str::from_utf8(manifest_bytes).context("manifest is not UTF-8")?;
     let manifest = parse_and_validate_manifest(manifest_text)?;
 
-    let wasm_bytes = files
+    let entry_bytes = files
         .get(&manifest.entry)
         .with_context(|| format!("missing entry '{}'", manifest.entry))?;
-    if !WasmParser::is_component(wasm_bytes) {
-        bail!("entry '{}' is not a WebAssembly Component", manifest.entry);
-    }
-    let mut validator = wasmparser::Validator::new();
-    validator
-        .validate_all(wasm_bytes)
-        .context("validating WebAssembly Component")?;
-    let imports = collect_component_imports(wasm_bytes)?;
-    let wasi_imports: Vec<&str> = imports
-        .iter()
-        .map(String::as_str)
-        .filter(|name| name.starts_with("wasi:"))
-        .collect();
-    if !wasi_imports.is_empty() && !allow_wasi {
-        bail!(
-            "component imports WASI interfaces: {}",
-            wasi_imports.join(", ")
-        );
+    if entry_bytes.is_empty() {
+        bail!("entry '{}' is empty", manifest.entry);
     }
 
-    let actual_hex = sha256_hex(wasm_bytes);
-    let actual_b64 = sha256_b64url_nopad(wasm_bytes);
+    let imports = if manifest.runtime == "wasm" {
+        if !WasmParser::is_component(entry_bytes) {
+            bail!("entry '{}' is not a WebAssembly Component", manifest.entry);
+        }
+        let mut validator = wasmparser::Validator::new();
+        validator
+            .validate_all(entry_bytes)
+            .context("validating WebAssembly Component")?;
+        let imports = collect_component_imports(entry_bytes)?;
+        let wasi_imports: Vec<&str> = imports
+            .iter()
+            .map(String::as_str)
+            .filter(|name| name.starts_with("wasi:"))
+            .collect();
+        if !wasi_imports.is_empty() && !allow_wasi {
+            bail!(
+                "component imports WASI interfaces: {}",
+                wasi_imports.join(", ")
+            );
+        }
+        imports
+    } else {
+        Vec::new()
+    };
+
+    let actual_hex = sha256_hex(entry_bytes);
+    let actual_b64 = sha256_b64url_nopad(entry_bytes);
 
     if let Some(sums_bytes) = files.get("SHA256SUMS") {
         let sums = std::str::from_utf8(sums_bytes).context("SHA256SUMS is not UTF-8")?;
@@ -581,11 +656,12 @@ fn verify_archive(
                 continue;
             };
             let norm = name.trim_start_matches(['*', '.']).trim_start_matches('/');
-            if let Some(data) = files.get(norm) {
-                let got = sha256_hex(data);
-                if !digest.eq_ignore_ascii_case(&got) {
-                    bail!("SHA256SUMS mismatch for '{norm}'");
-                }
+            let data = files
+                .get(norm)
+                .with_context(|| format!("SHA256SUMS lists missing file '{norm}'"))?;
+            let got = sha256_hex(data);
+            if !digest.eq_ignore_ascii_case(&got) {
+                bail!("SHA256SUMS mismatch for '{norm}'");
             }
         }
     }
@@ -614,7 +690,7 @@ fn verify_archive(
                 }
                 if let Some(sz) = fields.next()
                     && !sz.trim().is_empty()
-                    && sz.trim().parse::<usize>().ok() != Some(wasm_bytes.len())
+                    && sz.trim().parse::<usize>().ok() != Some(entry_bytes.len())
                 {
                     bail!("RECORD size mismatch for '{}'", manifest.entry);
                 }
@@ -631,7 +707,7 @@ fn verify_archive(
         let sig = Signature::from_slice(raw_sig).context("invalid Ed25519 signature bytes")?;
         if let Some(pk_path) = pubkey {
             let vk = load_verifying_key(pk_path)?;
-            vk.verify(wasm_bytes, &sig)
+            vk.verify(entry_bytes, &sig)
                 .context("Ed25519 signature verification failed")?;
             true
         } else {
@@ -707,13 +783,95 @@ fn cmd_pack(
     };
 
     let signed = signature.is_some();
-    write_mlplugin_archive(output, payload, signature)?;
+    write_mlplugin_archive(output, payload, None, signature)?;
     println!(
         "Packed {} ({} bytes component, sha256={}, signed={signed}, imports={})",
         output.display(),
         component_bytes.len(),
         sha256_hex(&component_bytes),
         imports.len()
+    );
+    Ok(())
+}
+
+fn rewrite_manifest_overrides(
+    manifest_text: &str,
+    entry_name: Option<&str>,
+    platform: Option<&str>,
+) -> Result<String> {
+    if entry_name.is_none() && platform.is_none() {
+        return Ok(manifest_text.to_string());
+    }
+    let mut doc: toml::Value =
+        toml::from_str(manifest_text).context("parsing mlaser-plugin.toml")?;
+    let plugin_tbl = doc
+        .get_mut("plugin")
+        .and_then(toml::Value::as_table_mut)
+        .context("manifest missing [plugin] table")?;
+    if let Some(e) = entry_name {
+        plugin_tbl.insert("entry".to_string(), toml::Value::String(e.to_string()));
+    }
+    if let Some(p) = platform {
+        plugin_tbl.insert("platform".to_string(), toml::Value::String(p.to_string()));
+    }
+    toml::to_string_pretty(&doc).context("serializing updated mlaser-plugin.toml")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_pack_native(
+    manifest_path: &Path,
+    binary_path: &Path,
+    entry_name: Option<&str>,
+    platform: Option<&str>,
+    icon_path: Option<&Path>,
+    signing_key: Option<&Path>,
+    output: &Path,
+) -> Result<()> {
+    let raw_manifest = fs::read_to_string(manifest_path)
+        .with_context(|| format!("reading {}", manifest_path.display()))?;
+    let manifest_text = rewrite_manifest_overrides(&raw_manifest, entry_name, platform)?;
+    let manifest = parse_and_validate_manifest(&manifest_text)?;
+    if manifest.runtime != "native-ipc" {
+        bail!(
+            "pack-native requires plugin.runtime = \"native-ipc\" (got '{}')",
+            manifest.runtime
+        );
+    }
+    let bin_bytes =
+        fs::read(binary_path).with_context(|| format!("reading {}", binary_path.display()))?;
+    if bin_bytes.is_empty() {
+        bail!("native binary '{}' is empty", binary_path.display());
+    }
+
+    let mut payload = vec![
+        (MANIFEST_NAME.to_string(), manifest_text.into_bytes()),
+        (manifest.entry.clone(), bin_bytes.clone()),
+    ];
+    if let Some(icon) = icon_path {
+        let icon_name = icon
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("icon.svg")
+            .to_string();
+        payload.push((icon_name, fs::read(icon)?));
+    }
+
+    let signature = if let Some(sk_path) = signing_key {
+        let sk = load_signing_key(sk_path)?;
+        Some(sk.sign(&bin_bytes).to_bytes().to_vec())
+    } else {
+        None
+    };
+
+    let signed = signature.is_some();
+    write_mlplugin_archive(output, payload, Some(&manifest.entry), signature)?;
+    println!(
+        "Packed native-ipc {} ({} bytes, platform={}, entry={}, sha256={}, signed={signed})",
+        output.display(),
+        bin_bytes.len(),
+        manifest.platform,
+        manifest.entry,
+        sha256_hex(&bin_bytes)
     );
     Ok(())
 }
@@ -756,7 +914,8 @@ fn cmd_sign(package: &Path, signing_key: &Path, output: Option<&Path>) -> Result
 
     let sig = sk.sign(&wasm_bytes).to_bytes().to_vec();
     let out = output.unwrap_or(package);
-    write_mlplugin_archive(out, payload, Some(sig))?;
+    let exec_entry = (manifest.runtime == "native-ipc").then_some(manifest.entry.as_str());
+    write_mlplugin_archive(out, payload, exec_entry, Some(sig))?;
     println!("Signed {} -> {}", package.display(), out.display());
     Ok(())
 }
@@ -814,6 +973,8 @@ fn cmd_index(
             });
         entry.versions.push(IndexVersion {
             version: manifest.version,
+            runtime: manifest.runtime,
+            platform: manifest.platform,
             url,
             sha256: pkg_sha,
             size: raw_pkg.len() as u64,
@@ -879,6 +1040,23 @@ fn main() -> Result<()> {
             &output,
             allow_wasi,
         ),
+        Command::PackNative {
+            manifest,
+            binary,
+            entry_name,
+            platform,
+            icon,
+            signing_key,
+            output,
+        } => cmd_pack_native(
+            &manifest,
+            &binary,
+            entry_name.as_deref(),
+            platform.as_deref(),
+            icon.as_deref(),
+            signing_key.as_deref(),
+            &output,
+        ),
         Command::Sign {
             package,
             signing_key,
@@ -889,15 +1067,17 @@ fn main() -> Result<()> {
             pubkey,
             allow_wasi,
         } => {
-            let (manifest, wasm_sha, sig_ok, imports) =
+            let (manifest, entry_sha, sig_ok, imports) =
                 verify_archive(&package, pubkey.as_deref(), allow_wasi)?;
             println!(
-                "Verified {} v{} (id={}, entry={}, wasm_sha256={}, sig_verified={}, imports={})",
+                "Verified {} v{} (id={}, runtime={}, platform={}, entry={}, sha256={}, sig_verified={}, imports={})",
                 manifest.name,
                 manifest.version,
                 manifest.id,
+                manifest.runtime,
+                manifest.platform,
                 manifest.entry,
-                wasm_sha,
+                entry_sha,
                 sig_ok,
                 imports.join(",")
             );
@@ -960,5 +1140,97 @@ mod tests {
         assert!(sums_s.contains("box_maker.wasm"));
         assert!(rec_s.starts_with("box_maker.wasm,sha256="));
         assert!(rec_s.trim_end().ends_with(",5"));
+    }
+
+    #[test]
+    fn pack_native_verify_and_multiplatform_index_grouping() {
+        let dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp_packer_native_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let key_sk = SigningKey::from_bytes(&[0x33u8; 32]);
+        let sk_path = dir.join("test.key");
+        let pk_path = dir.join("test.pub");
+        fs::write(&sk_path, hex_encode(&[0x33u8; 32])).unwrap();
+        fs::write(&pk_path, hex_encode(key_sk.verifying_key().as_bytes())).unwrap();
+
+        let manifest_path = dir.join("mlaser-plugin.toml");
+        fs::write(
+            &manifest_path,
+            r#"
+[plugin]
+id = "demo_ipc"
+name = "Demo IPC"
+version = "0.2.0"
+entry = "demo-addon"
+runtime = "native-ipc"
+platform = "linux-x86_64"
+api = "3"
+mlaser = ">=0.1"
+summary = "Cross-platform test add-on"
+
+[permissions]
+pendant = true
+"#,
+        )
+        .unwrap();
+        let bin_path = dir.join("demo-bin");
+        fs::write(&bin_path, b"#!/bin/sh\necho ok\n").unwrap();
+
+        let mut pkgs = Vec::new();
+        for (plat, entry) in [
+            ("linux-x86_64", "demo-addon"),
+            ("linux-aarch64", "demo-addon"),
+            ("windows-x86_64", "demo-addon.exe"),
+            ("macos-aarch64", "demo-addon"),
+        ] {
+            let out = dir.join(format!("demo-ipc-0.2.0-{plat}.mlplugin"));
+            cmd_pack_native(
+                &manifest_path,
+                &bin_path,
+                Some(entry),
+                Some(plat),
+                None,
+                Some(&sk_path),
+                &out,
+            )
+            .unwrap();
+            let (m, _sha, sig_ok, _imports) = verify_archive(&out, Some(&pk_path), false).unwrap();
+            assert_eq!(m.runtime, "native-ipc");
+            assert_eq!(m.platform, plat);
+            assert_eq!(m.entry, entry);
+            assert!(m.permissions.pendant);
+            assert!(sig_ok);
+            pkgs.push(out);
+        }
+
+        let idx_path = dir.join("mlaser-plugin-index.json");
+        cmd_index(
+            &pkgs,
+            &idx_path,
+            "Test Repo",
+            None,
+            Some("https://example.com/releases".to_string()),
+            None,
+            None,
+            None,
+            Some(&pk_path),
+            None,
+            None,
+        )
+        .unwrap();
+        let idx_val: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&idx_path).unwrap()).unwrap();
+        let plugins = idx_val["plugins"].as_array().unwrap();
+        assert_eq!(
+            plugins.len(),
+            1,
+            "all 4 platform builds must group under 1 plugin"
+        );
+        let versions = plugins[0]["versions"].as_array().unwrap();
+        assert_eq!(versions.len(), 4);
+        assert!(versions.iter().all(|v| v["runtime"] == "native-ipc"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

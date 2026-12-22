@@ -25,8 +25,6 @@ mlaser-web-api = { workspace = true }
 mlaser-notify = { workspace = true }
 mlaser-diag-report = { workspace = true }
 mlaser-services = { workspace = true }
-mlaser-plugin-onshape = { workspace = true }
-mlaser-plugin-gamepad = { workspace = true }
 mlaser-canvas = { workspace = true }
 egui = { workspace = true }
 eframe = { workspace = true }

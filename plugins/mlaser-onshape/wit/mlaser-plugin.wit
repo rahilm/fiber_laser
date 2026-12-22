@@ -1,0 +1,362 @@
+/// mlaser Plugin API v3 — WebAssembly Component Model interface definition.
+///
+/// Sandboxed plugins compile to WebAssembly components targeting
+/// `world mlaser-plugin`. Every host import is capability-gated at runtime by
+/// the plugin's declared `mlaser-plugin.toml` permissions and, for privileged
+/// machine actions, by the Service-mode `plugins.authority` grant.
+///
+/// Reference: docs/dev/PLUGINS.md, docs/dev/PLUGIN_STANDARD.md, docs/SAFETY.md §3a.
+package mlaser:plugin@3.0.0;
+
+/// Shared data-transfer objects, error variants, metadata records, and
+/// declarative UI panel types exchanged across the host/guest boundary.
+interface types {
+    /// 2D point in millimetres (machine / sheet coordinates, Y pointing up).
+    record point {
+        x: f64,
+        y: f64,
+    }
+
+    /// Straight line segment in millimetres.
+    record line-seg {
+        start: point,
+        end: point,
+    }
+
+    /// Circular arc segment in millimetres.
+    record arc-seg {
+        start: point,
+        end: point,
+        center: point,
+        cw: bool,
+    }
+
+    /// Drawing primitive belonging to a contour.
+    variant segment-dto {
+        line(line-seg),
+        arc(arc-seg),
+    }
+
+    /// Closed or open contour composed of ordered segments.
+    record contour-dto {
+        closed: bool,
+        segments: list<segment-dto>,
+    }
+
+    /// CAD part DTO exchanged with document-capable plugins.
+    record part-dto {
+        id: string,
+        name: string,
+        layer: u32,
+        contours: list<contour-dto>,
+    }
+
+    /// Order-book row submitted through `host-shop.submit-orders`.
+    record order-row {
+        reference: string,
+        name: string,
+        material: string,
+        thickness-mm: f64,
+        quantity: u32,
+        file-name: option<string>,
+        note: option<string>,
+    }
+
+    /// Read-only snapshot of machine, arming, alarm, and job state.
+    /// Plugins never receive a raw controller handle or motion socket.
+    record machine-status-snapshot {
+        state: string,
+        armed: bool,
+        job-active: bool,
+        fault: option<string>,
+        alarms: list<string>,
+        position-x-mm: f64,
+        position-y-mm: f64,
+        progress: f64,
+    }
+
+    /// Bounded HTTP response returned by `host-http.request`.
+    record http-response {
+        status: u16,
+        headers: list<tuple<string, string>>,
+        body: list<u8>,
+        final-url: string,
+    }
+
+    /// Structured host call error returned across capability-gated interfaces.
+    variant plugin-error {
+        /// Manifest permission or Service-mode authority grant is missing.
+        permission-denied(string),
+        /// Mutation refused because a job is running, paused, or at a breakpoint.
+        job-active-locked(string),
+        /// Caller passed invalid arguments, key prefix, URL, or malformed JSON.
+        invalid-input(string),
+        /// Host blocked by HTTPS-only rule, allowlist, or cross-host redirect policy.
+        network-blocked(string),
+        /// Host throttled the call because a rate or quota limit was exceeded.
+        rate-limited(string),
+        /// Unexpected host-side failure.
+        internal(string),
+    }
+
+    /// Metadata for a command registered by the plugin (must stay outside
+    /// reserved core namespaces `run.*`, `shell.*`, `workspace.*`).
+    record command-metadata {
+        id: string,
+        label: string,
+        min-mode: string,
+        checkable: bool,
+        workspace: option<string>,
+    }
+
+    /// Metadata for a workspace tab contributed by the plugin.
+    record workspace-metadata {
+        id: string,
+        title: string,
+        icon: option<string>,
+        order: u32,
+        min-mode: string,
+        slot: option<string>,
+        description: option<string>,
+    }
+
+    /// Static description returned by guest export `describe()`.
+    record plugin-metadata {
+        id: string,
+        name: string,
+        version: string,
+        api-version: string,
+        summary: string,
+        commands: list<command-metadata>,
+        workspaces: list<workspace-metadata>,
+    }
+
+    /// Responsive column hiding priority for declarative virtual tables.
+    enum ui-column-priority {
+        primary,
+        secondary,
+        compact,
+    }
+
+    /// Column definition in a declarative virtual table.
+    record ui-table-column {
+        id: string,
+        label: string,
+        priority: ui-column-priority,
+        width-px: option<u32>,
+    }
+
+    /// Row payload for a declarative virtual table.
+    record ui-table-row {
+        id: string,
+        cells: list<string>,
+        selected: bool,
+    }
+
+    /// Declarative virtualized table widget.
+    record ui-table-spec {
+        id: string,
+        columns: list<ui-table-column>,
+        rows: list<ui-table-row>,
+        total-rows: u32,
+        empty-text: option<string>,
+    }
+
+    /// Supported input field kinds for declarative forms.
+    variant ui-field-kind {
+        text(string),
+        multiline(string),
+        number(f64),
+        toggle(bool),
+        choice(list<string>),
+        secret(string),
+    }
+
+    /// One labeled form field in a declarative UI panel.
+    record ui-form-field {
+        id: string,
+        label: string,
+        kind: ui-field-kind,
+        value: string,
+        enabled: bool,
+    }
+
+    /// Button triggering `on-ui-event` on the plugin with its `id`.
+    record ui-action-button {
+        id: string,
+        label: string,
+        enabled: bool,
+        primary: bool,
+    }
+
+    /// Progress banner rendered above or inside a plugin workspace.
+    record ui-progress-banner {
+        message: string,
+        fraction: option<f32>,
+        cancellable: bool,
+    }
+
+    /// Severity level for status notifications.
+    enum ui-notification-level {
+        info,
+        warning,
+        err,
+    }
+
+    /// Transient notification sent to the host shell/status bar.
+    record ui-notification {
+        level: ui-notification-level,
+        message: string,
+    }
+
+    /// Composable declarative UI element (no raw widget pointers).
+    variant ui-element {
+        heading(string),
+        paragraph(string),
+        form-field(ui-form-field),
+        action-button(ui-action-button),
+        table(ui-table-spec),
+        progress(ui-progress-banner),
+        separator,
+    }
+
+    /// Full declarative workspace panel specification.
+    record ui-panel-spec {
+        title: string,
+        elements: list<ui-element>,
+    }
+}
+
+/// Configuration access scoped to read-copies and `plugin.<id>.*` writes.
+///
+/// Any attempt to write outside `plugin.<id>.*` (including `plugins.allowlist`,
+/// `plugins.authority`, `plugins.accepted`, `plugins.network`, `safety.*`, or
+/// another plugin's namespace) MUST return `permission-denied` and be audited.
+interface host-config {
+    use types.{plugin-error};
+
+    /// Read a copy of any configuration setting as JSON text.
+    get-setting: func(key: string) -> result<string, plugin-error>;
+
+    /// Write a JSON value under the plugin's own `plugin.<id>.*` prefix only.
+    set-plugin-setting: func(key: string, json-val: string) -> result<_, plugin-error>;
+}
+
+/// Credential storage namespaced to `plugin.<id>.<name>` (requires `permissions.secrets`).
+interface host-secrets {
+    use types.{plugin-error};
+
+    /// Fetch a namespaced secret if stored; never logged by the host.
+    get-secret: func(name: string) -> result<option<string>, plugin-error>;
+
+    /// Store a namespaced secret (empty string deletes it).
+    set-secret: func(name: string, value: string) -> result<_, plugin-error>;
+}
+
+/// Capability-gated HTTP client (requires `permissions.network`).
+///
+/// Host enforces:
+/// - HTTPS only (plain HTTP permitted solely for `localhost`, `127.0.0.1`, `::1`);
+/// - URL credentials forbidden;
+/// - Host allowlist (`permissions.network` + granted hosts) checked on every
+///   request and redirect hop (max 5 redirects);
+/// - `Authorization` and `Cookie` stripped on cross-host redirects;
+/// - Response body size cap, retry budget, and never callable on motion threads.
+interface host-http {
+    use types.{http-response, plugin-error};
+
+    /// Execute an HTTP request against an allowlisted host.
+    request: func(
+        method: string,
+        url: string,
+        headers: list<tuple<string, string>>,
+        body: option<list<u8>>,
+    ) -> result<http-response, plugin-error>;
+}
+
+/// Document inspection and transactional editing (requires `permissions.document`).
+interface host-document {
+    use types.{plugin-error};
+
+    /// Read the active document serialized as JSON.
+    get-document-json: func() -> result<string, plugin-error>;
+
+    /// Replace/apply parts in one undoable transaction.
+    /// MUST return `job-active-locked` while `job_active()` is true.
+    apply-parts-json: func(label: string, parts-json: string) -> result<_, plugin-error>;
+}
+
+/// Shop-floor workflows: orders (`permissions.orders`), intake (`permissions.queue`),
+/// and read-only technology database lookup.
+interface host-shop {
+    use types.{order-row, plugin-error};
+
+    /// Submit rows to the order book (requires `permissions.orders`). Returns rows added.
+    submit-orders: func(rows: list<order-row>) -> result<u32, plugin-error>;
+
+    /// Drop a drawing into the operator-approval intake inbox (requires `permissions.queue`).
+    /// Never queues directly for execution and never starts the machine.
+    enqueue-intake: func(name: string, file-bytes: list<u8>) -> result<string, plugin-error>;
+
+    /// Look up cutting technology parameters as JSON for a material and thickness.
+    lookup-technology: func(material: string, thickness-mm: f64) -> result<option<string>, plugin-error>;
+}
+
+/// Machine status and audited privileged actions.
+///
+/// `request-privileged-action` requires BOTH `permissions.machine = true` in
+/// `mlaser-plugin.toml` AND an active Service-mode `plugins.authority` grant.
+interface host-machine {
+    use types.{machine-status-snapshot, plugin-error};
+
+    /// Read the latest machine status snapshot (always safe, read-only).
+    get-status: func() -> machine-status-snapshot;
+
+    /// Request a privileged action (e.g., arm, fault reset, operator action,
+    /// heartbeat hold, safety config change). Always audited as `plugin:<id>`.
+    request-privileged-action: func(action: string, payload-json: string) -> result<string, plugin-error>;
+}
+
+/// Declarative UI host allowing sandboxed Wasm plugins to render workspace tabs
+/// (`ctx.add_workspace`) without raw UI pointers or toolkit coupling.
+interface host-ui {
+    use types.{plugin-error, ui-notification, ui-panel-spec, ui-progress-banner};
+
+    /// Push a declarative panel layout to the specified workspace tab.
+    render-panel: func(workspace-id: string, spec: ui-panel-spec) -> result<_, plugin-error>;
+
+    /// Emit a shell/status-bar notification message.
+    notify: func(notification: ui-notification) -> result<_, plugin-error>;
+
+    /// Show, update, or clear a workspace progress banner.
+    set-progress: func(workspace-id: string, banner: option<ui-progress-banner>) -> result<_, plugin-error>;
+}
+
+/// World implemented by every mlaser Plugin API v3 WebAssembly component.
+world mlaser-plugin {
+    import types;
+    import host-config;
+    import host-secrets;
+    import host-http;
+    import host-document;
+    import host-shop;
+    import host-machine;
+    import host-ui;
+
+    use types.{plugin-metadata};
+
+    /// Return static metadata describing commands, workspaces, and version info.
+    export describe: func() -> plugin-metadata;
+
+    /// Called once after the component is instantiated and allowlist checks pass.
+    export on-activate: func() -> result<_, string>;
+
+    /// Execute a registered command with JSON-encoded arguments.
+    export invoke-command: func(cmd-id: string, args-json: string) -> result<string, string>;
+
+    /// Produce an initial or updated workspace representation (JSON panel spec).
+    export render-workspace: func(workspace-id: string, state-json: string) -> result<string, string>;
+
+    /// Handle a declarative UI event originating from the plugin's workspace tab.
+    export on-ui-event: func(workspace-id: string, event-json: string) -> result<string, string>;
+}

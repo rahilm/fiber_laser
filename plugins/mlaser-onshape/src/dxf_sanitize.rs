@@ -1,12 +1,11 @@
-//! Clean DXF & `Part` sanitizer removing extraneous drafting features:
+//! Standalone clean DXF & `PartDto` sanitizer (zero-WASI safe) removing:
 //! non-cut entities (`POINT`, `TEXT`, `MTEXT`, `DIMENSION`, `LEADER`, `HATCH`, `VIEWPORT`, ...),
 //! non-cut layers (`DEFPOINTS`, `CENTER*`, `BEND*`, `HIDDEN*`, `CONSTRUCTION*`, `SKETCH*`, ...),
 //! non-cut linetypes (`CENTER*`, `DASHED*`, `HIDDEN*`, `PHANTOM*`, `DOT*`, ... including BYLAYER),
 //! and geometric `+` crosshair / 4-tick circle center marks even when placed on layer `"0"`.
 
 use crate::OnshapeError;
-use crate::dxf_out::DxfOutError;
-use mlaser_model::{Part, Segment};
+use crate::dto::{PartDto, SegmentDto};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -43,7 +42,6 @@ type Pair = (i32, String);
 struct RawEntity {
     entity_type: String,
     pairs: Vec<Pair>,
-    // For POLYLINE..SEQEND blocks, keep child entities bundled together.
     children: Vec<Vec<Pair>>,
 }
 
@@ -71,7 +69,7 @@ impl RawEntity {
     }
 }
 
-fn parse_pairs(input: &str) -> Result<Vec<Pair>, DxfOutError> {
+fn parse_pairs(input: &str) -> Result<Vec<Pair>, crate::dxf_out::DxfOutError> {
     let lines: Vec<&str> = input.lines().collect();
     let mut pairs = Vec::with_capacity(lines.len() / 2);
     let mut i = 0;
@@ -81,14 +79,16 @@ fn parse_pairs(input: &str) -> Result<Vec<Pair>, DxfOutError> {
         if code_s.is_empty() && i + 2 >= lines.len() {
             break;
         }
-        let code = code_s
-            .parse::<i32>()
-            .map_err(|e| DxfOutError::InvalidDxf(format!("invalid group code '{code_s}': {e}")))?;
+        let code = code_s.parse::<i32>().map_err(|e| {
+            crate::dxf_out::DxfOutError::InvalidDxf(format!("invalid group code '{code_s}': {e}"))
+        })?;
         pairs.push((code, val.to_string()));
         i += 2;
     }
     if pairs.is_empty() {
-        return Err(DxfOutError::InvalidDxf("empty DXF input".into()));
+        return Err(crate::dxf_out::DxfOutError::InvalidDxf(
+            "empty DXF input".into(),
+        ));
     }
     Ok(pairs)
 }
@@ -114,7 +114,6 @@ fn is_non_cut_entity(etype_upper: &str) -> bool {
             | "TRACE"
             | "IMAGE"
             | "INSERT"
-            | "ELLIPSE_DIM"
     )
 }
 
@@ -266,7 +265,6 @@ fn is_dangling(line: &LineInfo, incidence: &BTreeMap<(i64, i64), usize>) -> bool
         }
         total
     };
-    // Only its own endpoint is present at both ends (no connected contour neighbor).
     count_near(qa) <= 1 && count_near(qb) <= 1
 }
 
@@ -309,8 +307,7 @@ fn detect_center_marks(
         }
     }
 
-    // 2. 4-tick radial circle/arc center marks (dangling radial lines aimed through a circle center
-    //    with at least one perpendicular partner aimed through the same center).
+    // 2. 4-tick radial circle/arc center marks aimed through a circle center.
     for &(c, r) in circles {
         let line_tol = (0.1_f64).max(0.05 * r);
         let reach = (r * 3.5).max(10.0);
@@ -402,7 +399,6 @@ pub fn sanitize_dxf_str(input: &str) -> Result<(String, DxfSanitizeReport), Onsh
             out.push_str("  0\nSECTION\n  2\nENTITIES\n");
             i += 2;
 
-            // Parse all entities in ENTITIES section
             let mut raw_entities: Vec<RawEntity> = Vec::new();
             while i < pairs.len() {
                 if pairs[i].0 == 0 && pairs[i].1.trim().eq_ignore_ascii_case("ENDSEC") {
@@ -454,7 +450,6 @@ pub fn sanitize_dxf_str(input: &str) -> Result<(String, DxfSanitizeReport), Onsh
                 });
             }
 
-            // First pass: entity type, layer, linetype, degenerate filter.
             let mut candidates: Vec<RawEntity> = Vec::with_capacity(raw_entities.len());
             for ent in raw_entities {
                 if is_non_cut_entity(&ent.entity_type) {
@@ -514,7 +509,6 @@ pub fn sanitize_dxf_str(input: &str) -> Result<(String, DxfSanitizeReport), Onsh
                 candidates.push(ent);
             }
 
-            // Second pass: geometric center-mark `+` / 4-tick detection on remaining cut entities.
             let mut lines = Vec::new();
             let mut circles = Vec::new();
             let mut incidence: BTreeMap<(i64, i64), usize> = BTreeMap::new();
@@ -614,9 +608,9 @@ pub fn sanitize_dxf_str(input: &str) -> Result<(String, DxfSanitizeReport), Onsh
     Ok((out, report))
 }
 
-/// Sanitize an `mlaser_model::Part`, stripping degenerate zero-length segments, empty contours,
+/// Sanitize a standalone [`PartDto`], stripping degenerate segments, empty contours,
 /// and isolated geometric `+` / 4-tick center-mark line contours.
-pub fn sanitize_model_part(part: &Part) -> (Part, DxfSanitizeReport) {
+pub fn sanitize_part_dto(part: &PartDto) -> (PartDto, DxfSanitizeReport) {
     let mut report = DxfSanitizeReport::default();
     let mut clean_contours = Vec::with_capacity(part.contours.len());
     let mut lines = Vec::new();
@@ -641,7 +635,7 @@ pub fn sanitize_model_part(part: &Part) -> (Part, DxfSanitizeReport) {
         let idx = clean_contours.len();
         if cc.segments.len() == 1 {
             match cc.segments[0] {
-                Segment::Line(l) => {
+                SegmentDto::Line(l) => {
                     let a = [l.start.x, l.start.y];
                     let b = [l.end.x, l.end.y];
                     add_incidence(&mut incidence, a);
@@ -650,7 +644,7 @@ pub fn sanitize_model_part(part: &Part) -> (Part, DxfSanitizeReport) {
                         lines.push(li);
                     }
                 }
-                Segment::Arc(a) => {
+                SegmentDto::Arc(a) => {
                     circles.push(([a.center.x, a.center.y], a.radius()));
                     if !cc.closed {
                         add_incidence(&mut incidence, [a.start.x, a.start.y]);
@@ -686,11 +680,10 @@ pub fn sanitize_model_part(part: &Part) -> (Part, DxfSanitizeReport) {
     (out, report)
 }
 
-/// Parse an ASCII DXF string via the `dxf` crate to confirm structural validity,
-/// returning the parsed entity count.
-pub fn validate_dxf_loads(dxf_str: &str) -> Result<usize, DxfOutError> {
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub fn validate_dxf_loads(dxf_str: &str) -> Result<usize, crate::dxf_out::DxfOutError> {
     let mut cursor = std::io::Cursor::new(dxf_str.as_bytes());
-    let drawing =
-        dxf::Drawing::load(&mut cursor).map_err(|e| DxfOutError::InvalidDxf(e.to_string()))?;
+    let drawing = dxf::Drawing::load(&mut cursor)
+        .map_err(|e| crate::dxf_out::DxfOutError::InvalidDxf(e.to_string()))?;
     Ok(drawing.entities().count())
 }

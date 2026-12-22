@@ -1,12 +1,14 @@
-//! Native OS Gamepad MPG Pendant Plugin for `mlaser`.
+//! Standalone Native OS Gamepad MPG Pendant Add-on for `mlaser`.
 //!
-//! 100% pure Rust (zero C++). Integrates native OS gamepad drivers (`gilrs` with
-//! Windows WGI/XInput, Linux evdev/udev, macOS IOKit HID, plus Windows WinMM/DirectInput
-//! fallback) with an industrial MPG pendant safety state machine behind a compile-time
-//! zero-emission [`GamepadControlSink`] boundary.
+//! 100% pure Rust (zero C++), zero path dependencies on core `mlaser-*` crates.
+//! Integrates native OS gamepad drivers (`gilrs` with Windows XInput, Linux evdev/udev,
+//! macOS IOKit HID, plus Windows WinMM/DirectInput fallback) with an industrial MPG pendant
+//! safety state machine behind a compile-time zero-emission [`GamepadControlSink`] boundary
+//! and the `native-ipc` stdio JSONL protocol (`mlaser-gamepad-addon`).
 
 pub mod backend;
 pub mod config;
+pub mod ipc_addon;
 pub mod mapping;
 pub mod runner;
 pub mod safety_mpg;
@@ -21,14 +23,18 @@ pub use config::{
     ButtonMapping, ButtonMask, ControllerPreset, DriverPreference, GamepadButton, GamepadMpgConfig,
     JogAxisPolicy,
 };
+pub use ipc_addon::{
+    API_VERSION, CMD_ESTOP, IpcControlSink, IpcWriter, PLUGIN_ID, PLUGIN_NAME, PLUGIN_VERSION,
+    SETTING_CONFIG_KEY, WORKSPACE_ID, build_gamepad_panel, describe_metadata, run_stdio_addon,
+};
 pub use mapping::{
     MpgAxis, MpgJogMode, ResolvedAnalog, apply_expo_curve, axis_inverted, button_label,
     resolve_analog_axis,
 };
 pub use runner::{GamepadHudSnapshot, GamepadPendantService};
 pub use safety_mpg::{
-    ActiveJogState, GamepadControlSink, GamepadMachineSnapshot, MachineApiControlSink, MpgCommand,
-    MpgInterlockState, MpgSafetyEngine, MpgStepOutput, NeutralLatchReason, RumblePulse,
+    ActiveJogState, GamepadControlSink, GamepadMachineSnapshot, MpgCommand, MpgInterlockState,
+    MpgSafetyEngine, MpgStepOutput, NeutralLatchReason, RumblePulse,
 };
 #[cfg(windows)]
 pub use winmm_dinput::WinMmDirectInputBackend;

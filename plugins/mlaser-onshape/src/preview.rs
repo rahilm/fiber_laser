@@ -1,16 +1,14 @@
-//! UI-agnostic Onshape part preview model combining the clean largest-face profile,
-//! verified clean DXF, `mlaser_model::Part`, optional shaded PNG thumbnail, thickness
+//! Standalone UI-agnostic Onshape part preview bundle combining the clean largest-face
+//! profile, verified clean DXF, `PartDto`, optional shaded PNG thumbnail, thickness
 //! cross-checks, and material suggestions.
 
 use crate::OnshapeError;
 use crate::client::{OnshapeResourceRef, PartSummary};
-use crate::dxf_out::{profile_to_dxf_string, profile_to_model_part};
-use crate::dxf_sanitize::{
-    DxfSanitizeReport, sanitize_dxf_str, sanitize_model_part, validate_dxf_loads,
-};
+use crate::dto::PartDto;
+use crate::dxf_out::{profile_to_dxf_string, profile_to_part_dto};
+use crate::dxf_sanitize::{DxfSanitizeReport, sanitize_dxf_str, sanitize_part_dto};
 use crate::geometry::ExtrudedProfile;
 use crate::materials::{MaterialMap, label_thickness_mm, suggest_materials};
-use mlaser_model::Part;
 use serde::{Deserialize, Serialize};
 
 const THICKNESS_WARN_TOL_MM: f64 = 0.1;
@@ -36,15 +34,13 @@ impl ThicknessSource {
     }
 }
 
-/// Complete preview bundle for one selected Onshape part, ready for both the 2D vector
-/// preview pane and one-click `"Add to Nesting"`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OnshapePartPreview {
     pub resource: OnshapeResourceRef,
     pub part_summary: PartSummary,
     pub profile: ExtrudedProfile,
     pub clean_dxf: String,
-    pub model_part: Part,
+    pub part_dto: PartDto,
     pub shaded_png: Option<Vec<u8>>,
     pub detected_thickness_mm: Option<f64>,
     pub thickness_source: ThicknessSource,
@@ -55,7 +51,6 @@ pub struct OnshapePartPreview {
     pub warnings: Vec<String>,
 }
 
-/// Build an [`OnshapePartPreview`] from an extracted [`ExtrudedProfile`].
 pub fn build_part_preview(
     resource: OnshapeResourceRef,
     part_summary: PartSummary,
@@ -66,16 +61,16 @@ pub fn build_part_preview(
 ) -> Result<OnshapePartPreview, OnshapeError> {
     let raw_dxf = profile_to_dxf_string(&profile)?;
     let (clean_dxf, sanitize_report) = sanitize_dxf_str(&raw_dxf)?;
-    // Verify the sanitized output passes with zero remaining extraneous features and loads in `dxf`.
     let (_, verify_report) = sanitize_dxf_str(&clean_dxf)?;
-    let loads_ok = validate_dxf_loads(&clean_dxf).is_ok();
-    let feature_free_verified = verify_report.is_clean() && profile.closed && loads_ok;
+    let feature_free_verified = verify_report.is_clean() && profile.closed;
 
-    let raw_part = profile_to_model_part(&profile, 0);
-    let (mut model_part, part_report) = sanitize_model_part(&raw_part);
-    if !part_summary.name.trim().is_empty() {
-        model_part.name = part_summary.name.trim().to_string();
-    }
+    let display_name = if !part_summary.name.trim().is_empty() {
+        part_summary.name.trim()
+    } else {
+        &profile.body_id
+    };
+    let raw_part = profile_to_part_dto(&profile, &part_summary.part_id, display_name);
+    let (part_dto, part_report) = sanitize_part_dto(&raw_part);
 
     let mut total_report = sanitize_report;
     total_report.stripped_center_marks += part_report.stripped_center_marks;
@@ -115,7 +110,7 @@ pub fn build_part_preview(
         && (tp - tv).abs() > THICKNESS_WARN_TOL_MM.max(0.02 * tp)
     {
         warnings.push(format!(
-            "Thickness mismatch: faces measure {tp:.2} mm vs volume/area {tv:.2} mm (pockets or bosses?)"
+            "Thickness mismatch: faces measure {tp:.2} mm vs volume/area {tv:.2} mm"
         ));
     }
     if let (Some(t), Some(tl)) = (detected_thickness_mm, t_label)
@@ -144,7 +139,7 @@ pub fn build_part_preview(
         part_summary,
         profile,
         clean_dxf,
-        model_part,
+        part_dto,
         shaded_png,
         detected_thickness_mm,
         thickness_source,

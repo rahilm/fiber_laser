@@ -423,12 +423,6 @@ impl ImportReviewDialog {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PluginManagerAction {
-    OpenOnshape,
-    OpenGamepad,
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct PluginManagerDialog {
     pub open: bool,
@@ -436,63 +430,16 @@ pub struct PluginManagerDialog {
 }
 
 impl PluginManagerDialog {
-    pub fn show(&mut self, ctx: &egui::Context) -> Option<PluginManagerAction> {
-        self.show_with_status(ctx, "Disconnected", "No controller")
-    }
-
-    pub fn show_with_status(
-        &mut self,
-        ctx: &egui::Context,
-        onshape_status: &str,
-        gamepad_status: &str,
-    ) -> Option<PluginManagerAction> {
+    pub fn show(&mut self, ctx: &egui::Context) {
         if !self.open {
-            return None;
+            return;
         }
-        let mut action = None;
-        egui::Window::new("Plugin Manager (Native & Wasmtime 52.0 Sandbox)")
+        egui::Window::new("Plugin Manager")
             .collapsible(false)
-            .default_size(vec2(540.0, 360.0))
+            .default_size(vec2(480.0, 280.0))
             .show(ctx, |ui| {
-                ui.strong("Built-in native plugins:");
-                egui::Grid::new("native_plugins_grid")
-                    .num_columns(3)
-                    .striped(true)
-                    .spacing(vec2(12.0, 6.0))
-                    .show(ui, |ui| {
-                        ui.label(RichText::new("mlaser-plugin-onshape").monospace());
-                        ui.label(RichText::new(onshape_status).small().weak());
-                        if ui.button("Open Onshape…").clicked() {
-                            action = Some(PluginManagerAction::OpenOnshape);
-                            self.open = false;
-                        }
-                        ui.end_row();
-
-                        ui.label(RichText::new("mlaser-plugin-gamepad").monospace());
-                        ui.label(RichText::new(gamepad_status).small().weak());
-                        if ui.button("Configure MPG Pendant…").clicked() {
-                            action = Some(PluginManagerAction::OpenGamepad);
-                            self.open = false;
-                        }
-                        ui.end_row();
-                    });
-
-                ui.add_space(8.0);
-                ui.separator();
-                ui.strong("Wasmtime 52.0 sandboxed plugins:");
                 if self.installed_ids.is_empty() {
-                    for id in [
-                        "ext_automation",
-                        "ext_diag",
-                        "ext_notify",
-                        "ext_process",
-                        "orders",
-                    ] {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(id).monospace());
-                            ui.label(RichText::new("sandboxed").small().weak());
-                        });
-                    }
+                    ui.label("No add-ons installed.");
                 } else {
                     for id in &self.installed_ids {
                         ui.label(RichText::new(id).monospace());
@@ -503,7 +450,6 @@ impl PluginManagerDialog {
                     self.open = false;
                 }
             });
-        action
     }
 }
 
@@ -531,7 +477,7 @@ const HELP_TOPICS: [(&str, &str); 5] = [
     ),
     (
         "Workspaces",
-        "# Workspaces\n- Ctrl+1 Design: CAD/CAM canvas, 13 draw tools, 7 craft picks.\n- Ctrl+2 Process: 164-parameter GP.* recipe editor & costing.\n- Ctrl+3 Nest: Sheet nesting, orders, Onshape import & plugin tabs.\n- Ctrl+4 Run: Exclusive touch-first cutting cockpit.\n- Ctrl+5 Report: KPI tiles, 30-day chart, CSV & A4 PDF export.\n- Ctrl+6 Machine: Connection, JogPad, 6 wizards, monitors, hardware settings.",
+        "# Workspaces\n- Ctrl+1 Design: CAD/CAM canvas, 13 draw tools, 7 craft picks.\n- Ctrl+2 Process: 164-parameter GP.* recipe editor & costing.\n- Ctrl+3 Nest: Sheet nesting, orders & downloadable add-on tabs.\n- Ctrl+4 Run: Exclusive touch-first cutting cockpit.\n- Ctrl+5 Report: KPI tiles, 30-day chart, CSV & A4 PDF export.\n- Ctrl+6 Machine: Connection, JogPad, 6 wizards, monitors, hardware settings.",
     ),
     (
         "Shortcuts",
@@ -638,10 +584,11 @@ pub enum ActiveModal {
     Bitmap,
     ImportReview,
     PluginManager,
+    PluginWorkspace {
+        plugin_id: String,
+        workspace_id: String,
+    },
     Help,
-    OnshapeLogin,
-    OnshapeBrowser,
-    GamepadPendant,
 }
 
 #[derive(Debug, Clone)]

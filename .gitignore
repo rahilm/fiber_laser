@@ -1,5 +1,6 @@
 /target/
 /sdk/**/target/
+/plugins/**/target/
 /parity-out/
 *.profraw
 *.pdb

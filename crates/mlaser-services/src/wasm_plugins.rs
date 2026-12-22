@@ -11,16 +11,20 @@
 //!   mutation locks, and dual manifest + Service-mode `plugins.authority` checks for
 //!   privileged machine actions.
 
+use crate::plugin_ui::PartJsonDto;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use indexmap::IndexMap;
+use mlaser_model::Part;
+use mlaser_notify::secrets::SecretStore;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::io::Read;
+use std::io::{Cursor, Read, Write as _};
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tempfile::NamedTempFile;
 use thiserror::Error;
 use ureq::tls::{TlsConfig, TlsProvider};
 use wasmtime::component::{Component, HasSelf, Linker};
@@ -68,6 +72,14 @@ pub enum PluginError {
     Io(#[from] std::io::Error),
 }
 
+fn default_runtime() -> String {
+    "wasm".to_string()
+}
+
+fn default_platform() -> String {
+    "any".to_string()
+}
+
 /// Capability set declared by `[permissions]` in `mlaser-plugin.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Permissions {
@@ -85,6 +97,8 @@ pub struct Permissions {
     pub machine: bool,
     #[serde(default)]
     pub secrets: bool,
+    #[serde(default)]
+    pub pendant: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,6 +107,10 @@ pub struct PluginManifest {
     pub name: String,
     pub version: String,
     pub entry: String,
+    #[serde(default = "default_runtime")]
+    pub runtime: String,
+    #[serde(default = "default_platform")]
+    pub platform: String,
     pub api: String,
     pub mlaser: String,
     #[serde(default)]
@@ -101,6 +119,50 @@ pub struct PluginManifest {
     pub min_mode: String,
     #[serde(default)]
     pub permissions: Permissions,
+}
+
+/// Order row submitted by a plugin via `host-shop.submit-orders`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PluginOrderRow {
+    pub reference: String,
+    pub name: String,
+    pub material: String,
+    pub thickness_mm: f64,
+    pub quantity: u32,
+    pub file_name: Option<String>,
+    pub note: Option<String>,
+}
+
+/// Host-side side effects emitted by plugins and drained by the UI or CLI.
+#[derive(Debug, Clone)]
+pub enum PluginHostEffect {
+    ApplyDocumentParts {
+        plugin_id: String,
+        label: String,
+        parts: Vec<Part>,
+    },
+    AddNestPart {
+        plugin_id: String,
+        name: String,
+        parts: Vec<Part>,
+        quantity: usize,
+        allow_rotations: bool,
+    },
+    SubmitOrders {
+        plugin_id: String,
+        rows: Vec<PluginOrderRow>,
+    },
+    EnqueueIntake {
+        plugin_id: String,
+        id: String,
+        name: String,
+        file_bytes: Vec<u8>,
+    },
+    Notification {
+        plugin_id: String,
+        level: String,
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,23 +192,40 @@ pub struct PluginHostPolicy {
 }
 
 /// Per-instance host state passed into `wasmtime::Store<WasmHostState>`.
-#[derive(Debug, Clone, Default)]
+#[derive(Default)]
 pub struct WasmHostState {
     pub policy: PluginHostPolicy,
     pub config_values: IndexMap<String, Value>,
     pub secrets: IndexMap<String, String>,
+    pub secret_store: Option<Arc<SecretStore>>,
+    pub settings_file: Option<PathBuf>,
+    pub pending_effects: Vec<PluginHostEffect>,
     pub audit_log: Vec<PluginAuditEvent>,
     pub notifications: Vec<String>,
     pub rendered_panels: IndexMap<String, String>,
 }
 
-struct ParsedUrl {
-    scheme: String,
-    host: String,
-    has_credentials: bool,
+impl std::fmt::Debug for WasmHostState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WasmHostState")
+            .field("policy", &self.policy)
+            .field("config_keys", &self.config_values.len())
+            .field("secret_store_attached", &self.secret_store.is_some())
+            .field("settings_file", &self.settings_file)
+            .field("pending_effects", &self.pending_effects.len())
+            .field("audit_events", &self.audit_log.len())
+            .field("notifications", &self.notifications.len())
+            .finish()
+    }
 }
 
-fn parse_url_parts(url: &str) -> Result<ParsedUrl, PluginError> {
+pub(crate) struct ParsedUrl {
+    pub(crate) scheme: String,
+    pub(crate) host: String,
+    pub(crate) has_credentials: bool,
+}
+
+pub(crate) fn parse_url_parts(url: &str) -> Result<ParsedUrl, PluginError> {
     let trimmed = url.trim();
     let Some((scheme_raw, rest)) = trimmed.split_once("://") else {
         return Err(PluginError::NetworkBlocked(format!(
@@ -192,7 +271,7 @@ fn parse_url_parts(url: &str) -> Result<ParsedUrl, PluginError> {
     })
 }
 
-fn is_loopback_host(host: &str) -> bool {
+pub(crate) fn is_loopback_host(host: &str) -> bool {
     let normalized = host.trim_matches(['[', ']']).to_ascii_lowercase();
     if normalized == "localhost" || normalized == "127.0.0.1" || normalized == "::1" {
         return true;
@@ -202,7 +281,7 @@ fn is_loopback_host(host: &str) -> bool {
         .is_ok_and(|ip| ip.is_loopback())
 }
 
-fn resolve_redirect_url(base: &str, location: &str) -> String {
+pub(crate) fn resolve_redirect_url(base: &str, location: &str) -> String {
     let loc = location.trim();
     if loc.contains("://") {
         return loc.to_string();
@@ -226,7 +305,7 @@ fn resolve_redirect_url(base: &str, location: &str) -> String {
 }
 
 #[allow(deprecated)] // Workspace pins pure-C `ring` (no C++ `aws-lc-rs`) for rustls.
-fn build_http_agent() -> ureq::Agent {
+pub(crate) fn build_http_agent() -> ureq::Agent {
     let tls = TlsConfig::builder()
         .provider(TlsProvider::Rustls)
         .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
@@ -241,7 +320,7 @@ fn build_http_agent() -> ureq::Agent {
         .new_agent()
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
@@ -251,13 +330,75 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn hex_decode(text: &str) -> Result<Vec<u8>, PluginError> {
+    let s = text.trim();
+    if !s.len().is_multiple_of(2) {
+        return Err(PluginError::InvalidInput(format!(
+            "hex string has odd length ({})",
+            s.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    for pair in s.as_bytes().chunks_exact(2) {
+        let hi = (pair[0] as char)
+            .to_digit(16)
+            .ok_or_else(|| PluginError::InvalidInput("invalid hex character".to_string()))?
+            as u8;
+        let lo = (pair[1] as char)
+            .to_digit(16)
+            .ok_or_else(|| PluginError::InvalidInput("invalid hex character".to_string()))?
+            as u8;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     hex_encode(&hasher.finalize())
 }
 
-fn is_valid_plugin_id(id: &str) -> bool {
+/// Parse an Ed25519 verifying key from a 64-character hex string.
+pub fn parse_verifying_key_hex(text: &str) -> Result<VerifyingKey, PluginError> {
+    let raw = hex_decode(text)?;
+    let arr: [u8; 32] = raw
+        .try_into()
+        .map_err(|_| PluginError::Signature("Ed25519 public key must be 32 bytes".to_string()))?;
+    VerifyingKey::from_bytes(&arr)
+        .map_err(|e| PluginError::Signature(format!("invalid Ed25519 public key: {e}")))
+}
+
+/// Load an Ed25519 verifying key from a file containing either 32 raw bytes or 64-char hex.
+pub fn load_verifying_key_file(path: &Path) -> Result<VerifyingKey, PluginError> {
+    let raw = std::fs::read(path)?;
+    let arr: [u8; 32] = if raw.len() == 32 {
+        let mut buf = [0u8; 32];
+        buf.copy_from_slice(&raw);
+        buf
+    } else {
+        let text = std::str::from_utf8(&raw).map_err(|_| {
+            PluginError::Signature(format!(
+                "key file {} is neither 32 raw bytes nor UTF-8 hex",
+                path.display()
+            ))
+        })?;
+        return parse_verifying_key_hex(text);
+    };
+    VerifyingKey::from_bytes(&arr)
+        .map_err(|e| PluginError::Signature(format!("invalid Ed25519 public key: {e}")))
+}
+
+pub(crate) fn is_safe_relative_path(name: &str) -> bool {
+    if name.is_empty() || name.starts_with('/') || name.starts_with('\\') || name.contains('\\') {
+        return false;
+    }
+    !name
+        .split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+}
+
+pub(crate) fn is_valid_plugin_id(id: &str) -> bool {
     let bytes = id.as_bytes();
     if bytes.len() < 2 || bytes.len() > 32 {
         return false;
@@ -270,21 +411,60 @@ fn is_valid_plugin_id(id: &str) -> bool {
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_')
 }
 
-fn is_safe_relative_path(name: &str) -> bool {
-    if name.is_empty() || name.starts_with('/') || name.starts_with('\\') || name.contains('\\') {
-        return false;
-    }
-    !name
-        .split('/')
-        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
-}
-
 impl WasmHostState {
     pub fn new(policy: PluginHostPolicy) -> Self {
         Self {
             policy,
             ..Default::default()
         }
+    }
+
+    pub fn drain_effects(&mut self) -> Vec<PluginHostEffect> {
+        std::mem::take(&mut self.pending_effects)
+    }
+
+    /// Hydrate `plugin.<id>.*` keys from `self.settings_file` if configured and present.
+    pub fn load_settings_file(&mut self) {
+        let Some(path) = self.settings_file.as_ref() else {
+            return;
+        };
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return;
+        };
+        let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&text) else {
+            return;
+        };
+        let prefix = format!("plugin.{}.", self.policy.plugin_id);
+        for (k, v) in map {
+            if k.starts_with(&prefix) {
+                self.config_values.insert(k, v);
+            }
+        }
+    }
+
+    fn persist_settings_file(&self) -> Result<(), PluginError> {
+        let Some(path) = self.settings_file.as_ref() else {
+            return Ok(());
+        };
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        let prefix = format!("plugin.{}.", self.policy.plugin_id);
+        let mut obj = serde_json::Map::new();
+        for (k, v) in &self.config_values {
+            if k.starts_with(&prefix) {
+                obj.insert(k.clone(), v.clone());
+            }
+        }
+        let bytes = serde_json::to_vec_pretty(&Value::Object(obj))
+            .map_err(|e| PluginError::Runtime(format!("settings serialization failed: {e}")))?;
+        let mut tmp = NamedTempFile::new_in(parent)?;
+        tmp.write_all(&bytes)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(path).map_err(|e| PluginError::Io(e.error))?;
+        Ok(())
     }
 
     fn audit(&mut self, interface: &str, action: &str, allowed: bool, detail: impl Into<String>) {
@@ -325,6 +505,15 @@ impl WasmHostState {
             PluginError::InvalidInput(format!("invalid JSON value: {e}"))
         })?;
         self.config_values.insert(key.to_string(), parsed);
+        if let Err(err) = self.persist_settings_file() {
+            self.audit(
+                "host-config",
+                "set-plugin-setting",
+                false,
+                format!("failed persisting key '{key}': {err}"),
+            );
+            return Err(err);
+        }
         self.audit(
             "host-config",
             "set-plugin-setting",
@@ -348,7 +537,12 @@ impl WasmHostState {
             ));
         }
         let full_key = format!("plugin.{}.{name}", self.policy.plugin_id);
-        let val = self.secrets.get(&full_key).cloned();
+        let val = if let Some(store) = &self.secret_store {
+            let v = store.get(&full_key);
+            if v.is_empty() { None } else { Some(v) }
+        } else {
+            self.secrets.get(&full_key).cloned()
+        };
         self.audit(
             "host-secrets",
             "get-secret",
@@ -377,6 +571,11 @@ impl WasmHostState {
             )));
         }
         let full_key = format!("plugin.{}.{name}", self.policy.plugin_id);
+        if let Some(store) = &self.secret_store {
+            store
+                .set(&full_key, value)
+                .map_err(|e| PluginError::Runtime(format!("secret store error: {e}")))?;
+        }
         if value.is_empty() {
             self.secrets.shift_remove(&full_key);
             self.audit(
@@ -441,18 +640,23 @@ impl WasmHostState {
             .granted_hosts
             .iter()
             .any(|p| host_matches(&parsed.host, p));
-        if !manifest_ok || !grant_ok {
+        let extra_exact_grant = self
+            .policy
+            .granted_hosts
+            .iter()
+            .any(|p| !p.starts_with("*.") && p.eq_ignore_ascii_case(&parsed.host));
+        if !((manifest_ok && grant_ok) || extra_exact_grant) {
             self.audit(
                 "host-http",
                 "request",
                 false,
                 format!(
-                    "host '{}' not allowlisted (manifest_ok={manifest_ok}, grant_ok={grant_ok})",
+                    "host '{}' not allowlisted (manifest_ok={manifest_ok}, grant_ok={grant_ok}, extra_exact_grant={extra_exact_grant})",
                     parsed.host
                 ),
             );
             return Err(PluginError::NetworkBlocked(format!(
-                "host '{}' is not in both manifest permissions.network and granted_hosts",
+                "host '{}' is not in manifest permissions.network or exact granted_hosts",
                 parsed.host
             )));
         }
@@ -641,7 +845,7 @@ impl WasmHostState {
                 "document mutations are locked while a job is active".to_string(),
             ));
         }
-        let _: Value = serde_json::from_str(parts_json).map_err(|e| {
+        let parsed: Value = serde_json::from_str(parts_json).map_err(|e| {
             self.audit(
                 "host-document",
                 "apply-parts-json",
@@ -650,6 +854,104 @@ impl WasmHostState {
             );
             PluginError::InvalidInput(format!("invalid parts JSON: {e}"))
         })?;
+        let effect = match parsed {
+            Value::Array(_) => {
+                let dtos: Vec<PartJsonDto> = serde_json::from_value(parsed).map_err(|e| {
+                    self.audit(
+                        "host-document",
+                        "apply-parts-json",
+                        false,
+                        format!("invalid parts DTO array: {e}"),
+                    );
+                    PluginError::InvalidInput(format!("invalid parts DTO array: {e}"))
+                })?;
+                let parts = dtos.iter().map(PartJsonDto::to_model).collect();
+                PluginHostEffect::ApplyDocumentParts {
+                    plugin_id: self.policy.plugin_id.clone(),
+                    label: label.to_string(),
+                    parts,
+                }
+            }
+            Value::Object(ref obj) => {
+                let target = obj
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .unwrap_or("document");
+                let raw_parts = obj.get("parts").cloned().ok_or_else(|| {
+                    self.audit(
+                        "host-document",
+                        "apply-parts-json",
+                        false,
+                        "parts object missing 'parts' array",
+                    );
+                    PluginError::InvalidInput("parts object missing 'parts' array".to_string())
+                })?;
+                let dtos: Vec<PartJsonDto> = serde_json::from_value(raw_parts).map_err(|e| {
+                    self.audit(
+                        "host-document",
+                        "apply-parts-json",
+                        false,
+                        format!("invalid parts DTO list: {e}"),
+                    );
+                    PluginError::InvalidInput(format!("invalid parts DTO list: {e}"))
+                })?;
+                let parts = dtos.iter().map(PartJsonDto::to_model).collect();
+                match target {
+                    "nest" => {
+                        let name = obj
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(label)
+                            .to_string();
+                        let quantity = obj
+                            .get("quantity")
+                            .and_then(Value::as_u64)
+                            .map(|q| (q as usize).max(1))
+                            .unwrap_or(1);
+                        let allow_rotations = obj
+                            .get("allow_rotations")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true);
+                        PluginHostEffect::AddNestPart {
+                            plugin_id: self.policy.plugin_id.clone(),
+                            name,
+                            parts,
+                            quantity,
+                            allow_rotations,
+                        }
+                    }
+                    "document" => PluginHostEffect::ApplyDocumentParts {
+                        plugin_id: self.policy.plugin_id.clone(),
+                        label: label.to_string(),
+                        parts,
+                    },
+                    other => {
+                        self.audit(
+                            "host-document",
+                            "apply-parts-json",
+                            false,
+                            format!("unsupported target '{other}'"),
+                        );
+                        return Err(PluginError::InvalidInput(format!(
+                            "unsupported apply-parts-json target '{other}'"
+                        )));
+                    }
+                }
+            }
+            _ => {
+                self.audit(
+                    "host-document",
+                    "apply-parts-json",
+                    false,
+                    "parts JSON must be an array or object",
+                );
+                return Err(PluginError::InvalidInput(
+                    "parts JSON must be an array or object".to_string(),
+                ));
+            }
+        };
+        self.pending_effects.push(effect);
         self.audit(
             "host-document",
             "apply-parts-json",
@@ -726,6 +1028,14 @@ impl wit::mlaser::plugin::host_config::Host for WasmHostState {
         &mut self,
         key: String,
     ) -> Result<String, wit::mlaser::plugin::types::PluginError> {
+        if key == "__host.now_unix_secs" {
+            let secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            self.audit("host-config", "get-setting", true, format!("read '{key}'"));
+            return Ok(secs.to_string());
+        }
         let val = self.config_values.get(&key).cloned().unwrap_or(Value::Null);
         self.audit("host-config", "get-setting", true, format!("read '{key}'"));
         serde_json::to_string(&val)
@@ -817,6 +1127,22 @@ impl wit::mlaser::plugin::host_shop::Host for WasmHostState {
             ));
         }
         let n = rows.len() as u32;
+        let dto_rows = rows
+            .into_iter()
+            .map(|r| PluginOrderRow {
+                reference: r.reference,
+                name: r.name,
+                material: r.material,
+                thickness_mm: r.thickness_mm,
+                quantity: r.quantity,
+                file_name: r.file_name,
+                note: r.note,
+            })
+            .collect();
+        self.pending_effects.push(PluginHostEffect::SubmitOrders {
+            plugin_id: self.policy.plugin_id.clone(),
+            rows: dto_rows,
+        });
         self.audit(
             "host-shop",
             "submit-orders",
@@ -843,14 +1169,18 @@ impl wit::mlaser::plugin::host_shop::Host for WasmHostState {
             ));
         }
         let id = uuid::Uuid::new_v4().to_string();
+        let file_len = file_bytes.len();
+        self.pending_effects.push(PluginHostEffect::EnqueueIntake {
+            plugin_id: self.policy.plugin_id.clone(),
+            id: id.clone(),
+            name: name.clone(),
+            file_bytes,
+        });
         self.audit(
             "host-shop",
             "enqueue-intake",
             true,
-            format!(
-                "queued '{name}' ({} bytes) for operator approval as {id}",
-                file_bytes.len()
-            ),
+            format!("queued '{name}' ({file_len} bytes) for operator approval as {id}"),
         );
         Ok(id)
     }
@@ -919,7 +1249,17 @@ impl wit::mlaser::plugin::host_ui::Host for WasmHostState {
         &mut self,
         notification: wit::mlaser::plugin::types::UiNotification,
     ) -> Result<(), wit::mlaser::plugin::types::PluginError> {
+        let level = match notification.level {
+            wit::mlaser::plugin::types::UiNotificationLevel::Info => "info",
+            wit::mlaser::plugin::types::UiNotificationLevel::Warning => "warning",
+            wit::mlaser::plugin::types::UiNotificationLevel::Err => "error",
+        };
         self.notifications.push(notification.message.clone());
+        self.pending_effects.push(PluginHostEffect::Notification {
+            plugin_id: self.policy.plugin_id.clone(),
+            level: level.to_string(),
+            message: notification.message.clone(),
+        });
         self.audit("host-ui", "notify", true, notification.message);
         Ok(())
     }
@@ -1004,13 +1344,21 @@ impl WasmSandbox {
         })
     }
 
-    /// Instantiate a WIT `mlaser-plugin` WebAssembly component bytes inside a fresh
-    /// capability-gated store bound to `host_state`.
-    pub fn instantiate_component(
+    /// Instantiate a WIT `mlaser-plugin` WebAssembly component inside a live store
+    /// bound to `host_state`, validate reserved command prefixes, and return the store,
+    /// typed bindings, and initial `PluginMetadata`.
+    pub fn instantiate_live(
         &self,
         component_bytes: &[u8],
         host_state: WasmHostState,
-    ) -> Result<wit::mlaser::plugin::types::PluginMetadata, PluginError> {
+    ) -> Result<
+        (
+            Store<WasmHostState>,
+            wit::MlaserPlugin,
+            wit::mlaser::plugin::types::PluginMetadata,
+        ),
+        PluginError,
+    > {
         let component = Component::new(&self.engine, component_bytes)
             .map_err(|e| PluginError::Runtime(format!("{e:#}")))?;
         let mut linker = Linker::<WasmHostState>::new(&self.engine);
@@ -1028,6 +1376,9 @@ impl WasmSandbox {
                     PluginError::Runtime(e.to_string())
                 }
             })?;
+        store
+            .set_fuel(self.fuel_limit)
+            .map_err(|e| PluginError::Runtime(e.to_string()))?;
         let meta = bindings.call_describe(&mut store).map_err(|e| {
             if is_out_of_fuel(&e) {
                 PluginError::FuelExhausted
@@ -1043,6 +1394,17 @@ impl WasmSandbox {
                 )]));
             }
         }
+        Ok((store, bindings, meta))
+    }
+
+    /// Instantiate a WIT `mlaser-plugin` WebAssembly component bytes inside a fresh
+    /// capability-gated store bound to `host_state`.
+    pub fn instantiate_component(
+        &self,
+        component_bytes: &[u8],
+        host_state: WasmHostState,
+    ) -> Result<wit::mlaser::plugin::types::PluginMetadata, PluginError> {
+        let (_store, _bindings, meta) = self.instantiate_live(component_bytes, host_state)?;
         Ok(meta)
     }
 }
@@ -1081,11 +1443,26 @@ pub fn validate_manifest(manifest: &PluginManifest) -> Result<(), PluginError> {
     if manifest.version.trim().is_empty() {
         errs.push("plugin.version is required".to_string());
     }
-    if manifest.entry.trim().is_empty()
-        || manifest.entry.contains("..")
-        || manifest.entry.starts_with('/')
-    {
+    if !is_safe_relative_path(&manifest.entry) {
         errs.push("plugin.entry must be a safe relative module path".to_string());
+    }
+    if !matches!(manifest.runtime.as_str(), "wasm" | "native-ipc") {
+        errs.push(format!(
+            "plugin.runtime '{}' must be 'wasm' or 'native-ipc'",
+            manifest.runtime
+        ));
+    }
+    let plat = manifest.platform.as_str();
+    let valid_platform = plat == "any"
+        || (plat.contains('-')
+            && plat
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_'));
+    if !valid_platform {
+        errs.push(format!(
+            "plugin.platform '{}' must be 'any' or an os-arch identifier",
+            manifest.platform
+        ));
     }
     if manifest.api.trim().is_empty() {
         errs.push("plugin.api is required".to_string());
@@ -1287,69 +1664,105 @@ fn verify_sha256sums_entry(
     Ok(())
 }
 
-/// Verify a `.mlplugin` ZIP archive's manifest, SHA-256 digest, and optional Ed25519 signature.
-pub fn verify_mlplugin_zip(
-    zip_path: &Path,
+/// Verify a `.mlplugin` ZIP archive from raw bytes (supports both `wasm` and `native-ipc`
+/// runtimes, checking manifest, entry presence & non-emptiness, `SHA256SUMS`, `RECORD`, and
+/// optional Ed25519 signature).
+pub fn verify_mlplugin_bytes(
+    zip_bytes: &[u8],
     trusted_verifying_keys: &[VerifyingKey],
 ) -> Result<PackageVerifyResult, PluginError> {
-    let file = std::fs::File::open(zip_path)?;
-    let mut archive =
-        ZipArchive::new(file).map_err(|e| PluginError::Package(format!("invalid zip: {e}")))?;
+    let mut archive = ZipArchive::new(Cursor::new(zip_bytes))
+        .map_err(|e| PluginError::Package(format!("invalid zip: {e}")))?;
 
+    let mut files: IndexMap<String, Vec<u8>> = IndexMap::new();
     for i in 0..archive.len() {
-        let entry = archive
+        let mut entry = archive
             .by_index(i)
             .map_err(|e| PluginError::Package(format!("zip entry error: {e}")))?;
         let name = entry
             .name()
-            .map_err(|e| PluginError::Package(format!("invalid zip entry name: {e}")))?;
+            .map_err(|e| PluginError::Package(format!("invalid zip entry name: {e}")))?
+            .to_string();
         if !is_safe_relative_path(&name) {
             return Err(PluginError::Package(format!(
                 "unsafe path in archive: '{name}'"
             )));
         }
+        let mut buf = Vec::new();
+        entry.read_to_end(&mut buf)?;
+        files.insert(name, buf);
     }
 
-    let manifest_text = {
-        let mut mf = archive
-            .by_name(MANIFEST_NAME)
-            .map_err(|_| PluginError::Package(format!("missing {MANIFEST_NAME}")))?;
-        let mut buf = Vec::new();
-        mf.by_ref()
-            .take((MAX_MANIFEST_BYTES + 1) as u64)
-            .read_to_end(&mut buf)?;
-        if buf.len() > MAX_MANIFEST_BYTES {
-            return Err(PluginError::Manifest(vec![format!(
-                "{MANIFEST_NAME} exceeds {MAX_MANIFEST_BYTES} bytes"
-            )]));
-        }
-        String::from_utf8(buf)
-            .map_err(|e| PluginError::Package(format!("manifest is not UTF-8: {e}")))?
-    };
+    let manifest_bytes = files
+        .get(MANIFEST_NAME)
+        .ok_or_else(|| PluginError::Package(format!("missing {MANIFEST_NAME}")))?;
+    if manifest_bytes.len() > MAX_MANIFEST_BYTES {
+        return Err(PluginError::Manifest(vec![format!(
+            "{MANIFEST_NAME} exceeds {MAX_MANIFEST_BYTES} bytes"
+        )]));
+    }
+    let manifest_text = std::str::from_utf8(manifest_bytes)
+        .map_err(|e| PluginError::Package(format!("manifest is not UTF-8: {e}")))?;
 
-    let manifest = parse_manifest(&manifest_text)?;
+    let manifest = parse_manifest(manifest_text)?;
     validate_manifest(&manifest)?;
 
-    let wasm_bytes = {
-        let mut wf = archive
-            .by_name(&manifest.entry)
-            .map_err(|_| PluginError::Package(format!("missing entry '{}'", manifest.entry)))?;
-        let mut buf = Vec::new();
-        wf.read_to_end(&mut buf)?;
-        buf
-    };
-    let wasm_sha256_hex = sha256_hex(&wasm_bytes);
+    let entry_bytes = files
+        .get(&manifest.entry)
+        .ok_or_else(|| PluginError::Package(format!("missing entry '{}'", manifest.entry)))?;
+    if entry_bytes.is_empty() {
+        return Err(PluginError::Package(format!(
+            "entry '{}' is empty",
+            manifest.entry
+        )));
+    }
+    let wasm_sha256_hex = sha256_hex(entry_bytes);
 
-    if let Ok(mut sums_file) = archive.by_name("SHA256SUMS") {
-        let mut sums_text = String::new();
-        sums_file.read_to_string(&mut sums_text)?;
-        verify_sha256sums_entry(&sums_text, &manifest.entry, &wasm_sha256_hex)?;
+    if let Some(sums_bytes) = files.get("SHA256SUMS") {
+        let sums_text = std::str::from_utf8(sums_bytes)
+            .map_err(|e| PluginError::Package(format!("SHA256SUMS is not UTF-8: {e}")))?;
+        verify_sha256sums_entry(sums_text, &manifest.entry, &wasm_sha256_hex)?;
+        for raw_line in sums_text.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let mut parts = line.split_whitespace();
+            let (Some(digest), Some(file)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            let normalized = file.trim_start_matches(['*', '.']).trim_start_matches('/');
+            let data = files.get(normalized).ok_or_else(|| {
+                PluginError::Package(format!("SHA256SUMS lists missing file '{normalized}'"))
+            })?;
+            let got = sha256_hex(data);
+            if !digest.eq_ignore_ascii_case(&got) {
+                return Err(PluginError::Package(format!(
+                    "SHA256SUMS mismatch for '{normalized}'"
+                )));
+            }
+        }
     }
 
-    if let Ok(mut rec_file) = archive.by_name("RECORD") {
-        let mut rec_text = String::new();
-        rec_file.read_to_string(&mut rec_text)?;
-        verify_record_entry(&rec_text, &manifest.entry, &wasm_bytes, &wasm_sha256_hex)?;
+    if let Some(rec_bytes) = files.get("RECORD") {
+        let rec_text = std::str::from_utf8(rec_bytes)
+            .map_err(|e| PluginError::Package(format!("RECORD is not UTF-8: {e}")))?;
+        verify_record_entry(rec_text, &manifest.entry, entry_bytes, &wasm_sha256_hex)?;
+        for raw_line in rec_text.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some(path) = line.split(',').next().map(str::trim) else {
+                continue;
+            };
+            if path.is_empty() || path == manifest.entry {
+                continue;
+            }
+            if let Some(data) = files.get(path) {
+                verify_record_entry(rec_text, path, data, &sha256_hex(data))?;
+            }
+        }
     }
 
     let sig_candidates = [
@@ -1357,25 +1770,17 @@ pub fn verify_mlplugin_zip(
         "SIGNATURE.ed25519".to_string(),
         format!("{}.sig", manifest.entry),
     ];
-    let mut sig_bytes: Option<Vec<u8>> = None;
-    for cand in &sig_candidates {
-        if let Ok(mut sf) = archive.by_name(cand) {
-            let mut buf = Vec::new();
-            sf.read_to_end(&mut buf)?;
-            sig_bytes = Some(buf);
-            break;
-        }
-    }
+    let sig_bytes: Option<&Vec<u8>> = sig_candidates.iter().find_map(|cand| files.get(cand));
 
     let signature_verified = if let Some(raw_sig) = sig_bytes {
-        let sig = Signature::from_slice(&raw_sig)
+        let sig = Signature::from_slice(raw_sig)
             .map_err(|e| PluginError::Signature(format!("invalid Ed25519 signature: {e}")))?;
         if trusted_verifying_keys.is_empty() {
             false
         } else {
             let ok = trusted_verifying_keys
                 .iter()
-                .any(|vk| vk.verify(&wasm_bytes, &sig).is_ok());
+                .any(|vk| vk.verify(entry_bytes, &sig).is_ok());
             if !ok {
                 return Err(PluginError::Signature(
                     "signature does not match any trusted verifying key".to_string(),
@@ -1396,6 +1801,15 @@ pub fn verify_mlplugin_zip(
         wasm_sha256_hex,
         signature_verified,
     })
+}
+
+/// Verify a `.mlplugin` ZIP archive's manifest, SHA-256 digest, and optional Ed25519 signature.
+pub fn verify_mlplugin_zip(
+    zip_path: &Path,
+    trusted_verifying_keys: &[VerifyingKey],
+) -> Result<PackageVerifyResult, PluginError> {
+    let bytes = std::fs::read(zip_path)?;
+    verify_mlplugin_bytes(&bytes, trusted_verifying_keys)
 }
 
 #[cfg(test)]

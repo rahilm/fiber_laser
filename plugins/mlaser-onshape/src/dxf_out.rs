@@ -1,13 +1,9 @@
 //! Clean AutoCAD R12 (`AC1009`) and R2000 (`AC1015`) DXF writer and direct
-//! `mlaser_model::Part` converter for projected Onshape 2D profiles.
+//! `PartDto` converter for projected Onshape 2D profiles (zero-WASI safe).
 
+use crate::dto::{ArcSegDto, ContourDto, LineSegDto, PartDto, PointDto, SegmentDto};
 use crate::geometry::{ExtrudedProfile, ProjectedLoop, ProjectedPrim, profile_bbox};
-use mlaser_model::{Arc as ModelArc, Contour, Craft, Line as ModelLine, Part, Point, Segment};
-use serde_json::Value;
 use std::fmt::Write as _;
-use std::io::Write as _;
-use std::path::Path;
-use tempfile::NamedTempFile;
 use thiserror::Error;
 
 const DEG_TOL: f64 = 1e-6;
@@ -15,6 +11,7 @@ const CLOSE_TOL_MM: f64 = 1e-4;
 
 #[derive(Debug, Error)]
 pub enum DxfOutError {
+    #[cfg(not(target_arch = "wasm32"))]
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("empty profile: {0}")]
@@ -55,7 +52,7 @@ fn clean_polyline(pts: &[[f64; 2]]) -> (Vec<[f64; 2]>, bool) {
     (out, closed)
 }
 
-/// Sanitize a part name or part number into a safe file name stem (no separators or reserved names).
+/// Sanitize a part name or part number into a safe file name stem.
 pub fn safe_stem(text: &str, fallback: &str) -> String {
     let mut s = String::with_capacity(text.len());
     let mut last_underscore = false;
@@ -198,7 +195,6 @@ pub fn profile_to_dxf_bytes(profile: &ExtrudedProfile) -> Result<Vec<u8>, DxfOut
     profile_to_dxf_string(profile).map(String::into_bytes)
 }
 
-/// Alias for [`profile_to_dxf_bytes`].
 pub fn export_profile_r12_bytes(profile: &ExtrudedProfile) -> Result<Vec<u8>, DxfOutError> {
     profile_to_dxf_bytes(profile)
 }
@@ -312,31 +308,41 @@ pub fn export_profile_r2000_bytes(profile: &ExtrudedProfile) -> Result<Vec<u8>, 
     Ok(out.into_bytes())
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), DxfOutError> {
+#[cfg(not(target_arch = "wasm32"))]
+fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<(), DxfOutError> {
+    use std::io::Write as _;
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+        .unwrap_or_else(|| std::path::Path::new("."));
     std::fs::create_dir_all(parent)?;
-    let mut tmp = NamedTempFile::new_in(parent)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
     tmp.persist(path).map_err(|e| DxfOutError::Io(e.error))?;
     Ok(())
 }
 
-pub fn export_profile_r12_dxf(profile: &ExtrudedProfile, path: &Path) -> Result<(), DxfOutError> {
+#[cfg(not(target_arch = "wasm32"))]
+pub fn export_profile_r12_dxf(
+    profile: &ExtrudedProfile,
+    path: &std::path::Path,
+) -> Result<(), DxfOutError> {
     let bytes = export_profile_r12_bytes(profile)?;
     write_atomic(path, &bytes)
 }
 
-pub fn export_profile_r2000_dxf(profile: &ExtrudedProfile, path: &Path) -> Result<(), DxfOutError> {
+#[cfg(not(target_arch = "wasm32"))]
+pub fn export_profile_r2000_dxf(
+    profile: &ExtrudedProfile,
+    path: &std::path::Path,
+) -> Result<(), DxfOutError> {
     let bytes = export_profile_r2000_bytes(profile)?;
     write_atomic(path, &bytes)
 }
 
-fn loop_to_contour(lp: &ProjectedLoop, ox: f64, oy: f64) -> Option<Contour> {
-    let mut segs: Vec<Segment> = Vec::new();
+fn loop_to_contour_dto(lp: &ProjectedLoop, ox: f64, oy: f64) -> Option<ContourDto> {
+    let mut segs: Vec<SegmentDto> = Vec::new();
     for p in &lp.prims {
         match p.kind.as_str() {
             "line" if p.pts.len() >= 2 => {
@@ -346,30 +352,25 @@ fn loop_to_contour(lp: &ProjectedLoop, ox: f64, oy: f64) -> Option<Contour> {
                     p.pts[p.pts.len() - 1][1] - oy,
                 ];
                 if dist2(a, b) > DEG_TOL {
-                    segs.push(Segment::Line(ModelLine::new(
-                        Point::new(a[0], a[1]),
-                        Point::new(b[0], b[1]),
+                    segs.push(SegmentDto::Line(LineSegDto::new(
+                        PointDto::new(a[0], a[1]),
+                        PointDto::new(b[0], b[1]),
                     )));
                 }
             }
             "circle" if p.radius > DEG_TOL && p.radius.is_finite() => {
-                let c = Point::new(p.center[0] - ox, p.center[1] - oy);
-                segs.push(Segment::Arc(ModelArc::from_center_radius_angles(
-                    c,
-                    p.radius,
-                    0.0,
-                    std::f64::consts::TAU,
-                )));
+                let c = PointDto::new(p.center[0] - ox, p.center[1] - oy);
+                segs.push(SegmentDto::Arc(ArcSegDto::full_circle(c, p.radius)));
             }
             "arc" if p.radius > DEG_TOL && p.radius.is_finite() => {
-                let c = Point::new(p.center[0] - ox, p.center[1] - oy);
+                let c = PointDto::new(p.center[0] - ox, p.center[1] - oy);
                 let s_pt = p.start();
                 let e_pt = p.end();
-                segs.push(Segment::Arc(ModelArc::new(
-                    Point::new(s_pt[0] - ox, s_pt[1] - oy),
-                    Point::new(e_pt[0] - ox, e_pt[1] - oy),
+                segs.push(SegmentDto::Arc(ArcSegDto::new(
+                    PointDto::new(s_pt[0] - ox, s_pt[1] - oy),
+                    PointDto::new(e_pt[0] - ox, e_pt[1] - oy),
                     c,
-                    !p.reversed,
+                    p.reversed,
                 )));
             }
             "poly" => {
@@ -378,18 +379,18 @@ fn loop_to_contour(lp: &ProjectedLoop, ox: f64, oy: f64) -> Option<Contour> {
                     continue;
                 }
                 for w in clean.windows(2) {
-                    segs.push(Segment::Line(ModelLine::new(
-                        Point::new(w[0][0] - ox, w[0][1] - oy),
-                        Point::new(w[1][0] - ox, w[1][1] - oy),
+                    segs.push(SegmentDto::Line(LineSegDto::new(
+                        PointDto::new(w[0][0] - ox, w[0][1] - oy),
+                        PointDto::new(w[1][0] - ox, w[1][1] - oy),
                     )));
                 }
                 if closed {
                     let last = clean[clean.len() - 1];
                     let first = clean[0];
                     if dist2(last, first) > DEG_TOL {
-                        segs.push(Segment::Line(ModelLine::new(
-                            Point::new(last[0] - ox, last[1] - oy),
-                            Point::new(first[0] - ox, first[1] - oy),
+                        segs.push(SegmentDto::Line(LineSegDto::new(
+                            PointDto::new(last[0] - ox, last[1] - oy),
+                            PointDto::new(first[0] - ox, first[1] - oy),
                         )));
                     }
                 }
@@ -409,40 +410,37 @@ fn loop_to_contour(lp: &ProjectedLoop, ox: f64, oy: f64) -> Option<Contour> {
             .dist_to(segs.last().unwrap().end())
             <= 1e-2
     };
-    let mut c = Contour::new(segs, closed);
-    c.layer = Some(1);
-    Some(c)
+    Some(ContourDto {
+        closed,
+        segments: segs,
+    })
 }
 
-/// Convert a clean [`ExtrudedProfile`] directly into an `mlaser_model::Part` normalized to
+/// Convert a clean [`ExtrudedProfile`] directly into a standalone [`PartDto`] normalized to
 /// `(0, 0)` with exact closed `Line`/`Arc` contours and zero extraneous entities.
-pub fn profile_to_model_part(profile: &ExtrudedProfile, part_id: u64) -> Part {
+pub fn profile_to_part_dto(profile: &ExtrudedProfile, part_id: &str, name: &str) -> PartDto {
     let [x0, y0, _, _] = profile_bbox(profile);
     let mut contours = Vec::with_capacity(1 + profile.holes.len());
-    if let Some(outer) = loop_to_contour(&profile.outer, x0, y0) {
+    if let Some(outer) = loop_to_contour_dto(&profile.outer, x0, y0) {
         contours.push(outer);
     }
     for hole in &profile.holes {
-        if let Some(hc) = loop_to_contour(hole, x0, y0) {
+        if let Some(hc) = loop_to_contour_dto(hole, x0, y0) {
             contours.push(hc);
         }
     }
-    let mut part = Part::new(
-        safe_stem(&profile.body_id, "part"),
+    PartDto {
+        id: if part_id.trim().is_empty() {
+            profile.body_id.clone()
+        } else {
+            part_id.trim().to_string()
+        },
+        name: if name.trim().is_empty() {
+            safe_stem(&profile.body_id, "part")
+        } else {
+            name.trim().to_string()
+        },
+        layer: 1,
         contours,
-        Craft::default(),
-    );
-    if part_id != 0 {
-        part.uid = part_id;
     }
-    part.layer = Some(1);
-    part.extra.insert(
-        "onshape_face_id".to_string(),
-        Value::String(profile.chosen_face_id.clone()),
-    );
-    if let Some(t) = profile.thickness_mm {
-        part.extra
-            .insert("onshape_thickness_mm".to_string(), serde_json::json!(t));
-    }
-    part
 }

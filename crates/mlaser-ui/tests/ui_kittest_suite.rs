@@ -1,16 +1,13 @@
-//! Red-Green TDD UI & safety-chrome test suite for `mlaser-ui` using `egui_kittest::Harness`.
+//! Red-Green TDD UI & safety-chrome test suite for `mlaser-ui` using `egui_kittest::Harness`,
+//! including end-to-end download -> install (disabled) -> enable -> use -> disable tests for
+//! real external `.mlplugin` add-ons served from a local HTTP repository.
 
 use egui::Key;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use mlaser_machine::SafetyState;
-use mlaser_notify::secrets::SecretStore;
-use mlaser_plugin_gamepad::{
-    ButtonMask, GamepadButton, GamepadMpgConfig, GamepadPendantService, MpgAxis, MpgInterlockState,
-    RawGamepadState, VirtualGamepadBackend,
-};
 use mlaser_services::commands::CommandRegistry;
-use mlaser_services::config::ConfigService;
+use mlaser_services::plugin_manager::current_host_platform;
 use mlaser_services::units::{QuantityKind, Units};
 use mlaser_services::usermodes::UserMode;
 use mlaser_ui::{
@@ -22,8 +19,10 @@ use mlaser_ui::{
     verify_catalog_integrity,
 };
 use serde_json::{Value, json};
-use std::io::{Read, Write};
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -252,6 +251,223 @@ fn kittest_harness_renders_app_and_exposes_accesskit_safety_labels() {
     let _ = harness.get_by_label("Stop");
 }
 
+// =========================================================================
+// Downloadable external add-on end-to-end tests (.mlplugin repository)
+// =========================================================================
+
+fn addon_repo_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("MLASER_PREBUILT_ADDON_REPO")
+        && !dir.is_empty()
+    {
+        return PathBuf::from(dir);
+    }
+    let cached = PathBuf::from("/home/dev/scratch/mlaser/target-addon-repo");
+    if cached.join("mlaser-plugin-index.json").is_file() {
+        return cached;
+    }
+    static BUILT_REPO: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BUILT_REPO
+        .get_or_init(|| {
+            let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+            let out = std::env::temp_dir().join(format!("mlaser-test-addons-{}", std::process::id()));
+            std::fs::create_dir_all(&out).unwrap();
+            let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+            let ext = std::env::consts::EXE_SUFFIX;
+            let platform = current_host_platform();
+
+            assert!(
+                std::process::Command::new(&cargo)
+                    .args([
+                        "build",
+                        "--manifest-path",
+                        root.join("plugins/mlaser-onshape/Cargo.toml").to_str().unwrap(),
+                        "--target",
+                        "wasm32-unknown-unknown",
+                        "--release",
+                    ])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert!(
+                std::process::Command::new(&cargo)
+                    .args([
+                        "build",
+                        "--manifest-path",
+                        root.join("plugins/mlaser-gamepad/Cargo.toml").to_str().unwrap(),
+                        "--release",
+                    ])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert!(
+                std::process::Command::new(&cargo)
+                    .args([
+                        "build",
+                        "--manifest-path",
+                        root.join("sdk/mlplugin-packer/Cargo.toml").to_str().unwrap(),
+                        "--release",
+                    ])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+
+            let packer = root
+                .join("sdk/mlplugin-packer/target/release")
+                .join(format!("mlplugin-packer{ext}"));
+            let onshape_out = out.join("mlaser-onshape-0.1.0.mlplugin");
+            let gamepad_out = out.join(format!("mlaser-gamepad-0.1.0-{platform}.mlplugin"));
+            let gamepad_bin = root
+                .join("plugins/mlaser-gamepad/target/release")
+                .join(format!("mlaser-gamepad-addon{ext}"));
+
+            assert!(
+                std::process::Command::new(&packer)
+                    .args([
+                        "pack",
+                        "--manifest",
+                        root.join("plugins/mlaser-onshape/mlaser-plugin.toml").to_str().unwrap(),
+                        "--wasm",
+                        root.join("plugins/mlaser-onshape/target/wasm32-unknown-unknown/release/onshape.wasm")
+                            .to_str()
+                            .unwrap(),
+                        "--wit",
+                        root.join("wit/mlaser-plugin.wit").to_str().unwrap(),
+                        "--icon",
+                        root.join("plugins/mlaser-onshape/icon.svg").to_str().unwrap(),
+                        "--output",
+                        onshape_out.to_str().unwrap(),
+                    ])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert!(
+                std::process::Command::new(&packer)
+                    .args([
+                        "pack-native",
+                        "--manifest",
+                        root.join("plugins/mlaser-gamepad/mlaser-plugin.toml").to_str().unwrap(),
+                        "--binary",
+                        gamepad_bin.to_str().unwrap(),
+                        "--entry-name",
+                        &format!("mlaser-gamepad-addon{ext}"),
+                        "--platform",
+                        platform,
+                        "--icon",
+                        root.join("plugins/mlaser-gamepad/icon.svg").to_str().unwrap(),
+                        "--output",
+                        gamepad_out.to_str().unwrap(),
+                    ])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert!(
+                std::process::Command::new(&packer)
+                    .args([
+                        "index",
+                        onshape_out.to_str().unwrap(),
+                        gamepad_out.to_str().unwrap(),
+                        "--output",
+                        out.join("mlaser-plugin-index.json").to_str().unwrap(),
+                    ])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            out
+        })
+        .clone()
+}
+
+fn spawn_addon_http_repo() -> (String, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+    let repo_dir = addon_repo_dir();
+    let index_name = "mlaser-plugin-index.json";
+    let index_bytes = std::fs::read(repo_dir.join(index_name))
+        .unwrap_or_else(|e| panic!("missing {}/{index_name}: {e}", repo_dir.display()));
+    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    files.insert(index_name.to_string(), index_bytes);
+
+    let onshape_file = "mlaser-onshape-0.1.0.mlplugin";
+    files.insert(
+        onshape_file.to_string(),
+        std::fs::read(repo_dir.join(onshape_file)).expect("missing prebuilt onshape .mlplugin"),
+    );
+
+    let gamepad_file = format!("mlaser-gamepad-0.1.0-{}.mlplugin", current_host_platform());
+    let gamepad_path = repo_dir.join(&gamepad_file);
+    if gamepad_path.exists() {
+        files.insert(
+            gamepad_file,
+            std::fs::read(&gamepad_path).expect("read prebuilt gamepad .mlplugin"),
+        );
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+
+    let handle = std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    loop {
+                        let mut hdr = String::new();
+                        if reader.read_line(&mut hdr).unwrap_or(0) == 0
+                            || hdr == "\r\n"
+                            || hdr == "\n"
+                        {
+                            break;
+                        }
+                    }
+                    let path = req_line
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/")
+                        .trim_start_matches('/');
+                    if let Some(body) = files.get(path) {
+                        let ct = if path.ends_with(".json") {
+                            "application/json"
+                        } else {
+                            "application/octet-stream"
+                        };
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(body);
+                    } else {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    (
+        format!("http://127.0.0.1:{port}/{index_name}"),
+        stop,
+        handle,
+    )
+}
+
 fn vec3_json(x: f64, y: f64, z: f64) -> Value {
     json!({"x": x, "y": y, "z": z})
 }
@@ -370,27 +586,12 @@ fn spawn_mock_onshape_server() -> (String, Arc<AtomicBool>, std::thread::JoinHan
             match listener.accept() {
                 Ok((mut stream, _)) => {
                     let _ = stream.set_nonblocking(false);
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
                     let mut buf = [0u8; 8192];
-                    let mut total = 0usize;
-                    while total < buf.len() {
-                        match stream.read(&mut buf[total..]) {
-                            Ok(0) => break,
-                            Ok(k) => {
-                                total += k;
-                                if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
-                                    break;
-                                }
-                            }
-                            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                            Err(_) => break,
-                        }
-                    }
-                    if total == 0 {
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
                         continue;
                     }
-                    let req = String::from_utf8_lossy(&buf[..total]);
+                    let req = String::from_utf8_lossy(&buf[..n]);
                     let first = req.lines().next().unwrap_or("");
                     let path_q = first.split_whitespace().nth(1).unwrap_or("/");
                     let (status, resp_body) = if path_q.starts_with("/api/v6/users/sessioninfo") {
@@ -464,7 +665,6 @@ fn spawn_mock_onshape_server() -> (String, Arc<AtomicBool>, std::thread::JoinHan
                         resp_body.len()
                     );
                     let _ = stream.write_all(resp.as_bytes());
-                    let _ = stream.flush();
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(5));
@@ -477,174 +677,43 @@ fn spawn_mock_onshape_server() -> (String, Arc<AtomicBool>, std::thread::JoinHan
     (format!("http://{addr}"), stop, handle)
 }
 
-fn pump_until(harness: &mut Harness<'_, MlaserApp>, pred: impl Fn(&MlaserApp) -> bool) {
+fn pump_until_msg(
+    harness: &mut Harness<'_, MlaserApp>,
+    label: &str,
+    pred: impl Fn(&MlaserApp) -> bool,
+) {
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
         harness.run_steps(2);
         if pred(harness.state()) {
             return;
         }
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(15));
     }
     panic!(
-        "timed out waiting for async UI state condition (modal={:?}, docs={}, parts={}, has_preview={}, err={:?})",
-        harness.state().dialogs.active_modal,
-        harness.state().onshape_ui().documents.len(),
-        harness.state().onshape_ui().parts.len(),
-        harness.state().onshape_ui().preview.is_some(),
-        harness.state().onshape_ui().login_error,
+        "timed out waiting for '{label}'; pm_err={:?}, onshape_panel={:?}, logs={:?}",
+        harness
+            .state()
+            .plugin_manager()
+            .last_plugin_error("onshape"),
+        harness
+            .state()
+            .plugin_manager()
+            .latest_panel("onshape", "ws_onshape"),
+        harness.state().log_lines()
     );
 }
 
-#[test]
-fn onshape_one_time_login_then_browser_largest_face_clean_dxf_into_nesting() {
-    let (base_url, stop, srv) = spawn_mock_onshape_server();
-    let dir = tempdir().unwrap();
-    let secrets = Arc::new(SecretStore::new(dir.path().join("secrets.json"), false));
-    let cfg_path = dir.path().join("onshape_config.json");
-    let mut cfg_svc = ConfigService::new("params");
-    cfg_svc.register_onshape_defaults();
-
-    let app_cfg = AppConfig {
-        theme: AppTheme::Dark,
-        simulator_mode: true,
-        secret_store: Some(Arc::clone(&secrets)),
-        config_service: Some(cfg_svc.clone()),
-        onshape_config_path: Some(cfg_path.clone()),
-        onshape_allow_insecure_localhost: true,
-        onshape_default_base_url: Some(base_url.clone()),
-        ..AppConfig::default()
-    };
-
-    // 1. First launch: no credentials yet -> clicking "Import from Onshape…" opens Login modal.
-    {
-        let mut harness = Harness::builder()
-            .with_size(egui::vec2(1280.0, 900.0))
-            .build_eframe(|cc| MlaserApp::from_creation_context(cc, app_cfg.clone()));
-        harness.state_mut().set_workspace(WorkspaceId::Nest);
-        harness.run();
-
-        harness.get_by_label("Import from Onshape…").click();
-        harness.run_steps(2);
-        assert_eq!(
-            harness.state().dialogs.active_modal,
-            ActiveModal::OnshapeLogin
-        );
-
-        // Fill API keys & sign in once.
-        harness.get_by_label("Access Key").focus();
-        harness.get_by_label("Access Key").type_text("TEST_AK_123");
-        harness.get_by_label("Secret Key").focus();
-        harness.get_by_label("Secret Key").type_text("TEST_SK_456");
-        harness.run_steps(1);
-        harness.get_by_label("Sign In & Connect").click();
-
-        // Automatically transitions straight into OnshapeBrowser and loads documents.
-        pump_until(&mut harness, |app| {
-            app.dialogs.active_modal == ActiveModal::OnshapeBrowser
-                && !app.onshape_ui().documents.is_empty()
-        });
-        assert!(secrets.has("onshape.access_key"));
-        assert!(secrets.has("onshape.secret_key"));
-        assert!(cfg_path.exists());
-        let cfg_text = std::fs::read_to_string(&cfg_path).unwrap();
-        assert!(!cfg_text.contains("TEST_SK_456"));
-        assert!(!cfg_text.contains("TEST_AK_123"));
-
-        // Click document -> wait for parts -> click solid part -> auto largest-face preview.
-        harness.get_by_label_contains("Robot Bracket").click();
-        pump_until(&mut harness, |app| !app.onshape_ui().parts.is_empty());
-
-        harness.get_by_label_contains("Plate").click();
-        pump_until(&mut harness, |app| app.onshape_ui().preview.is_some());
-
-        let preview = harness.state().onshape_ui().preview.as_ref().unwrap();
-        assert_eq!(
-            preview.profile.chosen_face_id, "F_BOT_CLEAN",
-            "must automatically pick the larger un-pocketed face"
-        );
-        assert_eq!(
-            preview.profile.hole_count, 1,
-            "blind pocket must be excluded; only the through-hole remains"
-        );
-        assert!(
-            preview.feature_free_verified,
-            "clean cut DXF must verify zero center marks or extra drafting features"
-        );
-
-        // Add to Nesting and verify real geometry + placement.
-        harness.get_by_label("Add to Nesting").click();
-        harness.run_steps(2);
-        assert_eq!(harness.state().dialogs.active_modal, ActiveModal::None);
-        assert_eq!(harness.state().nest_job().parts.len(), 1);
-        assert_eq!(harness.state().nest_job().parts[0].name, "Plate");
-        let model_part = &harness.state().nest_job().parts[0].parts[0];
-        assert_eq!(model_part.contours.len(), 2);
-        assert!(model_part.contours.iter().all(|c| c.closed));
-        assert_eq!(
-            harness.state().nest_job().result.layouts.len(),
-            1,
-            "nesting produced 0 layouts; logs={:?}, placed={:?}",
-            harness.state().log_lines(),
-            harness.state().nest_job().result.placed
-        );
-        assert_eq!(
-            harness.state().nest_job().result.layouts[0]
-                .placements
-                .len(),
-            1
-        );
-
-        // Esc inside open OnshapeBrowserModal must still halt & close modal.
-        harness.state_mut().open_onshape_import();
-        harness.run_steps(2);
-        assert_eq!(
-            harness.state().dialogs.active_modal,
-            ActiveModal::OnshapeBrowser
-        );
-        let halts_before = harness.state().safety.halt_count;
-        harness.key_press(Key::Escape);
-        harness.run_steps(2);
-        assert_eq!(harness.state().dialogs.active_modal, ActiveModal::None);
-        assert!(harness.state().safety.halt_count > halts_before);
-    }
-
-    // 2. Second launch sharing the same SecretStore + ConfigService: skips login completely!
-    {
-        let mut cfg_reloaded = ConfigService::new("params");
-        cfg_reloaded.register_onshape_defaults();
-        cfg_reloaded.load_json(&cfg_path).unwrap();
-        let app_cfg2 = AppConfig {
-            theme: AppTheme::Dark,
-            simulator_mode: true,
-            secret_store: Some(Arc::clone(&secrets)),
-            config_service: Some(cfg_reloaded),
-            onshape_config_path: Some(cfg_path),
-            onshape_allow_insecure_localhost: true,
-            onshape_default_base_url: Some(base_url),
-            ..AppConfig::default()
-        };
-        let mut harness2 = Harness::builder()
-            .with_size(egui::vec2(1280.0, 900.0))
-            .build_eframe(|cc| MlaserApp::from_creation_context(cc, app_cfg2));
-        harness2.state_mut().set_workspace(WorkspaceId::Nest);
-        harness2.run();
-
-        harness2.get_by_label("Import from Onshape…").click();
-        harness2.run_steps(2);
-        assert_eq!(
-            harness2.state().dialogs.active_modal,
-            ActiveModal::OnshapeBrowser,
-            "second session must skip login completely when credentials are saved"
-        );
-    }
-
-    stop.store(true, Ordering::Relaxed);
-    let _ = srv.join();
+fn pump_until(harness: &mut Harness<'_, MlaserApp>, pred: impl Fn(&MlaserApp) -> bool) {
+    pump_until_msg(harness, "condition", pred);
 }
 
 #[test]
-fn gamepad_mpg_pendant_ui_hud_and_virtual_controller_safety_flow() {
+fn core_ships_without_onshape_and_downloads_enables_imports_largest_face_and_disables() {
+    let (repo_url, repo_stop, repo_srv) = spawn_addon_http_repo();
+    let (onshape_url, os_stop, os_srv) = spawn_mock_onshape_server();
+    let plugins_dir = tempdir().unwrap();
+
     let mut harness = Harness::builder()
         .with_size(egui::vec2(1280.0, 900.0))
         .build_eframe(|cc| {
@@ -653,127 +722,301 @@ fn gamepad_mpg_pendant_ui_hud_and_virtual_controller_safety_flow() {
                 AppConfig {
                     theme: AppTheme::Dark,
                     simulator_mode: true,
+                    plugins_dir: Some(plugins_dir.path().to_path_buf()),
+                    plugin_repo_urls: Some(vec![repo_url.clone()]),
                     ..AppConfig::default()
                 },
             )
         });
 
-    let (backend, handle) = VirtualGamepadBackend::pair();
-    let dev_id = handle.connect_default("Test MPG Controller");
-    // Start with pre-deflected left stick -> must latch NeutralReturnRequired!
-    handle.update_state(dev_id, |st| {
-        st.left_x = 0.7;
+    // 1. Fresh core app ships with ZERO Onshape button on Nest workspace.
+    harness.state_mut().set_workspace(WorkspaceId::Nest);
+    harness.run_steps(2);
+    assert!(
+        harness.query_by_label("Import from Onshape...").is_none(),
+        "core must not ship with Onshape import button"
+    );
+
+    // 2. Open Plugin Manager -> Available Add-ons -> Refresh Catalog -> Download Onshape.
+    harness.state_mut().dispatch_command("app.plugin_manager");
+    harness.run_steps(2);
+    harness.get_by_label("Available Add-ons (Download)").click();
+    harness.run_steps(1);
+    harness.get_by_label("Refresh Catalog").click();
+    harness.run_steps(2);
+    harness
+        .get_by_label("Download Onshape CAD Importer")
+        .click();
+    harness.run_steps(2);
+
+    // Verify downloaded add-on stays DISABLED by default and Nest still has no Onshape button.
+    let installed = harness.state().plugin_manager().installed();
+    assert_eq!(installed.len(), 1);
+    assert_eq!(installed[0].manifest.id, "onshape");
+    assert!(!installed[0].enabled);
+    assert!(harness.query_by_label("Import from Onshape...").is_none());
+
+    // 3. Grant loopback host for mock server, enable add-on in UI, close Plugin Manager.
+    harness
+        .state_mut()
+        .plugin_manager_mut()
+        .set_granted_hosts("onshape", vec!["127.0.0.1".to_string()])
+        .unwrap();
+    harness.get_by_label("Installed Add-ons").click();
+    harness.run_steps(1);
+    harness.get_by_label("Enable Onshape CAD Importer").click();
+    harness.run_steps(2);
+    assert!(
+        harness.state().plugin_ui().error_message.is_none(),
+        "enable failed: ui_err={:?}, pm_err={:?}, installed={:?}, logs={:?}",
+        harness.state().plugin_ui().error_message,
+        harness
+            .state()
+            .plugin_manager()
+            .last_plugin_error("onshape"),
+        harness.state().plugin_manager().installed(),
+        harness.state().log_lines()
+    );
+    harness.state_mut().close_modal();
+    harness.run_steps(2);
+
+    // 4. Button now dynamically appears in Nest! Click -> sign in -> browse -> preview -> nest.
+    harness.get_by_label("Import from Onshape...").click();
+    pump_until(&mut harness, |app| {
+        app.plugin_manager()
+            .latest_panel("onshape", "ws_onshape")
+            .is_some()
     });
 
-    let sink = harness.state().gamepad_control_sink();
-    let svc = Arc::new(GamepadPendantService::new_manual(
-        Box::new(backend),
-        sink,
-        GamepadMpgConfig::default(),
-    ));
-    harness.state_mut().set_gamepad_service(Arc::clone(&svc));
+    // Clear default server URL and type mock server URL + keys.
+    harness.get_by_label("Access Key").focus();
+    harness.get_by_label("Access Key").type_text("TEST_AK_123");
+    harness.run_steps(1);
+    harness.get_by_label("Secret Key").focus();
+    harness.get_by_label("Secret Key").type_text("TEST_SK_456");
+    harness.run_steps(1);
+    harness.get_by_label("Server URL").focus();
+    harness.run_steps(1);
+    harness.key_press(Key::End);
+    for _ in 0..40 {
+        harness.key_press(Key::Backspace);
+    }
+    harness.run_steps(1);
+    harness.get_by_label("Server URL").type_text(&onshape_url);
+    harness.run_steps(1);
+    harness.get_by_label("Sign In & Connect").click();
 
-    // Open Machine -> Homing & jog tab.
+    pump_until_msg(&mut harness, "browser panel after sign-in", |app| {
+        app.plugin_manager()
+            .latest_panel("onshape", "ws_onshape")
+            .is_some_and(|p| p.title == "Import from Onshape" && !p.left_elements.is_empty())
+    });
+
+    // Select document -> wait for part row -> click solid part -> verify VectorPreview.
+    pump_until(&mut harness, |app| {
+        app.plugin_manager()
+            .latest_panel("onshape", "ws_onshape")
+            .is_some_and(|p| format!("{p:?}").contains("Robot Bracket"))
+    });
+    harness.get_by_label_contains("Robot Bracket").click();
+
+    pump_until(&mut harness, |app| {
+        app.plugin_manager()
+            .latest_panel("onshape", "ws_onshape")
+            .is_some_and(|p| format!("{p:?}").contains("Plate"))
+    });
+    if harness.query_by_label("Add to Nesting").is_none() {
+        harness.get_by_label_contains("Plate").click();
+        pump_until(&mut harness, |app| {
+            app.plugin_manager()
+                .latest_panel("onshape", "ws_onshape")
+                .is_some_and(|p| format!("{p:?}").contains("Add to Nesting"))
+        });
+    }
+
+    // Confirm VectorPreview shows 2 contours (outer + 1 through-hole, blind pocket excluded).
+    let panel = harness
+        .state()
+        .plugin_manager()
+        .latest_panel("onshape", "ws_onshape")
+        .unwrap();
+    let vp_found = panel.elements.iter().any(|el| {
+        if let mlaser_services::plugin_ui::UiElementJson::VectorPreview(vp) = el {
+            vp.hole_count == 1 && vp.contours.len() == 2
+        } else {
+            false
+        }
+    });
+    assert!(
+        vp_found,
+        "expected VectorPreview with hole_count=1 and 2 contours (blind pocket excluded), got {panel:?}"
+    );
+
+    // Click Add to Nesting -> modal auto-closes and NestJob receives placed clean part.
+    harness.get_by_label("Add to Nesting").click();
+    pump_until(&mut harness, |app| {
+        app.dialogs.active_modal == ActiveModal::None && app.nest_job().parts.len() == 1
+    });
+    assert_eq!(harness.state().nest_job().parts.len(), 1);
+    assert_eq!(harness.state().nest_job().result.layouts.len(), 1);
+    assert_eq!(
+        harness.state().nest_job().result.layouts[0]
+            .placements
+            .len(),
+        1
+    );
+
+    // 5. Disable add-on -> button immediately disappears from Nest!
+    harness.state_mut().dispatch_command("app.plugin_manager");
+    harness.run_steps(2);
+    harness.get_by_label("Disable Onshape CAD Importer").click();
+    harness.run_steps(2);
+    harness.state_mut().close_modal();
+    harness.run_steps(2);
+    assert!(
+        harness.query_by_label("Import from Onshape...").is_none(),
+        "Onshape import button must disappear immediately after disabling"
+    );
+
+    os_stop.store(true, Ordering::Relaxed);
+    repo_stop.store(true, Ordering::Relaxed);
+    let _ = os_srv.join();
+    let _ = repo_srv.join();
+}
+
+#[test]
+fn core_ships_without_gamepad_and_downloads_enables_drives_mpg_safety_and_disables() {
+    let (repo_url, repo_stop, repo_srv) = spawn_addon_http_repo();
+    let plugins_dir = tempdir().unwrap();
+
+    // Virtual gamepad TCP server fed directly into the downloaded native-ipc addon executable.
+    let vtcp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let vtcp_addr = vtcp_listener.local_addr().unwrap().to_string();
+
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(1280.0, 900.0))
+        .build_eframe(|cc| {
+            MlaserApp::from_creation_context(
+                cc,
+                AppConfig {
+                    theme: AppTheme::Dark,
+                    simulator_mode: true,
+                    plugins_dir: Some(plugins_dir.path().to_path_buf()),
+                    plugin_repo_urls: Some(vec![repo_url.clone()]),
+                    ..AppConfig::default()
+                },
+            )
+        });
+
+    // 1. Fresh core app on Machine -> Homing & jog has NO "MPG Pendant..." button.
     harness.state_mut().set_workspace(WorkspaceId::Machine);
     harness.state_mut().workspaces.machine.selected_tab = 1;
-    harness.run_steps(3);
-
-    let snap = svc.snapshot();
-    assert_eq!(snap.active_axis, MpgAxis::Off);
+    harness.run_steps(2);
     assert!(
-        matches!(snap.interlock, MpgInterlockState::NeutralReturnRequired(_)),
-        "pre-deflected stick must latch anti-jump NeutralReturnRequired, got {:?}",
-        snap.interlock
+        harness.query_by_label("MPG Pendant...").is_none(),
+        "core must not ship with MPG Pendant button"
     );
 
-    // Center stick, hold LB deadman, select X axis, and emit D-Pad Right rising edge.
-    handle.set_state(
-        dev_id,
-        RawGamepadState {
-            left_x: 0.0,
-            left_y: 0.0,
-            pressed: ButtonMask::EMPTY.with(GamepadButton::LeftBumper),
-            ..RawGamepadState::default()
-        },
-    );
+    // 2. Download Gamepad MPG Pendant from local HTTP repo (remains disabled by default).
+    harness.state_mut().dispatch_command("app.plugin_manager");
     harness.run_steps(2);
-    assert!(matches!(
-        svc.snapshot().interlock,
-        MpgInterlockState::AxisOff
-    ));
+    harness.get_by_label("Available Add-ons (Download)").click();
+    harness.run_steps(1);
+    harness.get_by_label("Refresh Catalog").click();
+    harness.run_steps(2);
+    harness.get_by_label("Download Gamepad MPG Pendant").click();
+    harness.run_steps(2);
 
-    // Select X via West button (with deadman held and stick centered).
-    handle.set_state(
-        dev_id,
-        RawGamepadState {
-            pressed: ButtonMask::EMPTY
-                .with(GamepadButton::LeftBumper)
-                .with(GamepadButton::West),
-            ..RawGamepadState::default()
-        },
+    let installed = harness.state().plugin_manager().installed();
+    assert_eq!(installed.len(), 1);
+    assert_eq!(installed[0].manifest.id, "gamepad");
+    assert!(!installed[0].enabled);
+
+    // 3. Point add-on to virtual TCP rig and enable it via Plugin Manager UI.
+    harness.state_mut().plugin_manager_mut().set_addon_env(
+        "gamepad",
+        "MLASER_GAMEPAD_VIRTUAL_TCP",
+        &vtcp_addr,
     );
+    harness.get_by_label("Installed Add-ons").click();
+    harness.run_steps(1);
+    harness.get_by_label("Enable Gamepad MPG Pendant").click();
     harness.run_steps(2);
-    assert_eq!(svc.snapshot().active_axis, MpgAxis::X);
-    assert!(matches!(
-        svc.snapshot().interlock,
-        MpgInterlockState::Ready {
-            axis: MpgAxis::X,
-            ..
-        }
-    ));
+    harness.state_mut().close_modal();
+    harness.run_steps(2);
+
+    // Accept the addon's virtual TCP connection.
+    vtcp_listener.set_nonblocking(false).unwrap();
+    let (mut vstream, _) = vtcp_listener.accept().expect("addon connects virtual TCP");
+    vstream.set_nodelay(true).unwrap();
+    let mut send_vg = |payload: Value| {
+        let mut line = serde_json::to_string(&payload).unwrap();
+        line.push('\n');
+        vstream.write_all(line.as_bytes()).unwrap();
+        vstream.flush().unwrap();
+    };
+
+    // Wait for dynamic MPG Pendant button + status pill to appear.
+    pump_until(&mut harness, |app| {
+        !app.plugin_manager().pendant_contributions().is_empty()
+    });
+    harness.run_steps(2);
+    assert!(harness.query_by_label("MPG Pendant...").is_some());
+
+    // 4. Drive virtual controller: connect neutral -> LB + West selects X -> DPadRight steps +1.0 mm.
+    send_vg(json!({
+        "connect": "Virtual MPG Pad",
+        "state": {"buttons": []}
+    }));
+    std::thread::sleep(Duration::from_millis(80));
+    harness.run_steps(2);
+
+    send_vg(json!({
+        "state": {"buttons": ["LeftBumper", "West"]}
+    }));
+    std::thread::sleep(Duration::from_millis(80));
+    harness.run_steps(2);
 
     let x_before = harness.state().head_xyz_mm()[0];
-    handle.set_state(
-        dev_id,
-        RawGamepadState {
-            dpad_x: 1,
-            pressed: ButtonMask::EMPTY.with(GamepadButton::LeftBumper),
-            ..RawGamepadState::default()
-        },
-    );
-    harness.run_steps(2);
-    let x_after = harness.state().head_xyz_mm()[0];
-    assert!(
-        (x_after - (x_before + 1.0)).abs() < 1e-6,
-        "D-Pad +X step should advance head_xyz_mm[0] by +1.0 mm (before={x_before}, after={x_after})"
-    );
+    send_vg(json!({
+        "state": {"dpad_x": 1, "buttons": ["LeftBumper"]}
+    }));
+    pump_until(&mut harness, |app| {
+        (app.head_xyz_mm()[0] - (x_before + 1.0)).abs() < 1e-6
+    });
 
-    // Open full GamepadPendant modal and verify Esc halts & closes modal.
-    harness.get_by_label("MPG Pendant…").click();
-    harness.run_steps(2);
-    assert_eq!(
-        harness.state().dialogs.active_modal,
-        ActiveModal::GamepadPendant
-    );
-    let halts_esc = harness.state().safety.halt_count;
-    harness.key_press(Key::Escape);
-    harness.run_steps(2);
-    assert_eq!(harness.state().dialogs.active_modal, ActiveModal::None);
-    assert!(harness.state().safety.halt_count > halts_esc);
-
-    // Clear E-stop latch (release all inputs), re-arm app, then press East (B) WITHOUT Deadman.
-    handle.set_state(dev_id, RawGamepadState::default());
-    harness.run_steps(2);
+    // 5. Press East (B) WITHOUT Deadman -> immediate EmergencyHalt in MlaserApp!
     harness.state_mut().safety.safety_state = SafetyState::Armed {
         keep_after_next_job: false,
     };
-    let halts_before_b = harness.state().safety.halt_count;
-    handle.set_state(
-        dev_id,
-        RawGamepadState {
-            pressed: ButtonMask::EMPTY.with(GamepadButton::East),
-            ..RawGamepadState::default()
-        },
-    );
+    harness.run_steps(1);
+    let halts_before = harness.state().safety.halt_count;
+    send_vg(json!({
+        "state": {"buttons": ["East"]}
+    }));
+    pump_until(&mut harness, |app| app.safety.halt_count > halts_before);
+    assert_eq!(harness.state().safety.safety_state, SafetyState::Disarmed);
+
+    // 6. Disable add-on -> button disappears and child process shuts down cleanly.
+    drop(vstream);
+    harness.state_mut().dispatch_command("app.plugin_manager");
+    harness.run_steps(2);
+    harness.get_by_label("Disable Gamepad MPG Pendant").click();
+    harness.run_steps(2);
+    harness.state_mut().close_modal();
     harness.run_steps(2);
     assert!(
-        harness.state().safety.halt_count > halts_before_b,
-        "East (B) without deadman must trigger immediate EmergencyHalt"
+        harness.query_by_label("MPG Pendant...").is_none(),
+        "MPG Pendant button must disappear immediately after disabling"
     );
-    assert_eq!(harness.state().safety.safety_state, SafetyState::Disarmed);
-    assert_eq!(svc.snapshot().active_axis, MpgAxis::Off);
-    assert!(matches!(
-        svc.snapshot().interlock,
-        MpgInterlockState::EStopLatched
-    ));
+    assert!(
+        harness
+            .state()
+            .plugin_manager()
+            .pendant_contributions()
+            .is_empty()
+    );
+
+    repo_stop.store(true, Ordering::Relaxed);
+    let _ = repo_srv.join();
 }
