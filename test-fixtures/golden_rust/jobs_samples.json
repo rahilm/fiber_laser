@@ -1,0 +1,838 @@
+{
+  "cases": {
+    "chf/sample_v5#bands_nosmooth_ppm1000": {
+      "approx": {
+        "estimate_total_s": 9.093249188852122,
+        "laser_on_length_mm": 588.9918734724248,
+        "process_time_s": 0.0,
+        "pulse_carry": [
+          -0.001361176196567726,
+          -0.00452896276106074
+        ],
+        "rapid_length_mm": 502.38315548095005
+      },
+      "cut_blocks": "d3771f250fb382b2cab60b660012ce4503aeabadc5d7bfe913ece0e552c544db",
+      "duration_s": 11.935,
+      "end_pulses": [
+        0,
+        0
+      ],
+      "frames": "936c0af25ae0d29a386b7d411e52c5e7fb82d249e984033e2a401ae2aef976a6",
+      "host_dependent": false,
+      "items": 11937,
+      "markers": "64a882766c8360e9eb41f2443349703a1d6e59222b0951683af3326a4b81d988",
+      "n_frames": 121,
+      "overspeed_periods": 2842,
+      "pierces": 4,
+      "process_items": 2,
+      "start_pulses": [
+        0,
+        0
+      ],
+      "steps": 11935,
+      "wire": "1b13b9be438c081905d2abdef0cf5308d13df7ccca1c40469b93e0a04634d058"
+    },
+    "chf/sample_v5#default": {
+      "approx": {
+        "estimate_total_s": 8.638278528941465,
+        "laser_on_length_mm": 589.3003761145716,
+        "process_time_s": 0.0,
+        "pulse_carry": [
+          -0.0017361437623003352,
+          -0.0007111876140855067
+        ],
+        "rapid_length_mm": 301.38564305853225
+      },
+      "cut_blocks": "952983f579ab05fbe31fdc9ba346c6df3eabcf1208e5d5abf29357ca3f914393",
+      "duration_s": 8.638,
+      "end_pulses": [
+        20000,
+        2000
+      ],
+      "frames": "1f66a851d479df06785250662e256b2c115107b75511f0633f324f3c481a6194",
+      "host_dependent": false,
+      "items": 8640,
+      "markers": "363f16c257fa0fdbe5c1cc20b854a8c9a2e89fe0d2ff2f601625ffb84e129f1f",
+      "n_frames": 88,
+      "overspeed_periods": 0,
+      "pierces": 4,
+      "process_items": 2,
+      "start_pulses": [
+        0,
+        0
+      ],
+      "steps": 8638,
+      "wire": "5a5ae80f201087cc292af198002051dc3405fef2b69af3ea80f3362a083bb504"
+    },
+    "chf/sample_v9#bands_nosmooth_ppm1000": {
+      "approx": {
+        "estimate_total_s": 190.47202612446418,
+        "laser_on_length_mm": 7836.459594958308,
+        "process_time_s": 0.0,
+        "pulse_carry": [
+          -0.17650965385833928,
+          -0.9916646797626143
+        ],
+        "rapid_length_mm": 7705.113643310381
+      },
+      "cut_blocks": "27ce27d085764d5de8f4fa6c4de366fcf070f38109087397a8500845965823ce",
+      "duration_s": 227.809,
+      "end_pulses": [
+        1,
+        1
+      ],
+      "frames": "3bd528eb134a18b7a31bc4b54ea46a78786e09055b080499f654a442bc05c75a",
+      "host_dependent": false,
+      "items": 227811,
+      "markers": "b896cc00cea45463775319adca378b6a4fb575a38746a5097cbb858909c70a0f",
+      "n_frames": 2302,
+      "overspeed_periods": 37365,
+      "pierces": 289,
+      "process_items": 2,
+      "start_pulses": [
+        0,
+        0
+      ],
+      "steps": 227809,
+      "wire": "fc7060ae7ea83d529b8fa64f73a9264177042b41e79737d7dcf52e6023cd7665"
+    },
+    "chf/sample_v9#default": {
+      "approx": {
+        "estimate_total_s": 195.5674339655948,
+        "laser_on_length_mm": 7841.136902061345,
+        "process_time_s": 0.0,
+        "pulse_carry": [
+          0.02203526853528694,
+          -0.7994304521699425
+        ],
+        "rapid_length_mm": 9573.003849617415
+      },
+      "cut_blocks": "c41248bb9b8aeeb0b025a3a01c86d62a368e0c9812286e2c7d88d4caa418c265",
+      "duration_s": 195.548,
+      "end_pulses": [
+        11963,
+        11508
+      ],
+      "frames": "91362d3623267d43867d435f6b3405919c97fba8818bb241424ffde65bc5ac21",
+      "host_dependent": false,
+      "items": 195550,
+      "markers": "0764d38cfed1aef8cf7645c12b467b68b8ef54374f92471863be5e78347ef26e",
+      "n_frames": 1976,
+      "overspeed_periods": 0,
+      "pierces": 289,
+      "process_items": 2,
+      "start_pulses": [
+        0,
+        0
+      ],
+      "steps": 195548,
+      "wire": "6ddca3d347b50d67be5bc276faae4cfb0fcdaaa5727ddab3930c7a3af4662f11"
+    },
+    "dxf/basic_r2000#bands_nosmooth_ppm1000": {
+      "approx": {
+        "estimate_total_s": 9.681307633094335,
+        "laser_on_length_mm": 563.2109913047661,
+        "process_time_s": 0.0,
+        "pulse_carry": [
+          -0.04060611992848351,
+          -0.997768036183448
+        ],
+        "rapid_length_mm": 494.1175306208622
+      },
+      "cut_blocks": "d152f310c7dedb1e90147e015d96d9a1b59a422392cd1c2493a6fbf7283c7732",
+      "duration_s": 12.375,
+      "end_pulses": [
+        0,
+        1
+      ],
+      "frames": "e1be236809bd7b79bc3510aba045b0ab5302ae3aca23c5e01e0dc09dea278d67",
+      "host_dependent": false,
+      "items": 12377,
+      "markers": "871f3fb9452e89c06281b68cfb42bccb6fbaca1b1842825bf749b28dae049ff6",
+      "n_frames": 126,
+      "overspeed_periods": 2696,
+      "pierces": 6,
+      "process_items": 2,
+      "start_pulses": [
+        0,
+        0
+      ],
+      "steps": 12375,
+      "wire": "ecd9cdb6c3fe6ce2c27cd1fa6c5ddf24ee6b29454ba86744eb752c88f1cf192e"
+    },
+    "dxf/basic_r2000#default": {
+      "approx": {
+        "estimate_total_s": 9.121005355625353,
+        "laser_on_length_mm": 563.4503546110253,
+        "process_time_s": 0.0,
+        "pulse_carry": [
+          0.9964400811378868,
+          0.0002996920614226628
+        ],
+        "rapid_length_mm": 375.06980504962826
+      },
+      "cut_blocks": "dcbf45cf6f190d7b3ecee2b8e5b6f0f4ab9f76816447715a5ca77a54f26c9d2a",
+      "duration_s": 9.119,
+      "end_pulses": [
+        20999,
+        1000
+      ],
+      "frames": "de20ed8cba0b6693e47c6edc1c60a50904c3fb732ee4e3941b722c15ac180328",
+      "host_dependent": false,
+      "items": 9121,
+      "markers": "e87969c6aff4c705d14589dc4561a4cce742d17d9db838325c26dad4c94db326",
+      "n_frames": 93,
+      "overspeed_periods": 0,
+      "pierces": 6,
+      "process_items": 2,
+      "start_pulses": [
+        0,
+        0
+      ],
+      "steps": 9119,
+      "wire": "49fdfdd442f01373d04c5a40d9f6e1797098b4fede3aa4b08f436d25821e8d2f"
+    },
+    "dxf/extrusion#bands_nosmooth_ppm1000": {
+      "approx": {
+        "estimate_total_s": 2.678516135908621,
+        "laser_on_length_mm": 74.02130088813988,
+        "process_time_s": 0.0,
+        "pulse_carry": [
+          -0.00611224967041224,
+          -0.00182561032631412
+        ],
+        "rapid_length_mm": 236.20929836681813
+      },
+      "cut_blocks": "b9ba3118f67bd2e22c3a7c81722b9f497ee5430cdf28141708c3bf7d9bf19e2c",
+      "duration_s": 3.7880000000000003,
+      "end_pulses": [
+        0,
+        0
+      ],
+      "frames": "2b2fce0c92c41242828740a007634b64a4e8900191f30983d4e709a4b27ab988",
+      "host_dependent": false,
+      "items": 3790,
+      "markers": "4edb06cfee0617d0ba55922e3e08b625d8e851cd6e257fe9aa042c73ce595f2c",
+      "n_frames": 39,
+      "overspeed_periods": 1112,
+      "pierces": 4,
+      "process_items": 2,
+      "start_pulses": [
+        0,
+        0
+      ],
+      "steps": 3788,
+      "wire": "08128235728fa57db71189c3d43a2dbdcd7fb0b578e6aea8169590ce4554f9c4"
+    },
+    "dxf/extrusion#default": {
+      "approx": {
+        "estimate_total_s": 2.3750124137169495,
+        "laser_on_length_mm": 74.2155190990787,
+        "process_time_s": 0.0,
+        "pulse_carry": [
+          -0.0007347666606312587,
+          0.0001952748472722199
+        ],
+        "rapid_length_mm": 166.51629100328265
+      },
+      "cut_blocks": "1519e1cde5746bc7cf83e50c0f553e7838b2b51c00f2cabc43f15d02386e84c5",
+      "duration_s": 2.375,
+      "end_pulses": [
+        2000,
+        1500
+      ],
+      "frames": "e32a1b8f7d3072e41bb438bd2ac6d73d17a3d20a89a0e83bcb2f8e66d8b6f23d",
+      "host_dependent": false,
+      "items": 2377,
+      "markers": "c02a1bce66ca210ae967ccb56ce50247c2ce0489cb5b8233f1b942cb49f15bdc",
+      "n_frames": 24,
+      "overspeed_periods": 0,
+      "pierces": 4,
+      "process_items": 2,
+      "start_pulses": [
+        0,
+        0
+      ],
+      "steps": 2375,
+      "wire": "ebd7142a1ffa68f4e59d992a185f5aae512c5f44cc4a0decc71eb5f5a5693f5e"
+    },
+    "dxf/gear#bands_nosmooth_ppm1000": {
+      "approx": {
+        "estimate_total_s": 20.40392196590854,
+        "laser_on_length_mm": 624.6089167054001,
+        "process_time_s": 0.0,
+        "pulse_carry": [
+          -0.012823063400620782,
+          -0.00043478794528439835
+        ],
+        "rapid_length_mm": 238.82708748254217
+      },
+      "cut_blocks": "c35b546dfb0d1628ab125dba858177baacc3c538bc47ae548b814821da3155c2",
+      "duration_s": 21.64,
+      "end_pulses": [
+        0,
+        0
+      ],
+      "frames": "80ddb4d71edfc42d2097d298dba01b1a854bde280d154b5e099416bd0980e34e",
+      "host_dependent": false,
+      "items": 21642,
+      "markers": "adb3c97c2a954df3093b14c2bbe21189d30d9070cf8d61b36b5cd0e7ba8f78f7",
+      "n_frames": 219,
+      "overspeed_periods": 1238,
+      "pierces": 2,
+      "process_items": 2,
+      "start_pulses": [
+        0,
+        0
+      ],
+      "steps": 21640,
+      "wire": "61de79cae055e9e81413c6ae264b36374a70c5ef716bdf2187c13d15eeba516d"
+    },
+    "dxf/gear#default": {
+      "approx": {
+        "estimate_total_s": 20.262148172837463,
+        "laser_on_length_mm": 626.3986677188037,
+        "process_time_s": 0.0,
+        "pulse_carry": [
+          -0.0011030110307543861,
+          0.9994166999683527
+        ],
+        "rapid_length_mm": 118.83692925805124
+      },
+      "cut_blocks": "9a3b12c24b2169dead5d421903a669d04de5745971c4accfd1d9b1f00ea19afc",
+      "duration_s": 20.261,
+      "end_pulses": [
+        10600,
+        4599
+      ],
+      "frames": "8157f1af946bed932c02eb74e26f6c5196e0cf3fdc99f65c5a10f1f27094b7f8",
+      "host_dependent": false,
+      "items": 20263,
+      "markers": "a6dfe3606d87c841e7154223a6abd438f4a09dbf121c35f3a5ead7fc17c612be",
+      "n_frames": 205,
+      "overspeed_periods": 0,
+      "pierces": 2,
+      "process_items": 2,
+      "start_pulses": [
+        0,
+        0
+      ],
+      "steps": 20261,
+      "wire": "ad417d3ac74ceb397771f5f991a7cc1bd80db09d2aa3b280ac3a6fc1cd333b30"
+    },
+    "dxf/inserts#bands_nosmooth_ppm1000": {
+      "approx": {
+        "estimate_total_s": 5.838331326323084,
+        "laser_on_length_mm": 219.24934528568838,
+        "process_time_s": 0.0,
+        "pulse_carry": [
+          -0.005041959509743066,
+          -0.9865846553479631
+        ],
+        "rapid_length_mm": 269.83666972402995
+      },
+      "cut_blocks": "850927c903cf4d129bd6a22f2f6edef44a190481c2f6a308cc59cbb754b85779",
+      "duration_s": 7.166,
+      "end_pulses": [
+        0,
+        1
+      ],
+      "frames": "09245ed297a13f307b8684522cb8860c8b160c62260d822d27fdc9a94f54309f",
+      "host_dependent": false,
+      "items": 7168,
+      "markers": "f28f4a3e791d9a1913e0a8dfd92f1a670a0caed42d4b1680599ce327cce7c496",
+      "n_frames": 73,
+      "overspeed_periods": 1328,
+      "pierces": 6,
+      "process_items": 2,
+      "start_pulses": [
+        0,
+        0
+      ],
+      "steps": 7166,
+      "wire": "65421fe2fe8a10b165732ceb343f6ea15dcb29756438051e504faeb1611240dd"
+    },
+    "dxf/inserts#default": {
+      "approx": {
+        "estimate_total_s": 5.1676473991189065,
+        "laser_on_length_mm": 219.65807636140542,
+        "process_time_s": 0.0,
+        "pulse_carry": [
+          0.44753850440207804,
+          0.4577543601152956
+        ],
+        "rapid_length_mm": 233.30799988937915
+      },
+      "cut_blocks": "c70b10138cd9d7b71909649231d19d0c993bbea4a6f733a2d6096128ab10041d",
+      "duration_s": 5.166,
+      "end_pulses": [
+        5117,
+        4776
+      ],
+      "frames": "e858f1f1aaf2e9142b23c272473f4a1e6a738c269415c145a862d66bd50fde7a",
+      "host_dependent": false,
+      "items": 5168,
+      "markers": "973bac82c30c4737c2d488ab48885e963c60f07dc7fc2e24d85416f63c22a970",
+      "n_frames": 53,
+      "overspeed_periods": 0,
+      "pierces": 6,
+      "process_items": 2,
+      "start_pulses": [
+        0,
+        0
+      ],
+      "steps": 5166,
+      "wire": "a1bb38ab417da83cfd725abb60373c22d5a6e5b613ab85cc23dd6977bb216478"
+    },
+    "dxf/inserts2#bands_nosmooth_ppm1000": {
+      "approx": {
+        "estimate_total_s": 8.371841477835959,
+        "laser_on_length_mm": 362.57426485632004,
+        "process_time_s": 0.0,
+        "pulse_carry": [
+          -0.01147415979939126,
+          -0.9848727797930019
+        ],
+        "rapid_length_mm": 402.3984154276174
+      },
+      "cut_blocks": "584d96e2ace106f18403fb776a2d3692ef568c23e6bd332162204ea6f47e5a87",
+      "duration_s": 10.326,
+      "end_pulses": [
+        0,
+        1
+      ],
+      "frames": "abbcd3d42d4a81514b31948b6d2ea927317a8d2338b0041b3ad8f89c64e50afb",
+      "host_dependent": false,
+      "items": 10328,
+      "markers": "f9b97c976b87a3bb5c71b1a4be563fcfaf4d1ad150c6898da34461adf854f489",
+      "n_frames": 105,
+      "overspeed_periods": 1954,
+      "pierces": 9,
+      "process_items": 2,
+      "start_pulses": [
+        0,
+        0
+      ],
+      "steps": 10326,
+      "wire": "502399188be99a28bc31031aad2a0af94fd82dfc52db6bd1a89a8c8197a1ed31"
+    },
+    "dxf/inserts2#default": {
+      "approx": {
+        "estimate_total_s": 7.7121364304026825,
+        "laser_on_length_mm": 363.1634832474315,
+        "process_time_s": 0.0,
+        "pulse_carry": [
+          -0.4470679042990364,
+          -0.019591983504204272
+        ],
+        "rapid_length_mm": 283.47893323159394
+      },
+      "cut_blocks": "53e44a1e448fe2f1ad0d6f9490b81a62ee4cb5f74c03de378f8b4bd3a039c878",
+      "duration_s": 7.712,
+      "end_pulses": [
+        9854,
+        3182
+      ],
+      "frames": "d9a0b880ad7c9c4224f79a599409421e83a16ba06e19a182bed4bba05ffdbaaf",
+      "host_dependent": false,
+      "items": 7714,
+      "markers": "3e5817e72a5cc5e752bbd4f594aa232ee6fb9d4743052278737f82560c8120dc",
+      "n_frames": 78,
+      "overspeed_periods": 0,
+      "pierces": 9,
+      "process_items": 2,
+      "start_pulses": [
+        0,
+        0
+      ],
+      "steps": 7712,
+      "wire": "7bd92ac546ce4739e3053a3c56e4312115abf51cf465b171ea7643185a9cbcaf"
+    },
+    "dxf/mix#bands_nosmooth_ppm1000": {
+      "approx": {
+        "estimate_total_s": 7.337399308203671,
+        "laser_on_length_mm": 366.80112429990646,
+        "process_time_s": 0.0,
+        "pulse_carry": [
+          -0.9915726218592482,
+          -0.0043692870255943594
+        ],
+        "rapid_length_mm": 445.5574148270375
+      },
+      "cut_blocks": "5cc8bbbcdf88dec385d87c25fc1ceb5970c0e1e9b0f3ac3479a15e80ab55dd40",
+      "duration_s": 9.788,
+      "end_pulses": [
+        1,
+        0
+      ],
+      "frames": "362ad2affa016f914fcf3ddd5413c387e49431e0b3466fe9033eb4af07bc6d57",
+      "host_dependent": false,
+      "items": 9790,
+      "markers": "3e49e3d454c07d7a900786a6c08bacd7c69f42c661557479d0b09baa5ed40251",
+      "n_frames": 99,
+      "overspeed_periods": 2450,
+      "pierces": 8,
+      "process_items": 2,
+      "start_pulses": [
+        0,
+        0
+      ],
+      "steps": 9788,
+      "wire": "f468fa48e42018f12574fae97e1777c9591c044971b8024f87629ddf7f3402ea"
+    },
+    "dxf/mix#default": {
+      "approx": {
+        "estimate_total_s": 7.368720681680771,
+        "laser_on_length_mm": 367.3798780652123,
+        "process_time_s": 0.0,
+        "pulse_carry": [
+          -0.0002601866956819609,
+          -0.999882119716526
+        ],
+        "rapid_length_mm": 464.8804374806315
+      },
+      "cut_blocks": "1e0a0bee52306b019e0b9d044b747f96a27ba52785d9cd8474642579d08602dd",
+      "duration_s": 7.369,
+      "end_pulses": [
+        2000,
+        1001
+      ],
+      "frames": "df37fd99a909b82daa02b8ff4e0c9a775d533f66fc410d699e8230f190eb4b7d",
+      "host_dependent": false,
+      "items": 7371,
+      "markers": "7a55f8064b12661bf6548a981d2a4f8218f34c3816dcbb2cbdaa8c8b26b57b5a",
+      "n_frames": 75,
+      "overspeed_periods": 0,
+      "pierces": 8,
+      "process_items": 2,
+      "start_pulses": [
+        0,
+        0
+      ],
+      "steps": 7369,
+      "wire": "4769dfcf5c158719f835e5cbe91fa0c8dd8547517f4ff3bbe5e3a416932d4f65"
+    },
+    "dxf/r12_polyline#bands_nosmooth_ppm1000": {
+      "approx": {
+        "estimate_total_s": 4.468541235150978,
+        "laser_on_length_mm": 247.72851649660643,
+        "process_time_s": 0.0,
+        "pulse_carry": [
+          -0.0018912164377518081,
+          -0.9942417118698601
+        ],
+        "rapid_length_mm": 229.34253111582123
+      },
+      "cut_blocks": "87ccbb75947524fbe415f64e0d87f13f677677744a685677b2ff8dd0c03973cf",
+      "duration_s": 5.671,
+      "end_pulses": [
+        0,
+        1
+      ],
+      "frames": "3bb83cce68baaa74e37b4b97dd6ccc6957664105e4369df32e6f97d037b8116e",
+      "host_dependent": false,
+      "items": 5673,
+      "markers": "ac39d9d47816288fe6b32166e4fe7325e94c84277145f13b44e9186cdd266f1c",
+      "n_frames": 58,
+      "overspeed_periods": 1205,
+      "pierces": 3,
+      "process_items": 2,
+      "start_pulses": [
+        0,
+        0
+      ],
+      "steps": 5671,
+      "wire": "2232ee2aabe4f14015c0d591186164f5fb7cd8a2428ddd9a5460a0aef22b8d13"
+    },
+    "dxf/r12_polyline#default": {
+      "approx": {
+        "estimate_total_s": 3.8348249980858533,
+        "laser_on_length_mm": 247.86222987675328,
+        "process_time_s": 0.0,
+        "pulse_carry": [
+          -0.0008415826662010684,
+          -0.9998650149342785
+        ],
+        "rapid_length_mm": 114.33981132056604
+      },
+      "cut_blocks": "40ad59e37b22be782c80b015264d3e60ba270f97a58c59de00faf2868840adbe",
+      "duration_s": 3.834,
+      "end_pulses": [
+        7000,
+        1
+      ],
+      "frames": "d51b07cf335f1b0870f5827eecfffac82da6485ef73fefbb03ae26a0164057b7",
+      "host_dependent": false,
+      "items": 3836,
+      "markers": "0c14bd83f67db974aafd6384270643a7e2620e72407dd07013c4d8fca7762df5",
+      "n_frames": 39,
+      "overspeed_periods": 0,
+      "pierces": 3,
+      "process_items": 2,
+      "start_pulses": [
+        0,
+        0
+      ],
+      "steps": 3834,
+      "wire": "43ee1dc1d01755c2c6bb82d24a8d867e6440b1d29f4c5ddbffb2e770b643b6b4"
+    },
+    "dxf/spline_ellipse#bands_nosmooth_ppm1000": {
+      "approx": {
+        "estimate_total_s": 3.808829526875085,
+        "laser_on_length_mm": 191.9072766367631,
+        "process_time_s": 0.0,
+        "pulse_carry": [
+          -0.998801256429438,
+          -0.0003633120847270632
+        ],
+        "rapid_length_mm": 297.4252853247364
+      },
+      "cut_blocks": "cf22863fccec9dd941c4ababe92975fee41dfdb4070f823099d02e0709c218e7",
+      "duration_s": 5.357,
+      "end_pulses": [
+        1,
+        0
+      ],
+      "frames": "b6342fe29a794bc00740e48c6396752170f4c459cac9d579c5a8374d426dd6d3",
+      "host_dependent": false,
+      "items": 5359,
+      "markers": "8c1c635ca11f1ca62bd47a1c9df36a7f0e8942bf4062dc01a0362d1ac914e5ac",
+      "n_frames": 55,
+      "overspeed_periods": 1549,
+      "pierces": 4,
+      "process_items": 2,
+      "start_pulses": [
+        0,
+        0
+      ],
+      "steps": 5357,
+      "wire": "fe0c8294fd0371948c2f78e2a0c6b53cb2fef036de817ead7030691f108d8506"
+    },
+    "dxf/spline_ellipse#default": {
+      "approx": {
+        "estimate_total_s": 3.709578864815444,
+        "laser_on_length_mm": 192.22034454349065,
+        "process_time_s": 0.0,
+        "pulse_carry": [
+          0.9996802564514222,
+          -0.9983868669115425
+        ],
+        "rapid_length_mm": 230.65081576912664
+      },
+      "cut_blocks": "47df51316f75e3d05fd3dbf9dd2e411ff0cdc1f458bc316391e6bba265c8a5b7",
+      "duration_s": 3.709,
+      "end_pulses": [
+        7999,
+        1
+      ],
+      "frames": "557c8f0cb2f9d689b81f64b9151070f064dcf9f5e00831414b69964760d20b39",
+      "host_dependent": false,
+      "items": 3711,
+      "markers": "19a156e7be7243c917cb6864f4ebf1ae734aa731148efb2d5daaaf26f285c4cb",
+      "n_frames": 38,
+      "overspeed_periods": 0,
+      "pierces": 4,
+      "process_items": 2,
+      "start_pulses": [
+        0,
+        0
+      ],
+      "steps": 3709,
+      "wire": "1e550370d6cee72910669225c8647ebd564304e38976f6ee580bd7c2b917a6f4"
+    },
+    "dxf/spline_rational_acad#bands_nosmooth_ppm1000": {
+      "approx": {
+        "estimate_total_s": 0.8790383763764331,
+        "laser_on_length_mm": 31.41018437633709,
+        "process_time_s": 0.0,
+        "pulse_carry": [
+          -0.002328836552621283,
+          -0.9980166106041892
+        ],
+        "rapid_length_mm": 64.7213595499958
+      },
+      "cut_blocks": "e770c4a53b25d1e194ef862b87cf4568e3af016fed298502ec6e6878fbba629c",
+      "duration_s": 1.181,
+      "end_pulses": [
+        0,
+        1
+      ],
+      "frames": "8a864157b621095a06e7c60ed06ae48c648a68816e309004fc79f26ab1489f8b",
+      "host_dependent": false,
+      "items": 1183,
+      "markers": "898d8af81ecf99eb26a0c523f19e65adad6dba00eba600bb74e106f6874326e9",
+      "n_frames": 12,
+      "overspeed_periods": 303,
+      "pierces": 1,
+      "process_items": 2,
+      "start_pulses": [
+        0,
+        0
+      ],
+      "steps": 1181,
+      "wire": "aec9ccbc9065a18232de0b43f645f787824d2e83d0a0ba90788200126731a36c"
+    },
+    "dxf/spline_rational_acad#default": {
+      "approx": {
+        "estimate_total_s": 0.633406679405549,
+        "laser_on_length_mm": 31.44470838185961,
+        "process_time_s": 0.0,
+        "pulse_carry": [
+          0.9993582694067425,
+          3.6923686472824303e-7
+        ],
+        "rapid_length_mm": 20.0
+      },
+      "cut_blocks": "5b5f60a0dd29a80eaed44726fa66301b2730ad1d93dc315f1f455da569590bf1",
+      "duration_s": 0.633,
+      "end_pulses": [
+        3999,
+        2000
+      ],
+      "frames": "f546a428edd77de56a43c733ef0a107e204524fed2030262dceccd5d10580e16",
+      "host_dependent": false,
+      "items": 635,
+      "markers": "898d8af81ecf99eb26a0c523f19e65adad6dba00eba600bb74e106f6874326e9",
+      "n_frames": 7,
+      "overspeed_periods": 0,
+      "pierces": 1,
+      "process_items": 2,
+      "start_pulses": [
+        0,
+        0
+      ],
+      "steps": 633,
+      "wire": "210fef09427a9f025c47bdb20d54e7e98a3064083186fc4efdbb9e778c9b6374"
+    },
+    "dxf/text_points#bands_nosmooth_ppm1000": {
+      "approx": {
+        "estimate_total_s": 7.078889969419089,
+        "laser_on_length_mm": 134.19329110224947,
+        "process_time_s": 0.0,
+        "pulse_carry": [
+          -0.006249824518540947,
+          -0.9941759625183135
+        ],
+        "rapid_length_mm": 116.05960338773443
+      },
+      "cut_blocks": "7aa727e32b7fd61760a6bc26bc74d3fed37f670be89edfc5dfe543bba90255d5",
+      "duration_s": 7.523000000000001,
+      "end_pulses": [
+        0,
+        1
+      ],
+      "frames": "bec311797de92978d541dde21be06078c74da5669f69d9db4bf9263f4d1e74b2",
+      "host_dependent": false,
+      "items": 7525,
+      "markers": "e41ab7a8b9abe4ed368070b5bc10194639081efdc3afdbfd3200198d65d6e4c7",
+      "n_frames": 76,
+      "overspeed_periods": 445,
+      "pierces": 7,
+      "process_items": 2,
+      "start_pulses": [
+        0,
+        0
+      ],
+      "steps": 7523,
+      "wire": "d007fdada57713a705cf0b36b43868e17e9669e65fd265ebb5f32c0e489f47a3"
+    },
+    "dxf/text_points#default": {
+      "approx": {
+        "estimate_total_s": 6.739687404165182,
+        "laser_on_length_mm": 133.58742246007134,
+        "process_time_s": 0.0,
+        "pulse_carry": [
+          0.9993538858142689,
+          0.5638897333882975
+        ],
+        "rapid_length_mm": 76.43180549361219
+      },
+      "cut_blocks": "d670b8d49b967b40e68fcf9c01006b66d3a56324dd47890230360e863ea5cc98",
+      "duration_s": 6.738,
+      "end_pulses": [
+        4999,
+        2008
+      ],
+      "frames": "ffc743ec1b2bfb5fc624ab4dd7990aeebf7a5aece74c137a00926d6ce171a0b0",
+      "host_dependent": false,
+      "items": 6740,
+      "markers": "bd19481aa86d33f851ed2e134d57fc91f6b5a6d330fe0e9da90529640e4b5b4e",
+      "n_frames": 69,
+      "overspeed_periods": 0,
+      "pierces": 7,
+      "process_items": 2,
+      "start_pulses": [
+        0,
+        0
+      ],
+      "steps": 6738,
+      "wire": "52bd38c1cb34d1496c8fdebe46d8c0be395be498303a27bf27f1aefe06c687c3"
+    },
+    "dxf/visibility#bands_nosmooth_ppm1000": {
+      "approx": {
+        "estimate_total_s": 1.053080744657875,
+        "laser_on_length_mm": 19.999000000000013,
+        "process_time_s": 0.0,
+        "pulse_carry": [
+          -0.9999359209939787,
+          -0.9987744805542835
+        ],
+        "rapid_length_mm": 65.76491222541475
+      },
+      "cut_blocks": "a428db8e9bf103a0c9f88e022818732e27a6373c3deb6beedd0dd293c71dc056",
+      "duration_s": 1.292,
+      "end_pulses": [
+        1,
+        1
+      ],
+      "frames": "cec8e06ad5bc98bb3be49ecf2c7ca8ee69d2808c393a518a086a3503883443fb",
+      "host_dependent": false,
+      "items": 1294,
+      "markers": "89ff536485fa35f7a8ad6088d4074a1637e4e7bd788cfc391d1de0dcf06ed4cb",
+      "n_frames": 14,
+      "overspeed_periods": 240,
+      "pierces": 2,
+      "process_items": 2,
+      "start_pulses": [
+        0,
+        0
+      ],
+      "steps": 1292,
+      "wire": "576a7dc06ef370dfbcb4f38ef0cf8a356786188edfadbf0cd76b91a84f7cd497"
+    },
+    "dxf/visibility#default": {
+      "approx": {
+        "estimate_total_s": 0.8363527587606446,
+        "laser_on_length_mm": 19.989999999999988,
+        "process_time_s": 0.0,
+        "pulse_carry": [
+          0.9993963951641502,
+          0.9999192143658207
+        ],
+        "rapid_length_mm": 34.14213562373095
+      },
+      "cut_blocks": "c00ecf444ae72f6bc4e9829482694e14c1b0a159368fa90d39c7c5cd4bcfc073",
+      "duration_s": 0.836,
+      "end_pulses": [
+        2999,
+        999
+      ],
+      "frames": "e81d22d1b900ea1f33ded6d02e199e5cc4acccbfd742d92dd223cea98b96d3b9",
+      "host_dependent": false,
+      "items": 838,
+      "markers": "99df255ea7ba4118b9b5643f2936d248812acd0da26ccfce13a2cc622557a0c9",
+      "n_frames": 9,
+      "overspeed_periods": 0,
+      "pierces": 2,
+      "process_items": 2,
+      "start_pulses": [
+        0,
+        0
+      ],
+      "steps": 836,
+      "wire": "eee0618e98f903708a1fbf51e04ecf8302c003e04088b18a17d28dcfd68e3bfc"
+    }
+  },
+  "format": 1,
+  "group": "jobs_samples"
+}

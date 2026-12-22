@@ -1,0 +1,31 @@
+[package]
+name = "mlaser-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "mlaser-cli"
+path = "src/main.rs"
+
+[dependencies]
+mlaser-model = { workspace = true }
+mlaser-geom = { workspace = true }
+mlaser-i18n = { workspace = true }
+mlaser-parity-ports = { workspace = true }
+mlaser-formats-cad = { workspace = true }
+mlaser-cam-nc = { workspace = true }
+mlaser-nest = { workspace = true }
+mlaser-io = { workspace = true }
+mlaser-ops = { workspace = true }
+mlaser-diag-report = { workspace = true }
+mlaser-services = { workspace = true }
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+tempfile = { workspace = true }
+serde_json = { workspace = true }

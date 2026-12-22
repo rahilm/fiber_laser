@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ParameterRoot>
+	<PAxisParam>
+		<A0 EnableType="1" AxisIndex="0" DoubleDriver="0" PulseEquivalent="1" MaxLength="1500" LimitSwitchType="0" EncoderReverse="0" />
+		<A1 EnableType="0" AxisIndex="1" DoubleDriver="1" PulseEquivalent="1" MaxLength="3000" LimitSwitchType="0" EncoderReverse="0" />
+		<A2 EnableType="0" AxisIndex="2" DoubleDriver="1" PulseEquivalent="1" MaxLength="3000" LimitSwitchType="0" EncoderReverse="0" />
+		<A3 EnableType="2" AxisIndex="3" DoubleDriver="0" PulseEquivalent="1" MaxLength="1500" LimitSwitchType="0" EncoderReverse="0" />
+		<AX DoubleDriverAlarm="1" DoubleDriverToleranceLength="3.0" DoubleDriverToleranceTime="100" Enable4Freq="1" SafeStopFactor="3" InterpolationCycle="1000" InitializationDelay="0" />
+	</PAxisParam>
+	<PHomeParam>
+		<HP UseZPulse="0" SampleSignal="1" LimitSwitchType="0" FastSpeed="50" SlowSpeed="10" EnableSecondTimeHome="0" />
+		<A0 HomeDirection="0" HomeOffset="10" />
+		<A1 HomeDirection="0" HomeOffset="10" />
+		<HPA3 HomeDirection="0" HomeOffset="10" SampleSignal="1" OriginSwitchType="0" FastSpeed="50" SlowSpeed="10" Acc="4000.0" AccTime_ms="125" WorkSpeed="50" IdelSpeed="100" />
+	</PHomeParam>
+	<PZFParam>
+		<ZF ZFType="0" SerialPort="0" SerialBaudRate="0" DOFollow="0" DODrill="0" DOJogUp="0" DOJogDown="0" DIWarning="0" DIFollowReady="0" DIDrillReady="0" />
+	</PZFParam>
+	<PLaserParam>
+		<LGP LaserType="0" LaserControlType="0" LaserDAPort="0" LaserDAType="0" DORemoteStart="0" DOLaserGate="0" DOLaser="0" DORedLight="0" LaserSerialPort="0" LaserSerialBaudRate="0" LaserMaxPower="0" CO2LaserControlType="2" CO2LaserDAPort="0" CO2LaserDAType="0" CO2DORemoteStart="0" CO2DOLaserGate="0" CO2DOLaser="0" CO2DORedLight="0" doCO2EnableOutput="0" />
+		<LPF LiftingPlatformType="0" />
+	</PLaserParam>
+	<PManuParam>
+		<MP LaserDAKeepOutput="1" XAxisGapCompensate="0" YAxisGapCompensate="0" CompensateType="0" OilDOPort="0" OilInterval="60" OilKeepTime="30" SecitonDORow="2" SecitonDOColumn="2" SecitonDOCloseDelayTime="5" SecitonDOOnlyOpenInManu="1" EnableVerCorrect="0" VerCorrectType="1" VerCorrectABLength="100.0" VerCorrectACLength="100.0" VerCorrectL1Length="100.0" VerCorrectL2Length="100.0" AlarmSignalIsTwinkle="0" AlarmSignalOnSecond="0.5" AlarmSignalOffSecond="0.5" AlarmRingIsTwinkle="0" AlarmRingOnSecond="0.5" AlarmRingOffSecond="0.5" WaitSignalIsTwinkle="0" WaitSignalOnSecond="0.5" WaitSignalOffSecond="0.5" ManuSignalIsTwinkle="0" ManuSignalOnSecond="0.5" ManuSignalOffSecond="0.5" DirectDrillMaxHeight="6.0" DirectSecondDrillMaxHeight="4.0" PreLaserOnFactor="0" EnableExchangePlatform="0" IsStopWaitZFDone="0" ExchangePlatformType="0" PlatformExchangeLength="2000" PlatformExchangeSpeed="100" PlatInPlaceClampDelay="0" PlatClampClearDelay="0" PlatWaitDccTimeout="0" PlatWaitInPlaceTimeout="0" IsZFGoOriginAfterDone="0" ZFSafeHeight="15" ZFFrogJumpType="0" EnableZFFrogJumpProtect="0" RollSheetType="0" SingleRollSheetLength="2000" SingleRollSheetSpeed="100" ManuDoneOutputDelay="500" IsEnablePWMPerContour="0" PlatAfterClampDelay="0" PlatBeforeClampDelay="0" PlatBeforeLoosenDelay="0" PlatAfterLoosenDelay="0" AutoCloseLoopManuAfterManuDone="0" JogStopDccFactor="1" EnableSmallCircleSpeedLimit="0" SmallCircleSpeedLimitRatio="0.6" ZFGoOriginDoneOutputDelay="200" EnablePLCProcess1="0" PLCProcess1AfterOpenADelay="0" PLCProcess1AfterOpenBDelay="0" PLCProcess1BeforeCloseDODelay="0" SelectedProcessMode="0" BeforeRollSheetDelay="0" EnableManuCrashProtect="0" ManuCrashProtectUpHeight="50" EnableManuCrashProtectMinHeight="20" ShowManufacturerName="0" CustomCompanyName="" RotatePlatformType="0" RotateAxisChangeDelay="200" EmptyMoveSpeedFactor="1.1" EmptyMoveAccFactor="1.5" EnablePlatformABSyncClamp="0" AfterRollSheetDelay="2000" RollSheetManuStartPortIndex="0" RollSheetManuStartPortType="0" IsAutoPauseAfterRollSheetDone="0" ClampDOChangeDelay="0" AfterClampDelay="0" EnableForwardBackwardRollsheet="0" SingleForwardRollLength="500" SingleBackwardLength="500" Use4thAxisForExtEncoderPosition="0" RollSheetEnableFindHome="0" CustomCompanyPassword="0" EnableOpenOperatePermission="0" CO2DisabledZAxis="0" PWMOutputSync="0" CO2PWMOutputSync="1" CO2EnableSecondSoftLimit="0" SecondSoftLimitOffsetX="0" SecondSoftLimitOffsetY="0" />
+		<AF AFType="0" SerialPort="0" SerialBaudRate="0" AFEnableAdvMCCSerial="0" />
+		<EC ECType="0" ECAxisPulseEq="1000" ECAxisServoDir="0" ECAxisMaxSpeed="1000" ECIOType="0" />
+		<MGP iProportionalOpenSleep="50" />
+	</PManuParam>
+	<PGasParam>
+		<MGP LowAir="0" LowO2="0" LowN2="0" HighAir="0" HighO2="0" HighN2="0" RatioAir="0" RatioO2="0" RatioH2="0" DAMaxPressure="10" RatioAirSwitch="0" RatioO2Switch="0" RatioN2Switch="0" CoolGas="0" NewDAMAxPressureAir="10" NewDAMAxPressureO2="10" NewDAMAxPressureN2="10" />
+	</PGasParam>
+	<PDOParam>
+		<DO WaitSignal="0" WaitSignalIsNormalOn="0" ManuSignal="0" AlarmSignal="0" AlarmRing="0" CustomDOStr="" SectionDOStr="" ClearAsh="0" Fn1Port="0" Fn1Type="1" Fn2Port="0" Fn2Type="1" ManuOutput="0" RollSheetOutput="0" ManuDoneOutput="0" GtAirEnableGasDAMap="0" GtO2EnableGasDAMap="0" GtN2EnableGasDAMap="0" PlatAClamp="0" PlatAFastMove="0" PlatASlowMove="0" PlatBClamp="0" PlatBFastMove="0" PlatBSlowMove="0" ZFGoOriginDone="0" PLCProcess1A="0" PLCProcess1B="0" RotateAxisChange="0" PlatAMoveEnable="0" PlatBMoveEnable="0" RollSheetMoveEnable="0" RollSheetFastMove="0" RollSheetSlowMove="0" BackRollMoveEnable="0" VFDMotorMoveLengthCalcFactor="1" VFDMotorSlowStartLength="100" VFDMotorSlowStopLength="100" RollSheetClampDO1="0" RollSheetClampDO2="0" />
+	</PDOParam>
+	<PDIParam>
+		<DI EStop="0" WaterWarning="0" WaterWarningType="0" LaserWarning="0" LaserWarningType="0" AlarmDIStr="" FunctionDIStr="" EPReady="0" PlatADecc="0" PlatBDecc="0" PlatAInPlace="0" PlatBInPlace="0" PlatALimit="0" PlatBLimit="0" PlatEnableBtn="0" PlatChangeStartBtn="0" PlatChangeStopBtn="0" RollSheetReady="0" DI1SmoothTime="0" DI2SmoothTime="0" DI3SmoothTime="0" DI4SmoothTime="0" DI5SmoothTime="0" DI6SmoothTime="0" DI7SmoothTime="0" DI8SmoothTime="0" DI9SmoothTime="0" DI10SmoothTime="0" DI11SmoothTime="0" DI12SmoothTime="0" DI13SmoothTime="0" DI14SmoothTime="0" DI15SmoothTime="0" DI16SmoothTime="0" PlatAClampDone="0" PlatALoosenDone="0" PlatASlowMoveLimit="0" PlatAFastMoveLimit="0" PlatBClampDone="0" PlatBLoosenDone="0" PlatBSlowMoveLimit="0" PlatBFastMoveLimit="0" RollSheetStartStop="0" PlatAClampDoneType="0" PlatALoosenDoneType="0" PlatASlowMoveLimitType="0" PlatAFastMoveLimitType="0" PlatBClampDoneType="0" PlatBLoosenDoneType="0" PlatBSlowMoveLimitType="0" PlatBFastMoveLimitType="0" RollSheetAxisFindHome="0" OnlyManualRelieveAlarm="0" CO2WaterWarning="0" CO2WaterWarningType="0" CO2LaserWarning="0" CO2LaserWarningType="0" ServoAlarm="0" ServoAlarmType="0" />
+		<SP EnableEncoderVel="0" />
+		<DO GtAirGasDAMapStr="" GtO2GasDAMapStr="" GtN2GasDAMapStr="" EnableBackRollSheet="0" />
+	</PDIParam>
+	<PDAParam>
+		<DA DA1OutputAdjustVal="3648" DA2OutputAdjustVal="3480" />
+		<AD ADAdjustVal="3240" />
+	</PDAParam>
+	<PFCParam>
+		<FCP FrogJumpMinHeight="10" MaxSpeed="3000" MaxAcc="20000" FlycutEncoderToleranceRatio="6.0" FlycutCircleVelRatio="1.0" FlycutCirclePwmDelayTime="0" FlycutLineOpenPwmForwardCycle="-10" FlycutLineColsePwmForwardCycle="-10" />
+	</PFCParam>
+	<PSoftParam>
+		<SOP RemoteType="3" JoystickID1="0" JoystickID2="0" JoystickID3="0" HardwareType="0" JoystickID4="0" JoystickID5="0" ShowManufacturerName="1" IsStartNeedGoOrigin="0" IsStartAutoLoadGraph="0" EnableRemoteMonitor="0" RemoteMonitorHeartbeat="0" MonitorStartID="0" MonitorEndID="0" MonitorTestInterval="1" />
+		<SP LimitDeccFactor="1" LimitDeccLengthRatio="0.1" MachineID="0" DataCardID="0" CommandID="0" />
+	</PSoftParam>
+	<PMachineAxisConfig>
+		<MAC DoubleDevice="0" AllowableError="2000" AlarmTime="1000" CloseBreakTime="500" />
+	</PMachineAxisConfig>
+	<PMachineAxisConfig_0>
+		<MAC SoftLimitMaxLen="1000" WritePluse="10000" AxisReverse="0" EncoderReverse="0" GoOriginalDirection="0" SpeedRatio="100" IsRotatingShaft="0" ZoreType="0" OriginalInput="0" NegativeType="0" NegativeLimitInput="0" ForwardType="0" ForwardLimitInput="0" BrakeOutput="0" EnableZphaseSignal="0" SecondGoHome="0" SampleType="1" FastSpeed="30" SecondSpeed="20" ReturnLength="10" Acceleration="20000" AccelerationTime="125" />
+	</PMachineAxisConfig_0>
+	<PMachineAxisConfig_1>
+		<MAC_1 SoftLimitMaxLen="1000" WritePluse="10000" AxisReverse="0" EncoderReverse="0" GoOriginalDirection="0" SpeedRatio="100" IsRotatingShaft="0" ZoreType="0" OriginalInput="0" NegativeType="0" NegativeLimitInput="0" ForwardType="0" ForwardLimitInput="0" BrakeOutput="0" EnableZphaseSignal="0" SecondGoHome="0" SampleType="1" FastSpeed="30" SecondSpeed="20" ReturnLength="10" Acceleration="20000" AccelerationTime="125" />
+	</PMachineAxisConfig_1>
+	<PMachineAxisConfig_2>
+		<MAC_2 SoftLimitMaxLen="1000" WritePluse="10000" AxisReverse="0" EncoderReverse="0" GoOriginalDirection="0" SpeedRatio="100" IsRotatingShaft="0" ZoreType="0" OriginalInput="0" NegativeType="0" NegativeLimitInput="0" ForwardType="0" ForwardLimitInput="0" BrakeOutput="0" EnableZphaseSignal="0" SecondGoHome="0" SampleType="1" FastSpeed="30" SecondSpeed="20" ReturnLength="10" Acceleration="20000" AccelerationTime="125" />
+	</PMachineAxisConfig_2>
+	<PMachineAxisConfig_3>
+		<MAC_3 SoftLimitMaxLen="1000" WritePluse="10000" AxisReverse="0" EncoderReverse="0" GoOriginalDirection="0" SpeedRatio="100" IsRotatingShaft="0" ZoreType="0" OriginalInput="0" NegativeType="0" NegativeLimitInput="0" ForwardType="0" ForwardLimitInput="0" BrakeOutput="0" EnableZphaseSignal="0" SecondGoHome="0" SampleType="1" FastSpeed="30" SecondSpeed="20" ReturnLength="10" Acceleration="20000" AccelerationTime="125" />
+	</PMachineAxisConfig_3>
+	<PMachineAxisConfig_4>
+		<MAC_4 SoftLimitMaxLen="1000" WritePluse="10000" AxisReverse="0" EncoderReverse="0" GoOriginalDirection="0" SpeedRatio="100" IsRotatingShaft="0" ZoreType="0" OriginalInput="0" NegativeType="0" NegativeLimitInput="0" ForwardType="0" ForwardLimitInput="0" BrakeOutput="0" EnableZphaseSignal="0" SecondGoHome="0" SampleType="1" FastSpeed="30" SecondSpeed="20" ReturnLength="10" Acceleration="20000" AccelerationTime="125" />
+	</PMachineAxisConfig_4>
+</ParameterRoot>

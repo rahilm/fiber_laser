@@ -1,0 +1,37 @@
+[package]
+name = "mlaser-formats-cad"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mlaser-model = { workspace = true }
+mlaser-geom = { workspace = true }
+mlaser-parity-ports = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+bstr = { workspace = true }
+encoding_rs = { workspace = true }
+indexmap = { workspace = true }
+roxmltree = { workspace = true }
+zip = { workspace = true }
+flate2 = { workspace = true }
+npyz = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
+skrifa = { workspace = true }
+read-fonts = { workspace = true }
+rustybuzz = { workspace = true }
+unicode-bidi = { workspace = true }
+i_overlay = { workspace = true }
+i_float = { workspace = true }
+geo = { workspace = true }
+image = { workspace = true }
+qrcode = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+base64 = { workspace = true }
+proptest = { workspace = true }
+tempfile = { workspace = true }
+serde_json = { workspace = true }

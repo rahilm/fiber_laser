@@ -1,0 +1,21 @@
+[package]
+name = "mlaser-devices"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mlaser-protocol = { workspace = true }
+mlaser-machine = { workspace = true }
+mlaser-supervisor = { workspace = true }
+hidapi = { workspace = true }
+serialport = { workspace = true }
+parking_lot = { workspace = true }
+crossbeam-channel = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+tempfile = { workspace = true }
+serde_json = { workspace = true }

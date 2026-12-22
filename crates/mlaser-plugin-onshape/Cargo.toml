@@ -1,0 +1,21 @@
+[package]
+name = "mlaser-plugin-onshape"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mlaser-model = { workspace = true }
+mlaser-geom = { workspace = true }
+mlaser-io = { workspace = true }
+mlaser-services = { workspace = true }
+ureq = { workspace = true }
+nalgebra = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+tempfile = { workspace = true }
+serde_json = { workspace = true }

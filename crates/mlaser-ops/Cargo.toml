@@ -1,0 +1,18 @@
+[package]
+name = "mlaser-ops"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mlaser-model = { workspace = true }
+mlaser-geom = { workspace = true }
+mlaser-formats-cad = { workspace = true }
+mlaser-cam-nc = { workspace = true }
+indexmap = { workspace = true }
+serde = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+tempfile = { workspace = true }
+serde_json = { workspace = true }

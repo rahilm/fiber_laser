@@ -1,0 +1,748 @@
+{
+ "app_icon_count": 1,
+ "files": {
+  "fonts/NotoSansArabic-Regular-subset.ttf": {
+   "bytes": 112560,
+   "sha256": "870a5d2073124a40404812228c6d0095948848dc7309046cdbe11085b74b493d"
+  },
+  "fonts/NotoSansSC-Regular-subset.otf": {
+   "bytes": 1763304,
+   "sha256": "ca60a451dc6fb0f9c5ad6b68afe438e7d0001b7526f1f1ee15e175c628dd1f9e"
+  },
+  "fonts/OFL-NotoSansArabic.txt": {
+   "bytes": 4382,
+   "sha256": "a7a5a25eb188bf1cd96982030d53e23c33485c69b1044a562254226857ee13af"
+  },
+  "fonts/OFL-NotoSansCJK.txt": {
+   "bytes": 4301,
+   "sha256": "6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2"
+  },
+  "i18n/en.json": {
+   "bytes": 468150,
+   "sha256": "c87fe9b98e522791a2a3b3f6b2ee375fc4c9c7f4854a386dcb38a380bea6ce85"
+  },
+  "params/mlaser_params.json": {
+   "bytes": 356636,
+   "sha256": "4f58b2754dec8fe454b564aaf2a2d882bf41bc783091a959fd8185bd119a26a3"
+  },
+  "ui/icons/app/mlaser.svg": {
+   "bytes": 1728,
+   "sha256": "302f11e7f1ed25cf5c07f2e6c40acda382c4328946978def7dc15dda0fbaa1a2"
+  },
+  "ui/icons/tabler/LICENSE": {
+   "bytes": 1073,
+   "sha256": "d5a3f948ae5cb95bfc4d2f767ef2bf6a778815b0ddb2d1c48037744cf636518e"
+  },
+  "ui/icons/tabler/activity.svg": {
+   "bytes": 369,
+   "sha256": "ea277ba356e11175f5928223bff235964a22f9b6ee9b0281acdbadde9bd24b27"
+  },
+  "ui/icons/tabler/adjustments-horizontal.svg": {
+   "bytes": 663,
+   "sha256": "70b6ce1504d52d18e5bb3076824e9dc9edae96e93e50a3c8940f03cec3c22ec9"
+  },
+  "ui/icons/tabler/adjustments.svg": {
+   "bytes": 624,
+   "sha256": "43529dd8531af91fd9bbd88cf8ac51239ebadc7d9d219a53cb3f0d3cfc6d792d"
+  },
+  "ui/icons/tabler/alert-triangle.svg": {
+   "bytes": 538,
+   "sha256": "022e85ef2d7820c23b94461510718e8790a00e3d7d2bae5526a28ce2cf3ee005"
+  },
+  "ui/icons/tabler/angle.svg": {
+   "bytes": 497,
+   "sha256": "4bde18b92b0f52101d8c0c0473101e386e83b9a6ef5372cbbb8f723f3d627b96"
+  },
+  "ui/icons/tabler/arrow-autofit-height.svg": {
+   "bytes": 512,
+   "sha256": "2ed4f06976393d772ffe2cf1e4dc0f977eba3745821909e960e123ce1549435e"
+  },
+  "ui/icons/tabler/arrow-back-up.svg": {
+   "bytes": 408,
+   "sha256": "6154557f0f9046b0b58e39cad6f6eed98fa7b04769e8068c9baf5618714c9e3f"
+  },
+  "ui/icons/tabler/arrow-bar-right.svg": {
+   "bytes": 445,
+   "sha256": "5c1364e8ce24f558e2be10d76837c404aa4f5be6ff5395aebad6287f40ab24fa"
+  },
+  "ui/icons/tabler/arrow-bar-to-down.svg": {
+   "bytes": 448,
+   "sha256": "889f413a43fae451deb62b74b755955091df00d98a0fba44b347262ede8ded63"
+  },
+  "ui/icons/tabler/arrow-bar-to-up.svg": {
+   "bytes": 442,
+   "sha256": "178348170da27fb3c4150d11adbef7589111c2ef67d55c96dbe675326808cafa"
+  },
+  "ui/icons/tabler/arrow-down.svg": {
+   "bytes": 410,
+   "sha256": "8539c765173900db3ffc581ebd7f7c478e757240b9bacba20ba40c13fab0ec1e"
+  },
+  "ui/icons/tabler/arrow-forward-up.svg": {
+   "bytes": 413,
+   "sha256": "27f4585fcbf87c601b7660e64e4eb586ab3afcb778dff3213ff5b84a010e8cea"
+  },
+  "ui/icons/tabler/arrow-left.svg": {
+   "bytes": 409,
+   "sha256": "0f2d443379c47b08d1934e395bd32746e1b8e71db59dc5b7ed6ce999221eea8b"
+  },
+  "ui/icons/tabler/arrow-merge.svg": {
+   "bytes": 534,
+   "sha256": "4917de86385cf1f8500b91cde1bc8a6aac4a626523eb9f5abeda0df0bd15995b"
+  },
+  "ui/icons/tabler/arrow-narrow-right.svg": {
+   "bytes": 418,
+   "sha256": "5e9ac9158134461c9848537b499b400aa85097a3166a932c0432f89c2ccbe3d7"
+  },
+  "ui/icons/tabler/arrow-ramp-right.svg": {
+   "bytes": 473,
+   "sha256": "3d1750cb9e9eae0fbe3405258d64d89b515039a5e8295c37109f8da75c0ea737"
+  },
+  "ui/icons/tabler/arrow-right.svg": {
+   "bytes": 411,
+   "sha256": "dbd1e4c0396bee3b683d5b19e82080a0a27ac9dbab5ebd041590b0c95da04abe"
+  },
+  "ui/icons/tabler/arrow-up.svg": {
+   "bytes": 410,
+   "sha256": "846c6b8fd98a580ff8ea118eb25ce7cf06f0722f9ff88f6546f050d99d6b8d86"
+  },
+  "ui/icons/tabler/arrows-exchange.svg": {
+   "bytes": 397,
+   "sha256": "49894d14fff8d35ec0c904120e6975aab310fca6d406c4e77f5ce3f615f747d7"
+  },
+  "ui/icons/tabler/arrows-left-right.svg": {
+   "bytes": 457,
+   "sha256": "fe8c5f956cdf32c6754134133b2c50fd26fc45367b0ca74cc3e7e88466fa3eac"
+  },
+  "ui/icons/tabler/arrows-maximize.svg": {
+   "bytes": 560,
+   "sha256": "38b447f5419ca96f4d94b38f134477c0cf049aaee8ba01b040587554768f66d8"
+  },
+  "ui/icons/tabler/arrows-minimize.svg": {
+   "bytes": 559,
+   "sha256": "bcb83300969d2b6d75636db7e7acde95f32ae2b20f735d65065539807466cefd"
+  },
+  "ui/icons/tabler/arrows-move.svg": {
+   "bytes": 548,
+   "sha256": "55060e34d1e0e33dff651ceadf2594e372f149540b0fc3c4e4fa238974965b88"
+  },
+  "ui/icons/tabler/arrows-sort.svg": {
+   "bytes": 412,
+   "sha256": "0a0a7835f6f502bf0e58a313014bff7d9a85d88b7a4e49cee0f5c91676be3453"
+  },
+  "ui/icons/tabler/arrows-split.svg": {
+   "bytes": 471,
+   "sha256": "839685c755d4e450e89a34c2a3156ae19c9e2d275e4b85ddf370bbd031baa5dd"
+  },
+  "ui/icons/tabler/arrows-vertical.svg": {
+   "bytes": 422,
+   "sha256": "53bc4eeb0a9159eb3be0f535ae468212eb22e07cee0b5bfc531ac87a9a903832"
+  },
+  "ui/icons/tabler/bell-off.svg": {
+   "bytes": 544,
+   "sha256": "8064fd7adb80af285bd79ce88eeb72bf965fbe9deb1e32f5e1f05c8deacca26c"
+  },
+  "ui/icons/tabler/bolt-off.svg": {
+   "bytes": 459,
+   "sha256": "316be4c82d7cefe993c094233dd94d4e3f8e7843adec7ecb5091397804f83aec"
+  },
+  "ui/icons/tabler/bolt.svg": {
+   "bytes": 377,
+   "sha256": "6a1d4f9acb691efd05aa721684adc014ca07cb124f51b0c7b8e0d058aeeb319f"
+  },
+  "ui/icons/tabler/border-inner.svg": {
+   "bytes": 710,
+   "sha256": "a8fd7ad86d89f8b5ac39d32650a5ec6e5afff224d1a4468301fd4477343152c8"
+  },
+  "ui/icons/tabler/border-outer.svg": {
+   "bytes": 567,
+   "sha256": "8da9937fe85f340e71a95ec076fcbf536336e6990ea07e3431eddb592465665a"
+  },
+  "ui/icons/tabler/border-radius.svg": {
+   "bytes": 678,
+   "sha256": "1be2eaf22e9ce688d40709eed739c35c1acb8836060af56797dcbc5112b9f042"
+  },
+  "ui/icons/tabler/brackets-contain.svg": {
+   "bytes": 472,
+   "sha256": "8e89abee11e7ac6b476106e65d0c70014fbf879cde3d56759512d2a6b4d1189d"
+  },
+  "ui/icons/tabler/brush.svg": {
+   "bytes": 497,
+   "sha256": "d01bda3bc74ca6bb70a8d2d7b55155954d2702f8adae8fea9d5ebea733b8019e"
+  },
+  "ui/icons/tabler/building-bridge.svg": {
+   "bytes": 516,
+   "sha256": "58e480327e465dd409114cd5b30c049c05c0fa5e54435d95123fd042182c76ce"
+  },
+  "ui/icons/tabler/bulb.svg": {
+   "bytes": 513,
+   "sha256": "09e8e33fcc62b9cf9b5512f6ee14328a6c22a69f458e1e01cc9c5b425cc91991"
+  },
+  "ui/icons/tabler/chart-arcs-3.svg": {
+   "bytes": 477,
+   "sha256": "6e5328471361da0e759aac7d5b574bc5ef53875d2af216e2cb0d82d48f0db6ab"
+  },
+  "ui/icons/tabler/chart-arcs.svg": {
+   "bytes": 477,
+   "sha256": "21de89085bf6961a571a36371ee45531628897519ff4a549e563dbd5bae71ee0"
+  },
+  "ui/icons/tabler/chart-line.svg": {
+   "bytes": 397,
+   "sha256": "d1e023074d60edd5ceac333bd0a7fca74168db18b3cc3179076e8b23de8f265a"
+  },
+  "ui/icons/tabler/checks.svg": {
+   "bytes": 395,
+   "sha256": "f84d95cd9fef5a1bb53ad29c64f44b1a36ac09cb11e3a6a905a9e734978822fc"
+  },
+  "ui/icons/tabler/circle-check.svg": {
+   "bytes": 422,
+   "sha256": "0bb59bf634350857f39a5fde4f716747f8fb5f300764292259d00e1bc7e85a04"
+  },
+  "ui/icons/tabler/circle-dashed.svg": {
+   "bytes": 715,
+   "sha256": "c93688c0a4d231e11a19a179bcb6c1fe5ccef500b51cc21262f73381b07773f4"
+  },
+  "ui/icons/tabler/circle-dot.svg": {
+   "bytes": 446,
+   "sha256": "e365865bc6ab7d043340787ebf1181183d7b2d020f1b9e2a0474f35ba6502e9a"
+  },
+  "ui/icons/tabler/circle-dotted.svg": {
+   "bytes": 701,
+   "sha256": "b20795fa5f4cc3ec5275733cec63f192beffcfeed96b134b0356ab15243063d3"
+  },
+  "ui/icons/tabler/circle-minus.svg": {
+   "bytes": 417,
+   "sha256": "c5f19aa005e66850a83019ce4b1cce38a1d27a818e923baf70f948d136868420"
+  },
+  "ui/icons/tabler/circle-plus.svg": {
+   "bytes": 431,
+   "sha256": "5ac82d1d93de7252a737c92f6183cc24261633bce45e9aefc6085072ac374506"
+  },
+  "ui/icons/tabler/circle-x.svg": {
+   "bytes": 424,
+   "sha256": "f4a749d745f12226517be9956457823da7d62123c9dfb05a21ddbf6665d65180"
+  },
+  "ui/icons/tabler/circle.svg": {
+   "bytes": 386,
+   "sha256": "bdbb0cce3d4f1b3004367b4732a1422c4937a90382e2b7ed148c644b3930c2c2"
+  },
+  "ui/icons/tabler/circles.svg": {
+   "bytes": 499,
+   "sha256": "fff04797682f4f7614df23706f80a87ef17d048c8df99c8bf2cc6e661024072d"
+  },
+  "ui/icons/tabler/clipboard-check.svg": {
+   "bytes": 555,
+   "sha256": "ba29d5ed9fc7eae466bd1a3136182c3f175d76f0e8d5a57a47bb085ccd36bcc2"
+  },
+  "ui/icons/tabler/clipboard-list.svg": {
+   "bytes": 630,
+   "sha256": "05816f25acc40c47f028d78833f7d0323731f3a419b0bb51eb8804be964c3a77"
+  },
+  "ui/icons/tabler/copy.svg": {
+   "bytes": 607,
+   "sha256": "9df962ef807d1c11fbfa216f6bda7e7a39e0615bcecc3ef6175712582d8a7100"
+  },
+  "ui/icons/tabler/cpu-2.svg": {
+   "bytes": 671,
+   "sha256": "6c2d91834f75deb04179d092361f8b350196598bf3b6ca02434f0b17a6b03e69"
+  },
+  "ui/icons/tabler/cpu.svg": {
+   "bytes": 640,
+   "sha256": "fa95fd59a92e13bde9cc50d996bf3e1d7583439d5aee980b01be944b5ba3b5a0"
+  },
+  "ui/icons/tabler/crosshair.svg": {
+   "bytes": 541,
+   "sha256": "1e1ef60d7056d2ec51f7a1c4a1633b3917eb70f2c2f8ad8c22380e140ba366fd"
+  },
+  "ui/icons/tabler/current-location.svg": {
+   "bytes": 554,
+   "sha256": "3adb9fd28e1b45f88909a9257f866501c74c71e59e0628fde5f7eaf17240f387"
+  },
+  "ui/icons/tabler/cut.svg": {
+   "bytes": 506,
+   "sha256": "acea6c0955af33ca7fc2afcce7ae1894168628a0d3563b5c55405834d1649281"
+  },
+  "ui/icons/tabler/database-export.svg": {
+   "bytes": 646,
+   "sha256": "a5e6ca7c94537d06077c353ca3aa1a8b765c1cff7493ca987b72323e58bf2a17"
+  },
+  "ui/icons/tabler/database-import.svg": {
+   "bytes": 637,
+   "sha256": "75510fe2b818a99512700569e7b1f57e16b550fef32e71edc45d6deb49e3b2ac"
+  },
+  "ui/icons/tabler/device-desktop.svg": {
+   "bytes": 502,
+   "sha256": "aaca0278d00576e3bc06062bde0bc25a3caf4384f01f9cef298f893a0c2dfef4"
+  },
+  "ui/icons/tabler/device-floppy.svg": {
+   "bytes": 510,
+   "sha256": "a73b4984265b034ec17da5380beceb530a1abffc4143a5e0f2c2f895c14ed5d5"
+  },
+  "ui/icons/tabler/device-remote.svg": {
+   "bytes": 611,
+   "sha256": "3dba4acfc8aa51614eedb194d6f86538f9ff32b0e446c516c23a3904d0d51cee"
+  },
+  "ui/icons/tabler/dimensions.svg": {
+   "bytes": 598,
+   "sha256": "f18474f3cf118ad626262be0e6c13faf609a6f0d1601b2dac47de6cdb0323747"
+  },
+  "ui/icons/tabler/eraser.svg": {
+   "bytes": 473,
+   "sha256": "05aea583905e4be7076ede432863c58668249693684bd79357ee1112b9e75305"
+  },
+  "ui/icons/tabler/file-code.svg": {
+   "bytes": 518,
+   "sha256": "c3884b03c5dd004fd87c2955a55ac1a265c31325a9249800b040341651355ee7"
+  },
+  "ui/icons/tabler/file-export.svg": {
+   "bytes": 466,
+   "sha256": "fefc70992559fedf0142e71790249e4832819ca16331d30b50abcb53d8e81d95"
+  },
+  "ui/icons/tabler/file-import.svg": {
+   "bytes": 465,
+   "sha256": "c4bd8ecdbdd7081b8344155ca2a115240725e1475b15af87f968b55a035c7148"
+  },
+  "ui/icons/tabler/file-pencil.svg": {
+   "bytes": 519,
+   "sha256": "c8c8ef6e187f57e9d3a2b2f0284fac176b10cb06295990c3a711df3c45618d64"
+  },
+  "ui/icons/tabler/file-plus.svg": {
+   "bytes": 507,
+   "sha256": "76fca3fa061af1fbfd921ea6d1b11804e43f4fe7d548660e30baa5a4d2fdf439"
+  },
+  "ui/icons/tabler/file-text.svg": {
+   "bytes": 530,
+   "sha256": "a90fb0a1c59bbe5d20de1c5600929f83a8da038b6c95c17eb4879f5cf078f72e"
+  },
+  "ui/icons/tabler/flag.svg": {
+   "bytes": 434,
+   "sha256": "059113ef02670254ada85fb1b61b4e1ff6514bdb6733d2b7da25ac7cd0787f8c"
+  },
+  "ui/icons/tabler/flame.svg": {
+   "bytes": 582,
+   "sha256": "a85d3b070d88c3e0fc6b93b7b1f60b484359c5e03d8dc5f7e970ae174ed1fdfc"
+  },
+  "ui/icons/tabler/flare.svg": {
+   "bytes": 384,
+   "sha256": "f40c1a3f252835404f9094f6e92eaaf4d4bb3949e6ca3c38e05b550dfc81f997"
+  },
+  "ui/icons/tabler/flip-horizontal.svg": {
+   "bytes": 436,
+   "sha256": "5a33cd9daa979baf9df671ece54bd3585d25b9a7769a32f8204ee884189d8df0"
+  },
+  "ui/icons/tabler/flip-vertical.svg": {
+   "bytes": 434,
+   "sha256": "f574fb9595d890b8ebbd71ca1b178d45a7d907680f4988568a44b2e9a37bbeba"
+  },
+  "ui/icons/tabler/focus-2.svg": {
+   "bytes": 545,
+   "sha256": "b2d01d209ab5c6e7e3b561e79fd03100629c289232dc910e03dbd8f33efa47da"
+  },
+  "ui/icons/tabler/focus-centered.svg": {
+   "bytes": 552,
+   "sha256": "926571a258f6b10fbdbc52f145044c013911de9065f78251b2e3fdec280bd1e4"
+  },
+  "ui/icons/tabler/focus.svg": {
+   "bytes": 441,
+   "sha256": "aed0c9858e56ac02b0491d4f45c03baefa56b0faa454df585b2406ed2deed820"
+  },
+  "ui/icons/tabler/folder-open.svg": {
+   "bytes": 518,
+   "sha256": "7be153644a8b8235ef84bd1b18107af5cf5e1946da39f34a63abf13b879f6c82"
+  },
+  "ui/icons/tabler/folder.svg": {
+   "bytes": 426,
+   "sha256": "648b0bdd1f1856ab5079dd12fd47758f4cbcd9ac49ed052de5058a19988b2032"
+  },
+  "ui/icons/tabler/frame.svg": {
+   "bytes": 429,
+   "sha256": "7bc72e12c3da0cd430aae8bdd20b4a4ff4eb93d66fa82920dc886e7f87df8235"
+  },
+  "ui/icons/tabler/gauge.svg": {
+   "bytes": 516,
+   "sha256": "50596d6c127b83786fa9cfe9d3fcea7a07e9a4896c0b01d49c088870663af605"
+  },
+  "ui/icons/tabler/grid-pattern.svg": {
+   "bytes": 521,
+   "sha256": "1d9aff78f80a8d107ea4bcd678e504813f90d3cbe2898c55b11e6480baad9e32"
+  },
+  "ui/icons/tabler/hand-click.svg": {
+   "bytes": 777,
+   "sha256": "3f32ad63bbd1b7b06a40a2615ab6e833eccc90bd32e21fd63808ed014510b299"
+  },
+  "ui/icons/tabler/help-circle.svg": {
+   "bytes": 483,
+   "sha256": "3bbbcb42f1f7dbc963471882902c9828410136fd8697127ff660e77e335210ae"
+  },
+  "ui/icons/tabler/hexagon.svg": {
+   "bytes": 598,
+   "sha256": "7f38ef2135557f9d1b0cca5bd27796cd17e3e5896548d7137c4fe732943c5490"
+  },
+  "ui/icons/tabler/highlight.svg": {
+   "bytes": 493,
+   "sha256": "4617715f61d70036737372089b8f553ed10d57d72add7cff047ff3de124f01ee"
+  },
+  "ui/icons/tabler/home-2.svg": {
+   "bytes": 456,
+   "sha256": "20cbf4983fa7bdee52d675121661a32124775fe04497aada12ef8ba5fabe386c"
+  },
+  "ui/icons/tabler/home-dot.svg": {
+   "bytes": 511,
+   "sha256": "4f56143e8d050ddd4354dc0bb599d97feba01293035b9d1666ba652173549247"
+  },
+  "ui/icons/tabler/home-question.svg": {
+   "bytes": 570,
+   "sha256": "e1393853746b783c8fe6e8b3e2ae6ce7664638d6eb32da9bf94149fffcaa7730"
+  },
+  "ui/icons/tabler/home.svg": {
+   "bytes": 481,
+   "sha256": "58adcd92d92dfc71f162e19983bc9d7cf05ed7cbcd81202a3374190157595a09"
+  },
+  "ui/icons/tabler/info-circle.svg": {
+   "bytes": 438,
+   "sha256": "d3cb8625e43b9eb4e80298c42c16f9adfad2e12282036948f2c5205823c162d7"
+  },
+  "ui/icons/tabler/language.svg": {
+   "bytes": 502,
+   "sha256": "06d91de60aae22690334fe963a0dd171965a31b94343ace9c2a85f933092e1d5"
+  },
+  "ui/icons/tabler/layout-align-bottom.svg": {
+   "bytes": 459,
+   "sha256": "c564f1de1739cf8ce65cedb161bd7e2a23913bae716dce16ed1b512a05a6c645"
+  },
+  "ui/icons/tabler/layout-align-center.svg": {
+   "bytes": 484,
+   "sha256": "c1b397f916c2ad6d5bdc190ed77b75c6e990f2ffb6a949c8758948b65565a447"
+  },
+  "ui/icons/tabler/layout-align-left.svg": {
+   "bytes": 456,
+   "sha256": "b61ab586f28eda174d3fa6fbc27b66b94ed002cdcce14e2587a0c3cf2ec19e09"
+  },
+  "ui/icons/tabler/layout-align-middle.svg": {
+   "bytes": 484,
+   "sha256": "bbce53e59af7fa007048f84312bb34995cad2d277f4121422fc188e1543c1a08"
+  },
+  "ui/icons/tabler/layout-align-right.svg": {
+   "bytes": 458,
+   "sha256": "8b4163fed170b7ce246e41048810ea7b86ae6f60f96a006d7ac82dee14ecf069"
+  },
+  "ui/icons/tabler/layout-align-top.svg": {
+   "bytes": 455,
+   "sha256": "e83ed411208dc86be12ec04599e70ffb91755f0397e3714e4ddf21ee130c6559"
+  },
+  "ui/icons/tabler/layout-board-split.svg": {
+   "bytes": 529,
+   "sha256": "565e103ab420c87892fd0e89c0e54913d228941d3b8fda2a1377a4f461724d3e"
+  },
+  "ui/icons/tabler/layout-columns.svg": {
+   "bytes": 457,
+   "sha256": "144627310dd75e81f147fa096837a630318549a412e13138e13bc4616a36111e"
+  },
+  "ui/icons/tabler/layout-dashboard.svg": {
+   "bytes": 702,
+   "sha256": "94a13ff756f8f63300d7ec88e509d6c0ef9e6579444e71d62ec97b13a93ac61d"
+  },
+  "ui/icons/tabler/layout-grid.svg": {
+   "bytes": 705,
+   "sha256": "6f36a4e34005b9763cacf7878bf842d4d65ec562b0f09906a280ed81e2dc0b83"
+  },
+  "ui/icons/tabler/letter-case.svg": {
+   "bytes": 500,
+   "sha256": "fed06631c3f498108aacc31ebc9fae1f05f4e39dbe33af4cd88cd5eabb6e4c7c"
+  },
+  "ui/icons/tabler/letter-x.svg": {
+   "bytes": 384,
+   "sha256": "a9e1eb320a5c7128271849a24cc971ec138bd8614844c75ba6db5fa3b442796f"
+  },
+  "ui/icons/tabler/letter-y.svg": {
+   "bytes": 385,
+   "sha256": "d4dba8539e12b752fa5af12eff44a87aa3d7614da886d258b524f1c6a27bc60f"
+  },
+  "ui/icons/tabler/line-dashed.svg": {
+   "bytes": 404,
+   "sha256": "75e4cedca73f99578ee069776f52f5b81ab7447213527dff2b7d35165521c3cf"
+  },
+  "ui/icons/tabler/line.svg": {
+   "bytes": 466,
+   "sha256": "ceef1e6dc1e30aabc006c816e8b2e74803678b6e3f092131ddc65ed8c44ed66c"
+  },
+  "ui/icons/tabler/link.svg": {
+   "bytes": 515,
+   "sha256": "0ac4d84a204e22ea6c9482a02f34575f46a1f19297a8a30f2e96a4b68f0ce6b1"
+  },
+  "ui/icons/tabler/list-numbers.svg": {
+   "bytes": 498,
+   "sha256": "f7c0ebaa828bf7fb14c50b517583a3b8a7d34eb9df49f9fbe1015f9533d079a0"
+  },
+  "ui/icons/tabler/logout.svg": {
+   "bytes": 480,
+   "sha256": "0931921f2b538832ad9fdd16e643bcea42fc4c8786016c8e9863144e8a505988"
+  },
+  "ui/icons/tabler/map-pin-plus.svg": {
+   "bytes": 522,
+   "sha256": "654127b8f320d53a0ba5293bf1a9f61b5356430a39cd2e382926d992e399de4e"
+  },
+  "ui/icons/tabler/map-pin.svg": {
+   "bytes": 475,
+   "sha256": "e2e14a43d41235b036e5352b10d41f2aa444361c7cd654a07ab46115ba691362"
+  },
+  "ui/icons/tabler/network.svg": {
+   "bytes": 648,
+   "sha256": "761c8c6ccd5076baa737a8936c4e22fbceb4680ae8484064437deafc9c7efde5"
+  },
+  "ui/icons/tabler/oval.svg": {
+   "bytes": 384,
+   "sha256": "c10ca5cccdc562235fb5b6a643d957593fde8a65c842617f83fd4e7da11ad04c"
+  },
+  "ui/icons/tabler/pencil.svg": {
+   "bytes": 428,
+   "sha256": "4e34b0d618a5f3d1fc90580a016627abdf71198891309a011187140c008aea2f"
+  },
+  "ui/icons/tabler/photo.svg": {
+   "bytes": 562,
+   "sha256": "4c5c53100851d5a29cb313ba44ef5e0c39a3a145d2bb3c42dcae3166ae88c79e"
+  },
+  "ui/icons/tabler/player-pause.svg": {
+   "bytes": 521,
+   "sha256": "f476a35cfc5c09476d3927269c22d9d5fe8c4939ec77c69bb17d7da557db5be4"
+  },
+  "ui/icons/tabler/player-play.svg": {
+   "bytes": 363,
+   "sha256": "1a3a2b0b8c6e3c70320146f7591d2b3d1402a67af4a05b58c028e8f760e62d36"
+  },
+  "ui/icons/tabler/player-skip-back.svg": {
+   "bytes": 396,
+   "sha256": "bec3c34def914d2f4019cc6770b7f748229678915d297dd099bd17bae8ad1c39"
+  },
+  "ui/icons/tabler/player-skip-forward.svg": {
+   "bytes": 397,
+   "sha256": "a927f180bc7f0c0b77a11b46b076961e08dc1a24cbfc092760754ee032c7c15e"
+  },
+  "ui/icons/tabler/player-stop.svg": {
+   "bytes": 428,
+   "sha256": "5e75050af358f419d16de6349b361986a1971d6a64d17774b7292f5830094e58"
+  },
+  "ui/icons/tabler/plug-connected-x.svg": {
+   "bytes": 646,
+   "sha256": "c48d54bf86372df777b4d4798e66459056baee2ddc413ff0907a3409c52acd71"
+  },
+  "ui/icons/tabler/plug-connected.svg": {
+   "bytes": 591,
+   "sha256": "99b2ecd6f979cb823dcd0b213f2600eeb06a67b332c505a81186185513a9d38c"
+  },
+  "ui/icons/tabler/plus.svg": {
+   "bytes": 378,
+   "sha256": "a5cea9aefd4dbc1eae981946f1ceba5c8bdd7a0be4dd62cec8837e7f963cf15f"
+  },
+  "ui/icons/tabler/point.svg": {
+   "bytes": 383,
+   "sha256": "28c714dab32c2723e8ab5711fc344a4ba3d9f5a436c2564378709a5e53180ecc"
+  },
+  "ui/icons/tabler/pointer.svg": {
+   "bytes": 555,
+   "sha256": "aeffca2c1e4b13c94cecc4981d0ef6d742eea3921234814e5ec705901ac14aa2"
+  },
+  "ui/icons/tabler/puzzle.svg": {
+   "bytes": 626,
+   "sha256": "e0763ef4a1ca2d7f6ef1d47b8b59d5a6bd45448dc0be26cdda40a4430ab07f8d"
+  },
+  "ui/icons/tabler/qrcode.svg": {
+   "bytes": 844,
+   "sha256": "e602ab31c712988fb63a2981d494674c3030cb7a114368d1ab19437d50ce5f90"
+  },
+  "ui/icons/tabler/radar-2.svg": {
+   "bytes": 509,
+   "sha256": "2962054bb55dcbb3cb5c4d87ce4a0ec79cc6e188e82498048f5a0da28091df43"
+  },
+  "ui/icons/tabler/refresh.svg": {
+   "bytes": 438,
+   "sha256": "19846b56344f057bb35724fe086c922d7442e5de5d78ffde8eb158d24f25ccf3"
+  },
+  "ui/icons/tabler/report-analytics.svg": {
+   "bytes": 600,
+   "sha256": "743beffe1e98ee4c6af66dd311663d962838e65a852a5b9091642457136cbf9f"
+  },
+  "ui/icons/tabler/report.svg": {
+   "bytes": 653,
+   "sha256": "c7a502904eb24b0bf9ec46e69dc27ae84a1678ca62df647434b670e064ecc8c0"
+  },
+  "ui/icons/tabler/resize.svg": {
+   "bytes": 491,
+   "sha256": "62899fe7b84fd56425736192c16ecd193b210a4de3d024da2ad13c336cb70055"
+  },
+  "ui/icons/tabler/restore.svg": {
+   "bytes": 458,
+   "sha256": "87d10412421c4533e75dedaf666806a179c277c9ea1341814c573b0eae23761d"
+  },
+  "ui/icons/tabler/rotate-clockwise.svg": {
+   "bytes": 388,
+   "sha256": "6064e56fc8053ea198b5db53def069dd9d65a109e0f52d7b44cc2fa8ff92e350"
+  },
+  "ui/icons/tabler/rotate-dot.svg": {
+   "bytes": 440,
+   "sha256": "afa9da64de2d72c12e9c6744828fcae13c75492e6bb93eb259ae2cb386b0e45b"
+  },
+  "ui/icons/tabler/rotate.svg": {
+   "bytes": 380,
+   "sha256": "6f172d0cd27f5db2207a5d0e65c0d9a29ca6df46bf8eedcdb2e89ad2cf7e4e46"
+  },
+  "ui/icons/tabler/route.svg": {
+   "bytes": 499,
+   "sha256": "5fa0db786e6a74e59a03025f3d7a0aee0d59b351fb1ca67c4fcbbf7512b529ba"
+  },
+  "ui/icons/tabler/ruler-measure.svg": {
+   "bytes": 686,
+   "sha256": "fafbac5cfc61af78d3e021c7b498c20e2de7d1f1a88a2577c21c3dd19b2bd58e"
+  },
+  "ui/icons/tabler/scan.svg": {
+   "bytes": 512,
+   "sha256": "0c13f3f41dfda9712d8e21dabb9b76c5ad59851eaf9100facaf598afb86f2f00"
+  },
+  "ui/icons/tabler/select-all.svg": {
+   "bytes": 826,
+   "sha256": "e4fae62ec10e30638ee6bbc1c5a46b2b801f2684f3923d1dec75e866fd4b7691"
+  },
+  "ui/icons/tabler/settings-cog.svg": {
+   "bytes": 1099,
+   "sha256": "6db8cd3c102340b51b3b14795232ed25c6695d25cd212b74fee0fb9a57577b70"
+  },
+  "ui/icons/tabler/settings.svg": {
+   "bytes": 919,
+   "sha256": "3e1f110886f6c39b462fc8bca41af4a84b803add39751bb57825983c9660bd0f"
+  },
+  "ui/icons/tabler/slice.svg": {
+   "bytes": 386,
+   "sha256": "89c08c77f2c5bd9b40e829851e3a9f0c8dc327ffdaf95a6c0dea2d39b3ecb672"
+  },
+  "ui/icons/tabler/snowflake.svg": {
+   "bytes": 868,
+   "sha256": "d8018e3db07bea282b019c333ceb605168c5d4a99b5e5f44d706181258024920"
+  },
+  "ui/icons/tabler/sparkles.svg": {
+   "bytes": 547,
+   "sha256": "e877df3eae496051058d262f93be8d0d291265166f7bc708afd738d5275110a4"
+  },
+  "ui/icons/tabler/square-plus.svg": {
+   "bytes": 474,
+   "sha256": "6ebddfa6df784567dc3b8ca6b59a01a16cb8c68148e357e74ef2471a5063d1c4"
+  },
+  "ui/icons/tabler/square-rounded.svg": {
+   "bytes": 412,
+   "sha256": "ddf814cc7676a03f4e306db3abc73f7c4f692cb9246f3d7e415fb962b397f90f"
+  },
+  "ui/icons/tabler/square.svg": {
+   "bytes": 423,
+   "sha256": "9b7d60dc17b42e0262d9da65bd789356d0f43c55ec8b5201700da939ca64a239"
+  },
+  "ui/icons/tabler/stack-2.svg": {
+   "bytes": 430,
+   "sha256": "f50a521eeceea1ead08d1515460360b6388b1985066a0ee268701a3d529223aa"
+  },
+  "ui/icons/tabler/star.svg": {
+   "bytes": 447,
+   "sha256": "78d7dc8447bc61bc2792cb5426f9a9eff35d9eba762488787ed4a9919a7a50ab"
+  },
+  "ui/icons/tabler/steering-wheel.svg": {
+   "bytes": 537,
+   "sha256": "fccc69a5cb8fb8714cae204ac168478c2f2f970eea91cbe374af90bb55c3b8b1"
+  },
+  "ui/icons/tabler/text-resize.svg": {
+   "bytes": 696,
+   "sha256": "bc25b115bff795b63bcacf6ec57a938b513444cad5155b7037e8cb4747f6df79"
+  },
+  "ui/icons/tabler/texture.svg": {
+   "bytes": 518,
+   "sha256": "8750b1c89d756e861755aa5323fa912b073c67924e428ce3e7b2903789c3b1b7"
+  },
+  "ui/icons/tabler/timeline.svg": {
+   "bytes": 586,
+   "sha256": "37bb4e641918a5829b870e06114dd4dd1c8b2904c43b8871de5b6b73d8ff525e"
+  },
+  "ui/icons/tabler/toggle-left.svg": {
+   "bytes": 480,
+   "sha256": "ce5fdfb64abce882dcb7bfb25db55d7429c60a2807dee9f976419dac06bcf689"
+  },
+  "ui/icons/tabler/tool.svg": {
+   "bytes": 425,
+   "sha256": "1dcaab0ce0f60891665e4eab8bc2501dd9e23eb361e891c9c4053a28158c8f6a"
+  },
+  "ui/icons/tabler/transfer-in.svg": {
+   "bytes": 430,
+   "sha256": "129b9949d8d6ac6c77b93750cc5ff61565fea60e73422e0e9259a6e6292ac638"
+  },
+  "ui/icons/tabler/trash.svg": {
+   "bytes": 522,
+   "sha256": "acfac7efca0c1b3502c63c16f836e4fce669e8af995255b688e90dccaa489dc0"
+  },
+  "ui/icons/tabler/triangle.svg": {
+   "bytes": 483,
+   "sha256": "006be498988f058fcf87f264e615e1e4c099450108d1cc733af405ee3c8d8b2c"
+  },
+  "ui/icons/tabler/truck-loading.svg": {
+   "bytes": 594,
+   "sha256": "f32a886d611bf02eae88caf5516e059179857065c52b7c1b382240878b0401b4"
+  },
+  "ui/icons/tabler/typography.svg": {
+   "bytes": 482,
+   "sha256": "ab7b329f14a699adfb7f40b2c15717b66daabbf10130b3a808f46338df6b3321"
+  },
+  "ui/icons/tabler/unlink.svg": {
+   "bytes": 610,
+   "sha256": "90c75558ef76cddd10f4f4c957e07e4f4f0a5ad0181cacabd8bd16f59e435b5c"
+  },
+  "ui/icons/tabler/upload.svg": {
+   "bytes": 441,
+   "sha256": "76b2ad8a612335ebcbcea68fe79882bfece30fa577c2cb347f09f710c85d47b6"
+  },
+  "ui/icons/tabler/vector-spline.svg": {
+   "bytes": 568,
+   "sha256": "e2cbba7bff0b086175285be4a58a3d75f1f11d265991561f12b0d1cc8a041a0c"
+  },
+  "ui/icons/tabler/vector.svg": {
+   "bytes": 802,
+   "sha256": "82f04d618b90ec5973c135b59a469664ae19aef0beb0e4cfe1b6dd95572c9ae2"
+  },
+  "ui/icons/tabler/wand.svg": {
+   "bytes": 558,
+   "sha256": "f17a83aa58fb478bac8725a0970f9a4dff207a7921f2135bd5459c664ef064f7"
+  },
+  "ui/icons/tabler/wave-sine.svg": {
+   "bytes": 506,
+   "sha256": "7745ef423d3872ad7a87040d131d244a9ec8135bb469ec5f8bbab8e2eeeda17d"
+  },
+  "ui/icons/tabler/wave-square.svg": {
+   "bytes": 370,
+   "sha256": "54fc863577c50b741fc6dec691c0bf2d2bcb38334a7e356b3743237d723357a0"
+  },
+  "ui/icons/tabler/wind.svg": {
+   "bytes": 477,
+   "sha256": "e32a8519cab06c15301f48e40903305dc98267cb0e61ac1eae472cb9d3fc0d05"
+  },
+  "ui/icons/tabler/zoom-in.svg": {
+   "bytes": 465,
+   "sha256": "04757cde2058b73dd3cd241f180cff913f65b5b33631c1dc98843e4a7eaab218"
+  },
+  "ui/icons/tabler/zoom-out.svg": {
+   "bytes": 441,
+   "sha256": "5cc351a1e0df754454dd5290143477e0c00500c1b2fa42ccc3a105e6fed99eaa"
+  },
+  "ui/icons/tabler/zoom-reset.svg": {
+   "bytes": 529,
+   "sha256": "d6c87b08a0fe4edd964852134f90b8f6d0411b448cb14ce72965e9e6b650e8fe"
+  },
+  "ui/layer_colors.json": {
+   "bytes": 654,
+   "sha256": "2872585eb108c2d7b38e370eeac1036b763b3c7078218d426088355ce57e1e90"
+  }
+ },
+ "font_files": [
+  "fonts/NotoSansArabic-Regular-subset.ttf",
+  "fonts/NotoSansSC-Regular-subset.otf",
+  "fonts/OFL-NotoSansArabic.txt",
+  "fonts/OFL-NotoSansCJK.txt"
+ ],
+ "params_files": [
+  "params/mlaser_params.json"
+ ],
+ "tabler_svg_count": 174,
+ "total_files": 183
+}

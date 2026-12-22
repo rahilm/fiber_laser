@@ -1,0 +1,213 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: release / ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+          - os: macos-14
+            target: aarch64-apple-darwin
+    env:
+      HAVE_MAC_SIGNING: ${{ secrets.MACOS_SIGN_IDENTITY != '' }}
+      HAVE_WIN_SIGNING: ${{ secrets.AZURE_CLIENT_ID != '' && secrets.TRUSTED_SIGNING_ACCOUNT != '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build and audit dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            binutils pkg-config libudev-dev libasound2-dev \
+            libgl1-mesa-dev libegl1-mesa-dev libxkbcommon-dev \
+            libwayland-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            fonts-dejavu-core
+
+      - name: Enable MSVC developer tools (dumpbin)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build release binaries (retain symbols for pre-strip FMA audit)
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: "none"
+          CARGO_PROFILE_RELEASE_DEBUG: "1"
+        run: cargo build --workspace --release --target ${{ matrix.target }}
+
+      - name: Stage macOS/Windows release bundle
+        if: runner.os == 'macOS' || runner.os == 'Windows'
+        shell: bash
+        run: python packaging/build_release.py --target "${{ matrix.target }}" --stage-only
+
+      - name: Sign and notarise macOS app bundle
+        if: runner.os == 'macOS' && env.HAVE_MAC_SIGNING == 'true'
+        env:
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+          NOTARY_KEY_P8_BASE64: ${{ secrets.NOTARY_KEY_P8_BASE64 }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: ./packaging/macos/sign_macos.sh target/dist/stage/mlaser.app
+
+      - name: Sign Windows binaries (hook placeholder when Azure Trusted Signing is configured)
+        if: runner.os == 'Windows' && env.HAVE_WIN_SIGNING == 'true'
+        shell: pwsh
+        run: |
+          Write-Host "Windows signing secrets detected; add Authenticode signing hook for target/dist/stage/ before archiving if enabled."
+
+      - name: Audit, smoke-test, and archive (macOS / Windows)
+        if: runner.os == 'macOS' || runner.os == 'Windows'
+        shell: bash
+        run: |
+          python packaging/build_release.py \
+            --target "${{ matrix.target }}" --skip-stage --smoke --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Stage, audit, smoke-test, and archive (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          python packaging/build_release.py \
+            --target "${{ matrix.target }}" --smoke --summary "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mlaser-${{ matrix.target }}
+          path: |
+            target/dist/mlaser-*.tar.gz
+            target/dist/mlaser-*.zip
+            target/dist/build-info.json
+          if-no-files-found: error
+          retention-days: 14
+
+  sdk-plugin:
+    name: sdk / .mlplugin component artifact
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            sdk/mlplugin-packer
+            sdk/mlaser-plugin-template
+          key: release-sdk-wasm32
+      - name: Build and package WIT Component .mlplugin artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p target/dist/sdk
+          cargo build --manifest-path sdk/mlaser-plugin-template/Cargo.toml --target wasm32-unknown-unknown --release
+          cargo build --manifest-path sdk/mlplugin-packer/Cargo.toml --release
+          PACKER="sdk/mlplugin-packer/target/release/mlplugin-packer"
+          "$PACKER" pack \
+            --manifest sdk/mlaser-plugin-template/mlaser-plugin.toml \
+            --wasm sdk/mlaser-plugin-template/target/wasm32-unknown-unknown/release/box_maker.wasm \
+            --wit wit/mlaser-plugin.wit \
+            --icon sdk/mlaser-plugin-template/icon.svg \
+            --output target/dist/sdk/mlaser-box-maker-0.1.0.mlplugin
+          "$PACKER" verify target/dist/sdk/mlaser-box-maker-0.1.0.mlplugin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mlaser-sdk-template
+          path: target/dist/sdk/*.mlplugin
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: checksums, SLSA provenance, and release
+    needs: [build, sdk-plugin]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+
+      - name: Collect release files and generate combined SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          find release-artifacts -type f \( -name 'mlaser-*.tar.gz' -o -name 'mlaser-*.zip' -o -name '*.mlplugin' \) \
+            -exec cp {} dist/ \;
+          (
+            cd dist
+            shopt -s nullglob
+            files=(mlaser-*.tar.gz mlaser-*.zip *.mlplugin)
+            sha256sum "${files[@]}" | sort -k2 > SHA256SUMS
+            cat SHA256SUMS
+          )
+
+      - name: Attest build provenance (Sigstore SLSA)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/mlaser-*.tar.gz
+            dist/mlaser-*.zip
+            dist/*.mlplugin
+            dist/SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/mlaser-*.tar.gz
+            dist/mlaser-*.zip
+            dist/*.mlplugin
+            dist/SHA256SUMS

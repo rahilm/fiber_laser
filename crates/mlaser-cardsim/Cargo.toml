@@ -1,0 +1,23 @@
+[package]
+name = "mlaser-cardsim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "mlaser-cardsim"
+path = "src/main.rs"
+
+[dependencies]
+mlaser-protocol = { workspace = true }
+mlaser-machine = { workspace = true }
+mlaser-controller = { workspace = true }
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+tempfile = { workspace = true }
+serde_json = { workspace = true }

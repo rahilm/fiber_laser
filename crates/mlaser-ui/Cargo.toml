@@ -1,0 +1,50 @@
+[package]
+name = "mlaser-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "mlaser"
+path = "src/main.rs"
+
+[dependencies]
+mlaser-model = { workspace = true }
+mlaser-geom = { workspace = true }
+mlaser-toolpath = { workspace = true }
+mlaser-i18n = { workspace = true }
+mlaser-formats-cad = { workspace = true }
+mlaser-cam-nc = { workspace = true }
+mlaser-nest = { workspace = true }
+mlaser-io = { workspace = true }
+mlaser-ops = { workspace = true }
+mlaser-machine = { workspace = true }
+mlaser-devices = { workspace = true }
+mlaser-controller = { workspace = true }
+mlaser-web-api = { workspace = true }
+mlaser-notify = { workspace = true }
+mlaser-diag-report = { workspace = true }
+mlaser-services = { workspace = true }
+mlaser-plugin-onshape = { workspace = true }
+mlaser-canvas = { workspace = true }
+egui = { workspace = true }
+eframe = { workspace = true }
+egui-wgpu = { workspace = true }
+egui_glow = { workspace = true }
+egui_extras = { workspace = true }
+egui_tiles = { workspace = true }
+egui_plot = { workspace = true }
+tiny-skia = { workspace = true }
+clap = { workspace = true }
+parking_lot = { workspace = true }
+arc-swap = { workspace = true }
+crossbeam-channel = { workspace = true }
+indexmap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+tempfile = { workspace = true }
+serde_json = { workspace = true }
+egui_kittest = { workspace = true }

@@ -1,0 +1,24 @@
+{
+  "format": 1,
+  "generated_with": {
+    "dxf_engine": "mlaser-io faithful DXF parser + read-fonts/skrifa",
+    "edition": "2024",
+    "kerf_engine": "cavalier_contours + i_overlay (replaces C++ GEOS shapely.buffer)",
+    "parallel_verify": "rayon compile_job_parallel == serial compile_job (300/300)",
+    "pcatsp_engine": "native pure-Rust PCATSP + 2-opt/GLS (replaces C++ OR-Tools)",
+    "runtime": "pure-rust (100% C++ free)"
+  },
+  "groups": {
+    "chf": 63,
+    "jobs_random": 300,
+    "jobs_samples": 26,
+    "motion": 189,
+    "orders": 660
+  },
+  "text_font": {
+    "asset": "assets/fonts/NotoSansSC-Regular-subset.otf",
+    "family": "Noto Sans SC",
+    "font_sha256": "ca60a451dc6fb0f9c5ad6b68afe438e7d0001b7526f1f1ee15e175c628dd1f9e",
+    "probe": "1c42481084b816badc9eb23dcbd3ec1cdbbff2783d7b93438fc207418b20fa19"
+  }
+}

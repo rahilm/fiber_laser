@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="120mm" height="80mm" viewBox="0 0 120 80">
+  <rect x="10" y="10" width="40" height="25" fill="none" stroke="black"/>
+  <circle cx="80" cy="40" r="15" fill="none" stroke="red"/>
+  <path d="M 10 60 L 40 60 C 50 60, 50 75, 60 75 L 90 75" fill="none" stroke="blue"/>
+  <g transform="translate(5,5)">
+    <line x1="0" y1="0" x2="10" y2="10" stroke="green"/>
+  </g>
+  <g style="display:none">
+    <rect x="0" y="0" width="5" height="5"/>
+  </g>
+</svg>

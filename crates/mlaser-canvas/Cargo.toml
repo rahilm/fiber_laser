@@ -1,0 +1,25 @@
+[package]
+name = "mlaser-canvas"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+egui = { workspace = true }
+egui-wgpu = { workspace = true }
+egui_glow = { workspace = true }
+tiny-skia = { workspace = true }
+bytemuck = { workspace = true }
+rstar = { workspace = true }
+kurbo = { workspace = true }
+image = { workspace = true }
+pollster = { workspace = true }
+parking_lot = { workspace = true }
+indexmap = { workspace = true }
+serde = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+tempfile = { workspace = true }
+serde_json = { workspace = true }
+egui_kittest = { workspace = true }

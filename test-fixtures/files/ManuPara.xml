@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ParameterRoot>
+	<PManuParam>
+		<MC IsStepMove="0" IsFastMode="0" EnableLoopManu="0" IsOnlyManuSelectGraph="0" EnableAutoExchange="0" StepLength="10" JogFastSpeed="200" JogSlowSpeed="50" MarkPtIndex="0" ForwardBackwardLength="10" ForwardBackwardSpeed="10" AutoHomeAfterStop="1" IsReturnAfterManu="1" ReturnPtTypeAfterManu="0" BoundSpeed="100.0" XFastMoveSpeed="100.0" XFastMoveAcc="4000.0" EmptyMoveAccTime="125" ManuAcc="4000.0" AccTime="125" SplineAccuracyRate="0.05" CornerAccuracyRate="0.1" LaserPointPower="50" GasType="0" EnableAutoRollSheet="0" EnableECAxisSoftLimit="0" SortIsSmallFirst="0" ShowStatusWindow="1" EnableRotatePlatform="0" IsZFMoveToSafePosBeforeProcess="1" ClearUpFilmNum_Pre="0" EnableAdvMicoLink="0" AdvMicLinkPower_Pre="60" EnableSeekBeforWork="0" PtLaserTime_ms="0" ResumeBackLength="2" afterContinueDill="0" EnableSeekClearAngle="0" EnableContourShift="0" ContourShiftXDist="0" ContourShiftYDist="0" UnitType="0" MaintainParamStr="" W_MoveSpeed="50" IsRotationAxis="0" RotationType="0" RotationAxis="0" RotationPulse="10000" EnableDiameter="0" MaterialDiameter="0" EnablePerimeter="0" MaterialPerimeter="0" ScanBoundingExtendedLines="0" EnableCustomizedAlertsAllowBounding="1" RollSheetFileTableStr="" BatchCutFileTableStr="" />
+		<LC PtLaserFreq="1234" PtLaserPeakCurrent="100" LaserGateIsAutoInManu="0" />
+		<GC DefaultGasPressure="3.45" GasDelay="100" DirectGasDelay="100" ChangeGasDelay="100" />
+		<FC ShortNoUpMaxLength="10" EnableLeapFrogUp="1" EnableEmtptMoveFollow="0" />
+		<MS AutoClearManuLine="1" EnableSoftLimit="0" />
+		<GP IsAutoCheckGraphOrder="1" EnableMicroLinkDecc="0" />
+		<UN SpeedUnit="0" AccUnit="0" GasPressureUnit="0" />
+		<MSC RecenFileIndex="0" LatestFilePath="" TestCardID="0" TestPersonID="" MarkPtStr="" DockPtType="7" ToolCoordPtStr="" CoordSysType="0" />
+		<MP EnableGasPWarning="0" EnableJogManu="0" />
+		<LMP LoopCount="10" LoopInterval="1" LoopType="0" />
+	</PManuParam>
+	<PSoftParam>
+		<GP MicoLinkSlowDownVel="10" IsDrillInMicoLink="0" CoolPostionDelay="0" PreDrillMaxNum="5" />
+		<SOP LastLoadFilePath="" ManuCount="0" PlanManuCount="100" TotalManuCount="0" AfterPlanFinishedActionType="0" DeviceSoftwareTotalUseTime="0" DeviceControllerTotalUseTime="0" DeviceTotalManuTime="0" DeviceLastManuTime="0" DeviceTotalLaserOnTime="0" DeviceTotalManuCount="0" DeviceXAxisTotalMoveLength="0" DeviceYAxisTotalMoveLength="0" DeviceZAxisTotalMoveLength="0" />
+		<SP InterfereAxisIndex="0" InterfereSpeed="100" InterfereLoopTime="1" InterfereStayTime="4" InterfereTotalLength="3000" InterfereStepLength="150" InterfereIsFirstPtGapAdjust="1" InterfereGapAdjust="5" Lang="0" Skin="0" UIDir="0" AlarmPanelColor="176" AlarmPanelTextColorColor="2" EnableGeneralLog="1" EnableDebugLog="0" DualCheckTime="5" DualCheckMaxErrorValue="3" AutoStopCheckWhenValueTooLarge="0" EnableDualFindHome="0" SoftwareThemeType="1" m_iEnableLaserType="0" m_iHardwareModel="224" DrawblkColor="0" DxfReadUnit="0" />
+	</PSoftParam>
+	<PAFParam>
+		<AF AFPosSpeed="10" />
+		<AFDA DAPort="0" EnableMovePort="0" FocusEnableDelay="200" GoOriginPort="0" FocusGoOriginDelay="200" ExeDonePort="0" AlarmPort="0" OriginOffset="0" AFDAMapStr="" />
+	</PAFParam>
+	<PDOParam>
+		<DO CurrentAdjGasType="" RotationOutput="0" />
+	</PDOParam>
+	<PZFParam>
+		<ZF ZFFollowSpeed="200" ZFJogSpeed="10" ZFFastJogSpeed="50" ZFDockHeight="20" ZFUpSpeed="300" ZFOriginSoftLimitIndex="0" ZFSignalCorrectionPeriod="30" />
+	</PZFParam>
+	<PECParam>
+		<EC ECStepLength="1" ECFastSpeed="30" ECJogIsStepMode="0" />
+		<ZF zfSoftLimitEnable="0" />
+	</PECParam>
+	<PGraphParam>
+		<GRP GuideLineType="1" GuideLineAngle="90" GuideLineLength="3" GuideArcRadius="2" LeadPosType="0" LeadPosPrecent="0" IsOnlyForEncolseContour="1" IsOnlyForSelectContour="0" OutsideIsNegativeSide="0" LoopGapOverCutLength="2" MicroLinkLength="2" IsShowEnvelopBox="0" IsShowEncolseWithRed="0" IsShowNO="0" IsShowStartPt="1" IsShowDirArrow="1" IsShowLinkerLine="0" ArrayRowNum="3" ArrayColNum="3" OffsetType="1" RowGapVct="10" ColGapVct="10" RowDir="1" ColDir="1" RotateAngle_deg="30" AutoMicroLinkType="0" AutoMicroLinkNum="2" AutoMicroLinkStep="50" AutoMicoLinkDir="0" MinEnableMicoLinkGraphSize="5" IsMicoLinkEncloseGraphHead="0" BridgeWidth="2" SortType="4" SortIsSmallFirst="0" OneKeySort="1" OneKeyGuideLine="1" OneKeyMicroLink="1" SmoothAccuracy="0.05" OffsetDist="0.1" ArcRoundRadius="1.0" ArcRoundMinAngle_deg="0.0" ArcRoundMaxAngle_deg="90.0" UnloadAngleRadius="0.5" IsLeadPtCool="0" IsPeekPtCool="0" PeekAngle_deg="90.0" AlphaMaxAngle_deg="90.0" AlphaMinEdgeLen="3" AlphaLen="8.0" AlphaType="0" CircleFlySortType="0" CircleFlyMaxLen="80" FirstDoneSingleContourCircleScan="1" LineFlyStartPos="0" LineFlyCollineTol="1" LineFlyMaxLinkLen="80" LineFlyMaxLen="40" FillGlyDir="0" FillCircleRadius="4" FillCircleStock="10" FillCircleSpace="10" MaxSizeErrorType="0" MaxSizeError="0" MinSizeErrorType="0" MinSizeError="0" AddPartNum="1" StdSheetHeight="2400" StdSheetWidth="1200" AddSheetNum="1" OverlapGate="0.1" ManualConnectGate="0.1" BallArmGuideLineLength="100" BallArmGuideLineDir="0" BallArmCircleRadius="50" BallArmCircleTimes="2" BallArmCircleDir="0" AdvTextType="0" AdvTextOffset="0" BrushUpZVal="50" BrushDiveHeight="5" BeforeCleanZGoOrigin="1" CleanStartXPos="0" CleanStartYPos="0" CleanMoveSpeed="10" CleanMoveDirection="0" CleanMoveLength="10" CleanMoveTimes="1" AfterCleanReturnOriginPt="0" CloseZFTouchSheetWarning="1" EdgeSeekDownSpeed="100" EdgeSeekSensitivity="20" EdgeSeekFollowHeight="2" EdgeSeekUpHeight="30" FastEdgeSeekMoveOutTolerance="2" SlowEdgeSeekMoveOutTolerance="0.4" EdgeSeekXYFastSpeed="200" EdgeSeekXYSlowSpeed="50" EdgeSeekXYPointDist="100" EdgeOffsetX="5" EdgeOffsetY="5" EnableFastEdgeSeekMode="0" FastEdgeSeekMoveOutCheckTime="1" SlowEdgeSeekMoveOutCheckTime="20" EdgeSeekMoveInDestHeight="5" EdgeSeekXYMoveDir="0" EdgeSeekSafeUpHeight="20" DualServoCalibMaxLength="20.0" DualServoCalibAdjustOffset="2.0" DualServoCalibAdjustTolerance="5.0" IsAutoStartAfterRotatePlatform="0" RotatePlatformDelay="0" RotatePlatformManuPtNum0="3" RotatePlatformManuPtRotateSpeed0="100.0" RotatePlatformManuPtStepLength0="10.0" RotatePlatformManuPtNum1="3" RotatePlatformManuPtRotateSpeed1="100.0" RotatePlatformManuPtStepLength1="10.0" AfterCleanZFAutoCalib="0" AfterCleanZFCalibXPos="0" AfterCleanZFCalibYPos="0" EnableUnlimitRollSheet="0" EnableZFGoOriginBeforeRollSheet="0" PerRollSheetOffset="100" BeforeManuDockPtX="10" BeforeManuDockPtY="10" EnableCutOffRollSheet="0" RollSheetWidth="1200" CutOffRollSheetX_LeftEdge="100" CutOffRollSheetX_RightEdge="100" EnableRollSheetMicoLink="0" RollSheetWidth_btnCmd="1200" CutOffRollSheetSpeed="100" CutOffOutEdgeCheckTime="100" CutOffOutEdgeCheckTol="1" CutOffHeadUpHWorkDone="3" UnlimitRollDoneReset="0" EnableBatchCut="0" BatchCutX_LeftEdge="100" BatchCutX_RightEdge="100" BatchCutMicoLink="0" BatchCutRoate="0" BatchCutRoateAngle="0" RollSheetRoate="0" RollSheetRoateAngle="0" EnableDIInput="0" EdgeSeekXDirection="0" EdgeSeekYDirection="0" EdgeSeekXPointDist="100" EdgeSeekYPointDist="100" CutOffType="0" EdgeOutTime="1" EdgeAutoBoardSize="0" EdgeBoardSizeX="5" EdgeBoardSizeY="5" EdgeSeekMode="3" EdgeSeekIsCurrentStart="0" EdgeSeekStartPointX="0" EdgeSeekStartPointY="0" EdgeSeekXPercent="0.5" EdgeSeekYPercent="0.5" EdgeSeekOutSpeed="50" minHorizontalLineGap="0.01" minScanLineLength="0.01" scanSideLineLength="5.0" scanDirection="0" FiberScanFlyCompensateStr="" CO2ScanFlyCompensateStr="" RectShareType="0" RectShare_IsOverCut="0" RectShare_OverCutLen="0" FS_Angle="0" FS_Space="0.1" FS_Stock="0" FS_KeepCt="0" GuideLineType_o="1" GuideLineAngle_o="90" GuideLineLength_o="3" GuideArcRadius_o="2" AutoScanEngrave="1" GCodeAutoScanEngrave="1" GCodeScanSideLineLength="5.0" GCodeScanDirection="0" />
+		<QR QRCodeSize="25.0" QRCodeLineDensity="12" QRCodeNote="" />
+	</PGraphParam>
+	<PNestParam>
+		<NP SheetWidth="1500" SheetHeight="3000" EdgeStock="5.0" PartSpace="3.0" NestDirection="0" PartRoateStepAngle_deg="90" IsNestPartInner="0" EnableShareEdge="0" ShareEdgeMinLen="20" NestAccuracy="0.5" OnlyNestSelectedPart="0" />
+	</PNestParam>
+	<PImportGraphParam>
+		<IGP IsAutoFilterMicoGraph="1" MicoGraphGate="0.1" IsFilteOverlapGraph="1" OverlapGate="0.1" MegerConnectGraphType="1" ConnectGate="0.1" IsAutoSmoothGraph="0" SmoothAccuracy="0.05" AutoSortType="5" LongContourSplitFactor="0.4" UIRefreshCycle="30" EnableRuler="1" EnableReadGraphColor="0" AutoCalcKeyboardMoveStepLength="1" KeyboardMoveStepLength="1.0" IsAutoSmoothSpline="0" LongContourAutoSplit="0" AutoSplitThreshold="100000" />
+	</PImportGraphParam>
+	<PStressTest>
+		<ST Type="0" xyCycle="0" xySleep="0" STIsReturnAfterManu="0" zStartPos="0" zEndPos="0" EnableTestAlarm="1" />
+	</PStressTest>
+</ParameterRoot>

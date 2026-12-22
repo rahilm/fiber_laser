@@ -1,0 +1,149 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/mlaser-model",
+    "crates/mlaser-geom",
+    "crates/mlaser-protocol",
+    "crates/mlaser-toolpath",
+    "crates/mlaser-i18n",
+    "crates/mlaser-parity-ports",
+    "crates/mlaser-formats-cad",
+    "crates/mlaser-cam-nc",
+    "crates/mlaser-nest",
+    "crates/mlaser-io",
+    "crates/mlaser-ops",
+    "crates/mlaser-machine",
+    "crates/mlaser-supervisor",
+    "crates/mlaser-devices",
+    "crates/mlaser-controller",
+    "crates/mlaser-web-api",
+    "crates/mlaser-notify",
+    "crates/mlaser-diag-report",
+    "crates/mlaser-services",
+    "crates/mlaser-plugin-onshape",
+    "crates/mlaser-canvas",
+    "crates/mlaser-ui",
+    "crates/mlaser-cli",
+    "crates/mlaser-cardsim",
+    "crates/mlaser-parity",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[profile.dev]
+panic = "unwind"
+
+[profile.release]
+panic = "unwind"
+lto = "thin"
+strip = "symbols"
+
+[workspace.dependencies]
+# Internal workspace crates (strictly layered downward-only DAG)
+mlaser-model = { path = "crates/mlaser-model" }
+mlaser-geom = { path = "crates/mlaser-geom" }
+mlaser-protocol = { path = "crates/mlaser-protocol" }
+mlaser-toolpath = { path = "crates/mlaser-toolpath" }
+mlaser-i18n = { path = "crates/mlaser-i18n" }
+mlaser-parity-ports = { path = "crates/mlaser-parity-ports" }
+mlaser-formats-cad = { path = "crates/mlaser-formats-cad" }
+mlaser-cam-nc = { path = "crates/mlaser-cam-nc" }
+mlaser-nest = { path = "crates/mlaser-nest" }
+mlaser-io = { path = "crates/mlaser-io" }
+mlaser-ops = { path = "crates/mlaser-ops" }
+mlaser-machine = { path = "crates/mlaser-machine" }
+mlaser-supervisor = { path = "crates/mlaser-supervisor" }
+mlaser-devices = { path = "crates/mlaser-devices" }
+mlaser-controller = { path = "crates/mlaser-controller" }
+mlaser-web-api = { path = "crates/mlaser-web-api" }
+mlaser-notify = { path = "crates/mlaser-notify" }
+mlaser-diag-report = { path = "crates/mlaser-diag-report" }
+mlaser-services = { path = "crates/mlaser-services" }
+mlaser-plugin-onshape = { path = "crates/mlaser-plugin-onshape" }
+mlaser-canvas = { path = "crates/mlaser-canvas" }
+
+# Pure-Rust core, math, data & concurrency
+serde = { version = "1.0", features = ["derive", "rc"] }
+serde_json = "1.0"
+toml = "0.8"
+csv = "1.3"
+bstr = { version = "1.14", features = ["serde"] }
+encoding_rs = "0.8"
+indexmap = { version = "2.15", features = ["serde"] }
+thiserror = "2.0"
+anyhow = "1.0"
+bitflags = { version = "2.9", features = ["serde"] }
+bytemuck = { version = "1.22", features = ["derive"] }
+parking_lot = "0.13"
+arc-swap = "1.9"
+crossbeam-channel = "0.5"
+rayon = "1.12"
+libm = "0.2.16"
+nalgebra = "0.34"
+realfft = "3.5"
+rustfft = "6.4"
+
+# Pure-Rust 2D geometry, nesting, motion & text shaping (100% C++ FREE)
+geo = "0.33"
+rstar = "0.14"
+i_overlay = "9.4"
+i_float = "5.0"
+cavalier_contours = "0.9"
+kurbo = "0.13"
+jagua-rs = "2.0"
+rsruckig = "3.3.1"
+skrifa = "0.50"
+read-fonts = "0.47"
+rustybuzz = "0.20"
+unicode-bidi = "0.3"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "tiff", "webp"] }
+qrcode = "0.15"
+
+# Formats, archives, CAD/SVG I/O & crypto
+dxf = "0.6.2"
+usvg = "0.51"
+roxmltree = "0.21"
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2"] }
+flate2 = "1.1"
+npyz = "0.9"
+sha2 = "0.11"
+hmac = "0.13"
+pbkdf2 = "0.13"
+subtle = "2.6"
+ed25519-dalek = { version = "3.0", features = ["rand_core"] }
+base64 = "0.23"
+uuid = { version = "1.29", features = ["v4", "serde"] }
+
+# Storage, OS, hardware, HTTP/Web & Wasmtime Component Sandbox
+rusqlite = "0.44"
+tempfile = "3.27"
+fs4 = "1.1"
+signal-hook = "0.4"
+hidapi = { version = "2.6", default-features = false, features = ["linux-native"] }
+serialport = { version = "4.10", default-features = false }
+axum = { version = "0.8", features = ["ws", "multipart"] }
+tokio = { version = "1.45", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip", "json"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "builder", "hostname", "rustls-tls"] }
+keyring = "4.2"
+clap = { version = "4.6", features = ["derive"] }
+wasmtime = { version = "52.0", default-features = false, features = ["std", "runtime", "cranelift", "component-model", "wat"] }
+
+# Pure-Rust GUI, GPU/CPU 2D Canvas & Headless UI Testing
+egui = "0.38.1"
+eframe = { version = "0.38.1", features = ["glow", "persistence", "serde"] }
+egui-wgpu = "0.38.1"
+egui_glow = "0.38.1"
+egui_extras = { version = "0.38.1", features = ["svg", "image"] }
+egui_tiles = { version = "0.19.0", features = ["serde"] }
+egui_plot = "0.39.0"
+egui_kittest = { version = "0.38.1", features = ["wgpu", "snapshot", "eframe"] }
+tiny-skia = "0.12.0"
+pollster = "0.4"
+
+# Dev & Property Testing
+proptest = "1.12"
