@@ -792,6 +792,7 @@ fn monitor_connection_caps_global_and_per_client() {
     let mut socks = Vec::new();
     for _ in 0..32 {
         let mut s = TcpStream::connect(addr).expect("connect");
+        let _ = s.set_read_timeout(Some(Duration::from_millis(100)));
         s.write_all(b"GET /status.json?t=").unwrap();
         socks.push(s);
     }
@@ -809,8 +810,9 @@ fn monitor_connection_caps_global_and_per_client() {
 
     let mut saw_503 = 0;
     for s in &mut socks {
-        s.set_read_timeout(Some(Duration::from_millis(100)))
-            .unwrap();
+        // On macOS/BSD XNU, `setsockopt(SO_RCVTIMEO)` returns `EINVAL` if the peer has already
+        // sent 503 and closed; buffered 503 bytes remain readable without blocking.
+        let _ = s.set_read_timeout(Some(Duration::from_millis(100)));
         let mut buf = [0u8; 64];
         if let Ok(n) = s.read(&mut buf)
             && buf[..n].starts_with(b"HTTP/1.1 503")
@@ -869,6 +871,8 @@ fn monitor_slow_client_reaped_at_lifetime() {
     cfg.max_connection_s = 0.9;
     let srv = start_monitor(cfg);
     let mut s = TcpStream::connect(srv.address()).unwrap();
+    s.set_read_timeout(Some(Duration::from_millis(180)))
+        .unwrap();
     let t0 = Instant::now();
     let mut closed = false;
     let req = format!("GET /status.json?t={}", srv.token());
@@ -877,8 +881,6 @@ fn monitor_slow_client_reaped_at_lifetime() {
             closed = true;
             break;
         }
-        s.set_read_timeout(Some(Duration::from_millis(180)))
-            .unwrap();
         let mut buf = [0u8; 32];
         match s.read(&mut buf) {
             Ok(0) => {

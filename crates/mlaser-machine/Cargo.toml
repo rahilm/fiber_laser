@@ -11,13 +11,15 @@ bitflags = { workspace = true }
 parking_lot = { workspace = true }
 arc-swap = { workspace = true }
 crossbeam-channel = { workspace = true }
-fs4 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 signal-hook = { workspace = true }
+
+[target.'cfg(not(windows))'.dependencies]
+fs4 = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
