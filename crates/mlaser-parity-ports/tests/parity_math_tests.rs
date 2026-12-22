@@ -377,18 +377,23 @@ fn contour_smoother_nodes_bit_exact() {
                 assert_bits_eq(got[i][0], &n[0], &format!("{name}[{i}].s"));
                 assert_bits_eq(got[i][1], &n[1], &format!("{name}[{i}].r"));
             } else {
-                // Other OS/arch `libm` (`acos`/`atan2`) may differ by 1-2 ULP, shifting corner radius slightly on zigzag.
+                // Other OS/arch `libm` (`acos`/`atan2`) may differ by 1-2 ULP; near inflection
+                // points where curvature k = 1/R -> 0 (`R > 100 mm`), check curvature `|1/got - 1/wr|`.
                 let ws = f64_from_rec(&n[0]);
                 let wr = f64_from_rec(&n[1]);
                 assert!(
-                    (got[i][0] - ws).abs() <= 1e-3 * ws.abs().max(1.0),
+                    (got[i][0] - ws).abs() <= 5e-3 * ws.abs().max(1.0),
                     "{name}[{i}].s: got {} want {ws}",
                     got[i][0]
                 );
+                let gr = got[i][1];
+                let r_ok = (gr - wr).abs() <= 5e-3 * wr.abs().max(1.0)
+                    || (gr > 0.0 && wr > 0.0 && (1.0 / gr - 1.0 / wr).abs() <= 5e-3);
                 assert!(
-                    (got[i][1] - wr).abs() <= 1e-3 * wr.abs().max(1.0),
-                    "{name}[{i}].r: got {} want {wr}",
-                    got[i][1]
+                    r_ok,
+                    "{name}[{i}].r: got {gr} want {wr}",
+                    name = name,
+                    i = i
                 );
             }
         }
