@@ -1,28 +1,28 @@
-# `mlaser` Rust Ground-Truth Test Fixtures & Assets
+# `rslaser` Rust Ground-Truth Test Fixtures & Assets
 
-Generated deterministically from the read-only Python reference (`/home/dev/scratch/mlaser/rebuild`, CPython 3.12.3) and parity DXF samples (`/home/dev/scratch/mlaser/parity/samples/`) so `cargo test` never needs to invoke Python.
+Generated deterministically from the read-only Python reference (`/home/dev/scratch/rslaser/rebuild`, CPython 3.12.3) and parity DXF samples (`/home/dev/scratch/rslaser/parity/samples/`) so `cargo test` never needs to invoke Python.
 
 ## Regeneration
 
 ```bash
-QT_QPA_PLATFORM=offscreen /home/dev/scratch/mlaser/rebuild/.venv/bin/python \
-    /home/dev/scratch/mlaser/rust/test-fixtures/generate_from_python.py
+QT_QPA_PLATFORM=offscreen /home/dev/scratch/rslaser/rebuild/.venv/bin/python \
+    /home/dev/scratch/rslaser/rust/test-fixtures/generate_from_python.py
 ```
 
-The script isolates `MLASER_DATA_DIR`, `MLASER_CONFIG_DIR`, and `MLASER_APP_DIR` to temporary directories (cleaned up on exit) and writes strictly inside `/home/dev/scratch/mlaser/rust/assets/` and `/home/dev/scratch/mlaser/rust/test-fixtures/`.
+The script isolates `RSLASER_DATA_DIR`, `RSLASER_CONFIG_DIR`, and `RSLASER_APP_DIR` to temporary directories (cleaned up on exit) and writes strictly inside `/home/dev/scratch/rslaser/rust/assets/` and `/home/dev/scratch/rslaser/rust/test-fixtures/`.
 
 ---
 
-## 1. Open MIT/OFL Assets (`/home/dev/scratch/mlaser/rust/assets/`)
+## 1. Open MIT/OFL Assets (`/home/dev/scratch/rslaser/rust/assets/`)
 
-Total: **183 files** (integrity hashes recorded in [assets_manifest.json](file:///home/dev/scratch/mlaser/rust/test-fixtures/assets_manifest.json)):
+Total: **183 files** (integrity hashes recorded in [assets_manifest.json](file:///home/dev/scratch/rslaser/rust/test-fixtures/assets_manifest.json)):
 
-- `i18n/en.json` — English catalogue (5,343 strings + legacy key map) from `rebuild/mlaser/i18n/en.json`
-- `params/mlaser_params.json` — 1,129 parameter definitions from `rebuild/mlaser/formats/data/`
+- `i18n/en.json` — English catalogue (5,343 strings + legacy key map) from `rebuild/rslaser/i18n/en.json`
+- `params/rslaser_params.json` — 1,129 parameter definitions from `rebuild/rslaser/formats/data/`
 - `fonts/` (4 files) — `NotoSansSC-Regular-subset.otf`, `NotoSansArabic-Regular-subset.ttf`, `OFL-NotoSansArabic.txt`, `OFL-NotoSansCJK.txt`
-- `ui/layer_colors.json` — layer palette from `rebuild/mlaser/ui/resources/layer_colors.json`
+- `ui/layer_colors.json` — layer palette from `rebuild/rslaser/ui/resources/layer_colors.json`
 - `ui/icons/tabler/` (175 files) — 174 Tabler SVG icons + `LICENSE`
-- `ui/icons/app/` (1 file) — `mlaser.svg`
+- `ui/icons/app/` (1 file) — `rslaser.svg`
 
 ---
 
@@ -41,7 +41,7 @@ Total: **183 files** (integrity hashes recorded in [assets_manifest.json](file:/
 
 Every float is stored as `{"v": number|"nan"|"inf"|"-inf", "hex": "<float.hex()>", "bits": "<u64 decimal>"}`:
 
-- `crtmath`: musl/fdlibm double-eval reference (`mlaser.parity_ports.crtmath`) compared against CPython `math`:
+- `crtmath`: musl/fdlibm double-eval reference (`rslaser.parity_ports.crtmath`) compared against CPython `math`:
   - `acos`: 147 inputs (8 ULP diffs vs `math.acos`)
   - `atan`: 132 inputs (2 ULP diffs vs `math.atan`)
   - `atan2`: 138 pairs (14 ULP diffs vs `math.atan2`)
@@ -77,19 +77,19 @@ Every float is stored as `{"v": number|"nan"|"inf"|"-inf", "hex": "<float.hex()>
 - `sample_v5.chf` (2,182 B), `sample_v9.chf` (262,036 B) — copied from `rebuild/tests/data/chf/`
 - `sample_opaque_roundtrip.chf` (2,115 B) — round-trips byte-identically; `parts[0].extra["chf"]` is `ChfGroup`, `parts[1].extra["chf"]` is `ChfContour`
 - `sample_opaque_edited.chf` (2,116 B) — single contour grafted edit on `parts[0].contours[1]`, `parts[1]` unchanged
-- `v0_sample.mlz` (857 B) — copied from `rebuild/tests/data/project/`
-- `sample_current.mlz` (1,225 B) — current `mlaser-project` v1 zip container
+- `v0_sample.rsz` (858 B) — copied from `rebuild/tests/data/project/`
+- `sample_current.rsz` (1,226 B) — current `rslaser-project` v1 zip container
 - `sample.nestproj` (2,835 B) — `scFlie` nest project with parts, sheets, and placement results
 - `HardPara.xml` (10,179 B), `ManuPara.xml` (8,747 B), `LayerPara.xml` (43,794 B) — default parameter XMLs (`A0.EnableType=1` in HardPara)
 - `sample.aut` (46,039 B) — tag-concatenated task container (`TASK_GRAPH`, `TASK_LAYER`, `TASK_MANU`, `TASK_PARAM_ONE`, `TASK_PARAM_TWO`, `TASK_IS_BREAK`)
-- `sample.enc` (196,233 B) — plain tag-concatenated offline container (`NEXCUT_OLPI_END`, `NEXCUT_OLPF_END`, `NEXCUT_JPG_END`, `NEXCUT_LAYER_XML_END`, `NEXCUT_CHF_END`). **Note**: `rebuild/mlaser/nc/offline.py` does **not** implement `0xA5` XOR or zlib wrapping (its docstring records `"Whether .enc/.encex are additionally encrypted is U (the rebuild writes the plain container)"`).
+- `sample.enc` (196,233 B) — plain tag-concatenated offline container (`NEXCUT_OLPI_END`, `NEXCUT_OLPF_END`, `NEXCUT_JPG_END`, `NEXCUT_LAYER_XML_END`, `NEXCUT_CHF_END`). **Note**: `rebuild/rslaser/nc/offline.py` does **not** implement `0xA5` XOR or zlib wrapping (its docstring records `"Whether .enc/.encex are additionally encrypted is U (the rebuild writes the plain container)"`).
 - `sample.svg` (532 B) — SVG with rect, circle, cubic Bézier path, translated group, hidden group
 - `sample.gcode` (428 B) — exported G-code with re-import verification
 
 ### Vector Groups in `domain_vectors.json`
 
 - `dxf_imports`: all 12 `../parity/samples/*.dxf` files imported in **both** `mode="faithful"` and `mode="modern"` (0 errors) with counts, bboxes, lengths, and per-part/per-contour summaries.
-- `svg_import`, `gcode_io`, `chf_roundtrip`, `mlz_project`, `nestproj`, `param_xml`, `aut_task`, `enc_offline`.
+- `svg_import`, `gcode_io`, `chf_roundtrip`, `rsz_project`, `nestproj`, `param_xml`, `aut_task`, `enc_offline`.
 - `cam_kerf`: `offset_contour` (square out/in, L-shape out, circle in) + `kerf_corner_join` (90° and skew).
 - `cam_leads`: `lead_in` (`kind` `0..3` × `flag` `0/1`) and `lead_out` (`kind` `0..2` × `flag` `0/1`).
 - `circle_fit`: `fit_arcs` on closed 36-point circle and open line+arc+line.
@@ -97,8 +97,8 @@ Every float is stored as `{"v": number|"nan"|"inf"|"-inf", "hex": "<float.hex()>
 - `flycut`: `circle_fly`, `line_fly`, and `_snap_switches`.
 - `microjoint`: `auto_joints` (count=4, spacing=35 with `joint_at_head=True`) and `split_by_joints`.
 - `engrave`: 12×16 `image_ops` outputs (`to_gray`, `brightness_contrast`, `binarize`, `invert`, `gaussian_blur`, `flip_h`, `flip_v`, `crop`, `resize_nearest`, `floyd_steinberg`, `halftone`) + `raster` (`format_f3`, `pixel_power`, `generate_gcode` for `none`/`dither`/`halftone`).
-- `labels`: `polylabel` (`marking.place_text` on L-shape and square-with-hole), `qr_matrix` (`MLASER-001`, `PART:A1|QTY:4`), and `PdfDocument` (`%PDF-1.4`, 917 B, `text_width`, `fit_text`, `winansi`, base64 PDF bytes).
-- `onshape_geometry`: 2 synthetic B-rep cases (`plate_with_holes`, `plate_with_slot`) from `plugins/mlaser-onshape/tests/models.py` with full response JSON, chosen face, plane thickness (`3.0 mm`), and flattened 2D loops.
+- `labels`: `polylabel` (`marking.place_text` on L-shape and square-with-hole), `qr_matrix` (`RSLASER-001`, `PART:A1|QTY:4`), and `PdfDocument` (`%PDF-1.4`, 917 B, `text_width`, `fit_text`, `winansi`, base64 PDF bytes).
+- `onshape_geometry`: 2 synthetic B-rep cases (`plate_with_holes`, `plate_with_slot`) from `plugins/rslaser-onshape/tests/models.py` with full response JSON, chosen face, plane thickness (`3.0 mm`), and flattened 2D loops.
 
 ---
 

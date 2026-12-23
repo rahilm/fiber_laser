@@ -1,0 +1,28 @@
+[package]
+name = "rslaser-controller"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rslaser-model = { workspace = true }
+rslaser-hal = { workspace = true }
+rslaser-protocol = { workspace = true }
+rslaser-machine = { workspace = true }
+rslaser-supervisor = { workspace = true }
+rslaser-devices = { workspace = true }
+rslaser-driver-fscut = { workspace = true }
+rslaser-driver-grblhal = { workspace = true }
+parking_lot = { workspace = true }
+arc-swap = { workspace = true }
+crossbeam-channel = { workspace = true }
+fs4 = { workspace = true }
+encoding_rs = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+tempfile = { workspace = true }
+serde_json = { workspace = true }

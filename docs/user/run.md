@@ -107,7 +107,7 @@ All targets are at least 56 px high (44 px for the secondary ones), for gloves a
 
 ## The machine PC during a job
 
-While a job runs, mlaser keeps the computer from going to sleep on its own (macOS and
+While a job runs, rslaser keeps the computer from going to sleep on its own (macOS and
 Windows; the screen may still turn off).  On macOS it also opts out of App Nap for as long as
 it runs, so its safety display and timers keep their pace when the window is hidden or covered.
 On Linux, switch off automatic suspend in the desktop's power settings on the machine PC.
@@ -161,7 +161,7 @@ Settings: `plugin.run.remnant_auto`, `remnant_min_width` (mm), `remnant_min_area
 
 ### Jobs submitted from outside
 
-Jobs from the command line (`mlaser queue add`) or the [automation API](automation.md) never go
+Jobs from the command line (`rslaser queue add`) or the [automation API](automation.md) never go
 into the queue by themselves. They appear above the queue table under *submitted from outside*,
 with where they came from, the file, quantity, material and the note; the queue card says how
 many wait. **Approve** adds the job to the queue (it still runs only after **Run queue** and

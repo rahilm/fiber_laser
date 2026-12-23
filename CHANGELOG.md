@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to mlaser are listed here. The format follows
+All notable changes to rslaser are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [PEP 440](https://peps.python.org/pep-0440/) (`0.1.0rc1`, `0.1.0rc2`, ..., `0.1.0`; tags
 `v0.1.0-rc1` style, see [docs/dev/RELEASE.md](docs/dev/RELEASE.md)).
@@ -35,7 +35,7 @@ always listed, with the reason. Machine-safety fixes are marked **Safety**.
   ways. "Assign technology…" gives selected parts another technology in one undo step, by
   moving them to a layer that uses it. Arrow keys in the parts list move through the rows
   instead of nudging the selected parts.
-- Help › Save diagnostic bundle… (also `mlaser-cli diag-bundle out.zip`): one zip on your
+- Help › Save diagnostic bundle… (also `rslaser-cli diag-bundle out.zip`): one zip on your
   computer with versions, redacted settings, machine parameters, safety history, recent card
   messages, alarms and logs, for a bug report. Nothing is sent; the drawing only if you tick it.
 - Help › Check for updates, and an optional check at start (Settings › Network & API ›
@@ -59,7 +59,7 @@ always listed, with the reason. Machine-safety fixes are marked **Safety**.
   "Built-in simulator" / "Network address", and an address is never called a real card.
 - Tests: the client's wire traffic and the simulator are checked against an independent
   decoder written from the protocol documentation; owners can replay their own card captures
-  (`MLASER_CAPTURE_DIR`; the licence registers 59500/59503 are skipped). The simulator's
+  (`RSLASER_CAPTURE_DIR`; the licence registers 59500/59503 are skipped). The simulator's
   answer to a re-sent FIFO frame is selectable (`--duplicate-fifo
   accept-twice|dedupe|reject`); new bench check `tools/bench_duplicate_frame.py` and
   `docs/dev/BENCH_CHECKS.md`.
@@ -78,7 +78,7 @@ always listed, with the reason. Machine-safety fixes are marked **Safety**.
   the Interlocks check. Every failing row has a fix button that opens the one place that fixes
   it: Safety I/O at that input, the network check, Import parameters..., Adopt the card's
   values (scaling stored as the PC's parameters, never in a dry run), Clear Alarm.
-- Plugin manager (Options+ > Plugins, `app.plugin_manager`; `mlaser plugin list | search |
+- Plugin manager (Options+ > Plugins, `app.plugin_manager`; `rslaser plugin list | search |
   info | install | uninstall | update | enable | disable | hosts | repo ...`): plugins from
   repositories (an index URL or `github:owner/repo`), a wheel URL or file; every install is
   verified first (sha256, `RECORD`, pure wheel, manifest = index, compatibility, dependencies,
@@ -86,20 +86,20 @@ always listed, with the reason. Machine-safety fixes are marked **Safety**.
   never enables; updates keep a plugin enabled only when its entry point and permissions are
   unchanged; exact uninstall; everything audited (docs/user/plugins.md).
 - The plugin standard v1 and plugin API 2 (docs/dev/PLUGIN_STANDARD.md): the manifest
-  `mlaser-plugin.toml` (read without importing), declared permissions enforced on the plugin
+  `rslaser-plugin.toml` (read without importing), declared permissions enforced on the plugin
   API (network hosts, secrets, the controller, the document, orders, queue), `ctx.http`
   (https only, host allowlist, checked redirects, size cap, retries), `ctx.secrets`,
   `ctx.data_dir`, `ctx.run_in_background` with progress, `ctx.services`, `ctx.show_message`,
   `ctx.icon`; the index format with a JSON Schema, the index builder
-  (`python -m mlaser.services.plugin_index`, `tools/plugin_index.py`), a template for plugin
+  (`python -m rslaser.services.plugin_index`, `tools/plugin_index.py`), a template for plugin
   repositories with a release workflow, and the project's plugin wheels and index published
-  with every release (the default repository). `mlaser.__version__`.
+  with every release (the default repository). `rslaser.__version__`.
 - **Safety**: a plugin with a manifest gets `ctx.controller` only when it declares `machine`
   and the service engineer granted it machine authority; a plugin whose declared permissions
   changed since it was enabled is not loaded until it is enabled again.
 
-- Command line: `mlaser compile | estimate | nest | validate | convert | queue add | queue list`
-  (also `python -m mlaser ...`, `mlaser-cli`), JSON output with `--json`, documented exit codes,
+- Command line: `rslaser compile | estimate | nest | validate | convert | queue add | queue list`
+  (also `python -m rslaser ...`, `rslaser-cli`), JSON output with `--json`, documented exit codes,
   the GUI's services, no card connection (docs/user/automation.md).
 - Automation API (off by default): local REST + WebSocket, read-only status and events, queue
   intake whose jobs wait for the operator's approval on the Run screen; token, localhost by
@@ -120,7 +120,7 @@ always listed, with the reason. Machine-safety fixes are marked **Safety**.
   keeps responding, and the result is one undo step.
 - Canvas legend: folds behind an arrow unless the canvas is tall, and shows each part of the
   toolpath in its real line style, now with the pierce ring. Hovering a part names its layer.
-- Plugins: `ctx.register_project_section` keeps a plugin's data in the `.mlz` project; the
+- Plugins: `ctx.register_project_section` keeps a plugin's data in the `.rsz` project; the
   plugin guide lists what the API does not cover yet.
 - Tests: job tests run on a virtual clock and an in-memory simulator, in milliseconds.
 - CI: a documentation-only change skips the test matrix's steps (the checks stay green under
@@ -136,7 +136,7 @@ always listed, with the reason. Machine-safety fixes are marked **Safety**.
 - Properties shows a clear empty state when nothing is selected.
 - Developer: the ruff lint check in CI is blocking; the tree is at 0 findings and
   `tests/test_lint_clean.py` checks it locally. mypy now also checks the machine-control core
-  (`mlaser/machine`, `mlaser/devices`, `mlaser/controller`).
+  (`rslaser/machine`, `rslaser/devices`, `rslaser/controller`).
 
 ### Changed
 
@@ -192,7 +192,7 @@ always listed, with the reason. Machine-safety fixes are marked **Safety**.
   toolpath updates at once, and the compile follows two seconds after the last edit, or at
   Start. Moving a large selection with the arrow keys is about three times faster, and its
   undo restores the exact positions.
-- mlaser keeps much less memory on large jobs (one compiled plan of a big job instead of
+- rslaser keeps much less memory on large jobs (one compiled plan of a big job instead of
   six) and gives it back when you open another drawing. Opening a drawing can still be
   undone, but the previous drawing's edit history is cleared.
 - Run bar: the target is plain text, the progress is a thin line with percent / elapsed /
@@ -204,7 +204,7 @@ always listed, with the reason. Machine-safety fixes are marked **Safety**.
   alarms asks first; Preferences and Setup search find the travel
   limit and jog speeds under everyday words ("travel", "soft limit", "jog speed").
 - The example-values warning of a technology recipe is asked once per recipe per session.
-- mlaser depends on PySide6-Essentials ≥ 6.10 instead of the full PySide6, which saves about
+- rslaser depends on PySide6-Essentials ≥ 6.10 instead of the full PySide6, which saves about
   440 MB.
 - Tests: the responsive-layout sweeps, the practice lessons and the timing tests spread over
   several workers; the affected tests take about half the time.
@@ -289,7 +289,7 @@ always listed, with the reason. Machine-safety fixes are marked **Safety**.
 - `.github/CODEOWNERS`: owner review for the parity fence, the goldens, the controller, the
   machine safety layer and docs/SAFETY.md.
 - CI: the parity guard (`.github/workflows/parity-guard.yml`, `tools/parity_guard.py`): a pull
-  request that changes `tests/golden/` or `mlaser/parity_ports/` needs the label
+  request that changes `tests/golden/` or `rslaser/parity_ports/` needs the label
   `parity-change` or a `Parity-Change:` commit trailer.
 - CI: the default suite runs on pytest-xdist (`-n auto --dist loadgroup`); the safety and
   simulator timing tests stay together on one worker (xdist group `timing`).
@@ -305,7 +305,7 @@ always listed, with the reason. Machine-safety fixes are marked **Safety**.
   `plugins.allowlist`), load after the safety UI, cannot register `run.*` / `shell.*` /
   `workspace.*` commands, and need granted machine authority to arm, reset faults or change
   safety settings.  Trust model in docs/dev/PLUGINS.md §6.
-- **Safety**: limits for untrusted files: `.mlz` (unlisted members ignored, per-member and total
+- **Safety**: limits for untrusted files: `.rsz` (unlisted members ignored, per-member and total
   size, entry count, compression ratio, JSON depth), DXF (INSERT / MINSERT expansion), SVG
   (`<use>` expansion); imports run off the GUI thread with progress and Cancel.
 - LAN monitor: socket timeouts, a connection cap (per client too), a per-client rate limit; the
@@ -429,7 +429,7 @@ always listed, with the reason. Machine-safety fixes are marked **Safety**.
   by it; steps, positions, times and everything before the last item are unchanged). The
   alarm itself is not masked: a FIFO that runs dry inside a job still stops it. The simulator
   now raises the alarm as the card does.
-- macOS: the first Connect of a new build fails while the system asks whether mlaser may reach
+- macOS: the first Connect of a new build fails while the system asks whether rslaser may reach
   devices on the local network; the message now says so and where the setting is.
 - **Safety**: a rare race where a fault raised as a job ended or was held could be lost
   without an operator reset: the safety state machine now decides and changes state under
@@ -447,14 +447,14 @@ always listed, with the reason. Machine-safety fixes are marked **Safety**.
   the preparation and talked to the card tens of seconds after the Stop). The worker still
   halts once more and sends its "off" commands.
 - A damaged, unreadable or newer `config.json` is no longer replaced by the defaults without
-  a word. mlaser keeps a copy, shows a notice (restore the last good settings, continue with
+  a word. rslaser keeps a copy, shows a notice (restore the last good settings, continue with
   defaults, or quit), and refuses arming until it is answered. A damaged alarm history or
   technology database no longer removes the Machine or Process workspace; a built-in part
   that fails to load is named in the status bar.
-- Importing an Mlaser install stores the card's port, link type and timeouts, plus the
+- Importing an Rslaser install stores the card's port, link type and timeouts, plus the
   follower and pierce timeouts. Every connection path and the network self-test use that one
   address.
-- `pip install mlaser` works again (platformdirs is now a declared dependency).
+- `pip install rslaser` works again (platformdirs is now a declared dependency).
 - Opening a large drawing no longer freezes the window for several seconds while the import
   review runs. Copying hundreds of parts no longer freezes the window: the DXF copy for other
   programs follows in the background, and copy, paste and arrays show a busy state.
@@ -483,7 +483,7 @@ always listed, with the reason. Machine-safety fixes are marked **Safety**.
 - Run screen: "Ready" no longer shows for a moment while a job or a resume starts (progress 0
   after Continue), nor "Running" again after the job ended; a Stop given while a job is still
   starting now stops and joins it instead of leaving a stale hold.
-- System Recovery uses `autosave.mlz` whenever it was written in the same save as
+- System Recovery uses `autosave.rsz` whenever it was written in the same save as
   `autosave.chf`: the `.chf` is written first, so a slow write (a busy disk, a virus scanner)
   can no longer make the project look older and recovery fall back to the `.chf`.
 - Closing the window (and every counters save) tells the settings' listeners once instead of
@@ -499,7 +499,7 @@ always listed, with the reason. Machine-safety fixes are marked **Safety**.
 - Unsaved work: closing, quitting, File > New, Open, a recent drawing or a file from the OS
   now ask Save / Don't Save / Cancel for a modified document (window-modal, a sheet on macOS,
   the platform's button order); Save that is cancelled or fails cancels the close. Every
-  file the user keeps (`.chf`, `.mlz`, nest projects, task files, exports, reports, settings,
+  file the user keeps (`.chf`, `.rsz`, nest projects, task files, exports, reports, settings,
   machine `.ini` files) is replaced atomically, so a crash mid-write leaves the old file (the
   `.chf` bytes are unchanged). Save and the periodic autosave serialise and write in a worker:
   no more 1.2-1.6 s freezes every two minutes on large drawings (UI evaluation F3).
@@ -556,15 +556,15 @@ always listed, with the reason. Machine-safety fixes are marked **Safety**.
 - A workspace tool bar no longer keeps commands behind its overflow button after a brief overflow
   of its second row.
 - Fixed a crash (segmentation fault during garbage collection) on Python 3.14.0-3.14.4, the
-  system Python of Ubuntu 26.04: there mlaser runs garbage collection itself, without the
+  system Python of Ubuntu 26.04: there rslaser runs garbage collection itself, without the
   interpreter's incremental collector.
 - macOS: a downloaded build is no longer refused as "damaged". The build added the licence
-  notices to `mlaser.app` after it was signed ad hoc, which broke the signature's seal, and it
+  notices to `rslaser.app` after it was signed ad hoc, which broke the signature's seal, and it
   kept links to libraries it had left out (libavif on macOS, and two Qt EGLFS libraries on
   Linux), with which a signature does not verify. The links are gone, the bundle is sealed again
   after the notices are added, and the packaging job verifies the unpacked archive.
 - Python 3.14.0-3.14.4: fixed an occasional crash of the window (segmentation fault in Qt's
-  timer handling). The garbage collection that mlaser runs itself on those interpreters freed Qt
+  timer handling). The garbage collection that rslaser runs itself on those interpreters freed Qt
   objects on its own thread; it now runs on the main thread whenever Qt is loaded.
 - Run: during a Stop, Start is no longer offered as "Continue", and Hold and the machine
   panel's motion buttons follow the stopping job.
@@ -606,7 +606,7 @@ always listed, with the reason. Machine-safety fixes are marked **Safety**.
 ## [0.1.0rc1]
 
 First release candidate. **Not validated on any real machine**: every part that talks to the
-card, the laser, the gas or the follower is tested against mlaser's own simulator only, and the
+card, the laser, the gas or the follower is tested against rslaser's own simulator only, and the
 file formats and computations against the original program under Wine (README, "Safety
 warning").
 
@@ -614,7 +614,7 @@ warning").
 
 - **File formats**: `.chf` drawings read and written byte-exact (v5 / v9), machine and layer
   parameter XML (`HardPara.xml`, `ManuPara.xml`, `LayerPara.xml`), DXF (original rules and an
-  ezdxf "modern" mode), SVG (svgelements), G-code; the native `.mlz` project format with a
+  ezdxf "modern" mode), SVG (svgelements), G-code; the native `.rsz` project format with a
   schema, migrations, atomic save, autosave and recovery (docs/dev/project-format.md).
 - **CAM**: leads, kerf (shapely; opt-in pyclipper fallback), micro-joints, cooling points,
   ordering (the original's sort modes as bit-exact ports; opt-in OR-Tools mode 20), common
@@ -641,8 +641,8 @@ warning").
   LAN monitor; light, dark and high-contrast themes; packaged help.
 - **Configuration**: `ConfigService`, typed from the original's 1,129-entry parameter registry,
   with platform directories and XML import / export.
-- **Plugins**: `PluginContext` API and `mlaser.plugins` entry points (docs/dev/PLUGINS.md).
-- **Languages**: English catalogue; other languages are imported from the user's own Mlaser
+- **Plugins**: `PluginContext` API and `rslaser.plugins` entry points (docs/dev/PLUGINS.md).
+- **Languages**: English catalogue; other languages are imported from the user's own Rslaser
   install (none are shipped).
 - **Packaging**: wheels (CPython 3.12 / 3.13; Linux x86_64 and aarch64, Windows AMD64, macOS
   arm64) with the C kernel, an sdist, and PyInstaller one-folder bundles for Windows, Linux and

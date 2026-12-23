@@ -3,7 +3,7 @@
 Customer drawings are the shop's raw material, and they are rarely clean. This page covers what
 happens after a drawing is opened: the **import review** that finds and fixes problems, **part
 recognition** that turns contours into real parts for nesting, and **order intake** from parts
-lists. The import itself is unchanged: by default it builds exactly what the original Mlaser
+lists. The import itself is unchanged: by default it builds exactly what the original Rslaser
 builds (one object per contour, see [Design](design.md#import)), in millimetres whatever unit
 the drawing was made in. Review, repair and recognition are separate steps after it, and every
 repair is one undo step.
@@ -11,7 +11,7 @@ repair is one undo step.
 ## Drawing units of a DXF file
 
 A DXF file holds plain numbers; its header says what one of them is (inches, millimetres, ...).
-mlaser works in mm and converts the drawing when it is imported, without asking:
+rslaser works in mm and converts the drawing when it is imported, without asking:
 
 * The file names its unit (`$INSUNITS`): the drawing is scaled from that unit to mm (inches
   ×25.4, centimetres ×10, metres ×1000, feet ×304.8). A drawing in mm is read as it is.
@@ -30,13 +30,13 @@ opened from then on in that unit, whatever the file says (the Log names the unit
 the file says when they differ), so set it back to *Automatic* afterwards. The usual case: a DXF written by a script with ezdxf says metres unless
 the script sets the unit (`ezdxf.new(units=4)` for mm), so a 100 mm part arrives 100 m wide;
 read it as *Millimetres*, or set the unit in the script. *Millimetres* is also what the original
-Mlaser does: it ignores the unit in the file.
+Rslaser does: it ignores the unit in the file.
 
 On the command line the option is `--dxf-unit` ([Automation](automation.md#command-line)).
 
 ## Import review (repair)
 
-After **File › Open** or **File › Import** of a drawing, mlaser checks it. When it finds something, the
+After **File › Open** or **File › Import** of a drawing, rslaser checks it. When it finds something, the
 **Import review** window opens (switch this off with *Review every drawing after import*, setting
 `plugin.orders.review_after_import`; open it any time with **File › Import and export ›
 Import review**, or from the command palette, Ctrl+K). The pre-flight check before Start also offers
@@ -65,7 +65,7 @@ The tolerances are settings of the Orders plugin: `plugin.orders.join_tol`, `plu
 ## Part recognition
 
 An imported DXF has one object per contour, so a gear and its bore are two objects. Before
-nesting, mlaser groups them into parts:
+nesting, rslaser groups them into parts:
 
 * **Outline with holes** (default): a closed contour that is not inside another one is a
   part's outline; everything inside it (holes, slots, etch lines, text, small islands) belongs
@@ -143,6 +143,6 @@ the technology on the layers until you type in it), or with Nest's **Technology*
 Every nest part keeps its customer and order reference. **Send all sheets to the queue** writes them on the
 queue entry of each sheet ("ACME · 4711: 6 × gear"), the Run screen shows them on the load card,
 and the production report records them with the cut sheet. The parts lists are saved in
-`<data dir>/production/orders.json` and in the `.mlz` project.
+`<data dir>/production/orders.json` and in the `.rsz` project.
 
-Quoting is not part of mlaser yet.
+Quoting is not part of rslaser yet.

@@ -1,6 +1,6 @@
 # Notifications
 
-mlaser can tell you about the machine while you do other work: **sheet done**, **the queue waits
+rslaser can tell you about the machine while you do other work: **sheet done**, **the queue waits
 for the next sheet**, **alarm or fault**, **job finished or stopped** and **maintenance due**.
 Messages go to a phone or a mailbox through one or more channels:
 
@@ -77,7 +77,7 @@ secret: leave the field empty to keep it, type a new one to replace it.
 
 ## Webhook format
 
-`POST <url>` with `Content-Type: application/json` and the header `X-Mlaser-Event: <event>`:
+`POST <url>` with `Content-Type: application/json` and the header `X-Rslaser-Event: <event>`:
 
 ```json
 {"event": "sheet_done", "title": "Laser 1: Sheet done", "message": "flange: sheet 1/3 cut.",
@@ -86,7 +86,7 @@ secret: leave the field empty to keep it, type a new one to replace it.
 ```
 
 `event` is one of `sheet_done`, `queue_waiting`, `alarm`, `job_finished`, `maintenance_due`,
-`test`. With a signing secret the request carries `X-Mlaser-Signature: sha256=<hex>`, the
+`test`. With a signing secret the request carries `X-Rslaser-Signature: sha256=<hex>`, the
 HMAC-SHA256 of the raw request body with the secret; check it on the receiving side with a
 constant-time comparison before trusting the message. The receiver's answer is ignored (only an
 HTTP error status is logged as a failure).

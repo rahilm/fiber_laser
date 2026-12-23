@@ -1,4 +1,4 @@
-# MCC100 motion-card protocol (Mlaser v0.0.1.51_SP1)
+# MCC100 motion-card protocol (Rslaser v0.0.1.51_SP1)
 
 Reverse engineered from `Module/NCModule.dll` (image base 0x10000000, Ghidra dump
 `decomp/NCModule.c`, objdump disassembly), `File/ipAdd.ini`, `Log/2026-09-16.log` and
@@ -6,7 +6,7 @@ MainApp.exe call sites. Function addresses are written `FUN_xxxxxxxx` (NCModule 
 another module is named). **Observed** means read directly from code or data.
 **INFERRED** means deduced from context. **UNKNOWN** means not recovered.
 
-Implementation: `mlaser/protocol/frames.py`, `client.py`, `simulator.py`, `devices.py`.
+Implementation: `rslaser/protocol/frames.py`, `client.py`, `simulator.py`, `devices.py`.
 Tests: `tests/test_controller.py`.
 
 ## 0. Architecture in the DLL
@@ -177,7 +177,7 @@ axis has mode 3–5 and is busy. Otherwise it is 0.
 
 Captured from the ORIGINAL MainApp by the parity harness (`run_app.sh startup`, rebuild simulator
 as the card) and traced in NCModule. Rebuild: `MotionController.connect()`, `.startup()`,
-`.poll()`, `mlaser/controller/startup.py`; checked request by request (values included) by
+`.poll()`, `rslaser/controller/startup.py`; checked request by request (values included) by
 `parity/compare/cmp_app_frames.py`.
 
 1. **Connect** (VM event 0, FUN_100571f0 case 0): open the HAL, checkMCStatus FUN_1004ed60
@@ -352,9 +352,9 @@ The PC does the interpolation: `MotionCtrl.dll` exports `segInterp`, `arcInterp`
 - **Gas**: no dedicated protocol. Valves are ordinary outputs and the proportional valve a DA
   channel, both from HardPara (MGP.* ports, §10.3). +0x224 (DO.WaitSignal) and +0x2c4
   (LGP.DORemoteStart) are switched on in FUN_10031180.
-- **AF / EC**: Modbus RTU over UDP (slave 1 / slave 2), implemented in `mlaser/devices/` ([devices.md](devices.md)).
+- **AF / EC**: Modbus RTU over UDP (slave 1 / slave 2), implemented in `rslaser/devices/` ([devices.md](devices.md)).
 - **Firmware update**: see §19 (func 0x26 chunks of 1400 bytes at the file offset, then
-  100 := 8888). Implemented in `mlaser/controller/upgrade.py`.
+  100 := 8888). Implemented in `rslaser/controller/upgrade.py`.
 - **IPSet.exe** only configures the PC NIC (`netsh interface ip set address … 10.1.1.x mask
   255.255.255.0 gateway 10.1.1.1`). It does not talk to the card.
 - **ControlModule.dll** is a UI widget library (BCG). No device I/O.
@@ -395,12 +395,12 @@ vendor's authentication secret.
 
 Tags: **O** observed (address given), **I** inferred, **U** unknown. NC addresses are NCModule.dll,
 `0x004…`/`0x006…` are MainApp.exe, `0x100f…`/`0x101…` are CADModule.dll.
-Implementation: `mlaser/protocol/frames.py` (encoders), `mlaser/nc/process.py`
-(MainApp sequences + NC encoder), `mlaser/nc/compiler.py` (emission).
+Implementation: `rslaser/protocol/frames.py` (encoders), `rslaser/nc/process.py`
+(MainApp sequences + NC encoder), `rslaser/nc/compiler.py` (emission).
 Tests: `tests/test_process_frames.py`, `tests/test_process_sequence.py`, `tests/test_process_compile.py`.
 
 **Parameter offsets (O).** NCModule's config object (`VM+8`) and MainApp's parameter block have
-the same layout. The struct offsets in `mlaser/formats/data/mlaser_params.json` therefore name every
+the same layout. The struct offsets in `rslaser/formats/data/rslaser_params.json` therefore name every
 field the builder reads. Both use the layer block `+0x4ed8 + 0x480·layer` (FUN_10038da0 = MainApp
 FUN_00458c60; CO2 layers start at +0x8058), and pierce stage *s* sits at `layer + 0x158 + 0x58·s`.
 Examples: +0x7c GP.CutPower (duty), +0x80 GP.CutFreq, +0x84 GP.CutPeakCurrent, +0x50 GP.CutHeight,
@@ -754,7 +754,7 @@ MainApp status timer `FUN_00598280` (asm 0x59a265..0x59a5cf):
 * Follower collision / gas pressure / laser alarms come from the follower and laser devices (+0x1e94,
   +0x1e98, +0x1e9c words), not from the MC words (owner E).
 
-Rebuild: `mlaser.controller.alarms` (`decode`, `from_status`, `Alarm`), `MCStatus.alarms()`,
+Rebuild: `rslaser.controller.alarms` (`decode`, `from_status`, `Alarm`), `MCStatus.alarms()`,
 `UiController.active_alarms`, `signals.alarmsChanged`, `add_alarm_listener`, pause on alarm,
 `clear_alarms()` → `[9999, 5, 0, 0]`. Simulator: `set_limit`, `set_estop`, `set_servo_alarm`,
 `soft_limits`, `starvation_alarm`; an alarm stops motion and the program, motion commands are refused
@@ -779,7 +779,7 @@ while alarms are active, reset clears latched alarms whose input is gone.
   mirror is at VM+0x90). Their exact semantics on the card are U (I: graph and path index).
 * Backward/Forward (mp61/mp62, length mp65): wire sequence U.
 
-Rebuild (`UiController`, `mlaser/nc/resume.py`): `pause_mode="breakpoint"` (default) does the program
+Rebuild (`UiController`, `rslaser/nc/resume.py`): `pause_mode="breakpoint"` (default) does the program
 stop above, takes the executed wire index (FIFO byte accounting) as the breakpoint, writes AutosaveParam
 (graph_index = job marker ordinal, path_index = items since it — rebuild convention), and `resume()`
 streams `resume_job()`: laser-off rapid to the breakpoint, replay of output/PWM/DA/laser-sync state,
@@ -883,7 +883,7 @@ FAULT with a breakpoint (instead of the plain pause); reset, arm, Resume.
 ## 16. Edge seek (寻边, mf19)
 
 Tags O/I/U as in §10. MainApp addresses unless marked NC. Implementation:
-`mlaser/controller/edgeseek.py`; the simulator's `SimSheet`; `mlaser/nc/compiler.placed_document`.
+`rslaser/controller/edgeseek.py`; the simulator's `SimSheet`; `rslaser/nc/compiler.placed_document`.
 Tests: `tests/test_machine_edgeseek.py`.
 
 **Commands (O, dispatcher FUN_004b0760).**
@@ -974,7 +974,7 @@ words 2..8 of the 117 command internally.
 
 ## 17. Coordinate systems (mf307)
 
-Implementation `mlaser/controller/coords.py`, `MachineOps.select_coord/set_origin/return_origin`,
+Implementation `rslaser/controller/coords.py`, `MachineOps.select_coord/set_origin/return_origin`,
 `UiController.coords` / `place`. Tests `tests/test_machine_ops.py`.
 
 * O: ids 0xcf6d..0xcf74 → FUN_004b1130 → FUN_00482950: MSC.CoordSysType (+0x42a0) := id − 0xcf6d
@@ -1038,7 +1038,7 @@ Implementation `mlaser/controller/coords.py`, `MachineOps.select_coord/set_origi
 
 ## 19. Firmware upgrade and restart
 
-Implementation `mlaser/controller/upgrade.py`, UI `ext_machine` (refuses without a connected
+Implementation `rslaser/controller/upgrade.py`, UI `ext_machine` (refuses without a connected
 card, checks the file, confirmation by typing UPGRADE). Tests against the simulator only.
 
 | command | id / handler | wire |
@@ -1066,11 +1066,11 @@ writes `_tempManuItem.olpf` instead of the FIFO: `Manu_Begin %d %d`, one line pe
 (`POST /NexCut/File/UploadGCode`, `/NexCut/File/LoadFile`) — not implemented. U: .olpi content,
 encryption. NC also has a card-side offline path (NC +0x318..+0x324: UDP discovery event 0x19,
 `[7, "name&extra"]` to reg 101, 1400-byte func 0x26 chunks, `[8]`; FUN_10048ad0) with no MainApp
-caller (O). Rebuild: `mlaser/nc/offline.py` (`export_offline`, `upload_offline_to_card`).
+caller (O). Rebuild: `rslaser/nc/offline.py` (`export_offline`, `upload_offline_to_card`).
 
 ## 21. Parameter backup, task files, recovery, network test
 
-Implementation `mlaser/formats/backup.py`, `mlaser/controller/nettest.py`, `ext_machine`.
+Implementation `rslaser/formats/backup.py`, `rslaser/controller/nettest.py`, `ext_machine`.
 
 * Parameter files (O, FUN_00451c30): `%LOCALAPPDATA%\NexCut\{Hard,Manu,Layer}Para.xml`;
   backups `<exe>\File\BkHardPara.xml`, `BkManuPara.xml`, `BkLayerPara.xml`,

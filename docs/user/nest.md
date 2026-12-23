@@ -52,10 +52,10 @@ project as the Nest panel (**Window › Panels › Nest**) and the commands of *
   to the job queue (identical sheets become one entry with their count), with the material,
   thickness, the sheet outline, the layer parameters and the customer / order references of the
   parts on each sheet. With common line on, the shared edges are cut once. A sheet with a
-  cutting strategy (cut-up or separation lines, tip-avoiding order) is written as a `.mlz`
+  cutting strategy (cut-up or separation lines, tip-avoiding order) is written as a `.rsz`
   project instead, which keeps the cut order.
 * A sheet whose technology uses **example values** asks before its first Start (Cancel is the
-  default). Going ahead confirms that recipe's example values until mlaser closes: the next
+  default). Going ahead confirms that recipe's example values until rslaser closes: the next
   sheets with the same recipe start without the question (the status bar still mentions it).
   A different recipe asks again.
 

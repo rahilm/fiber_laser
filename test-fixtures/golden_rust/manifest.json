@@ -1,7 +1,7 @@
 {
   "format": 1,
   "generated_with": {
-    "dxf_engine": "mlaser-io faithful DXF parser + read-fonts/skrifa",
+    "dxf_engine": "rslaser-io faithful DXF parser + read-fonts/skrifa",
     "edition": "2024",
     "kerf_engine": "cavalier_contours + i_overlay (replaces C++ GEOS shapely.buffer)",
     "parallel_verify": "rayon compile_job_parallel == serial compile_job (300/300)",

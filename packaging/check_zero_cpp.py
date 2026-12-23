@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cross-platform zero-C++ binary and lockfile gate for the pure-Rust mlaser workspace.
+"""Cross-platform zero-C++ binary and lockfile gate for the pure-Rust rslaser workspace.
 
 Verifies that release binaries contain zero C++ runtime library dependencies
 (libstdc++, libc++, libc++abi, libsupc++, msvcp140, vcruntime140_1, concrt140),
@@ -13,8 +13,8 @@ Platform inspectors:
   - Windows PE:  llvm-readobj --coff-imports --needed-libs, dumpbin /dependents /imports
 
 Usage:
-  python3 packaging/check_zero_cpp.py target/release/mlaser target/release/mlaser-cli target/release/mlaser-cardsim
-  python3 packaging/check_zero_cpp.py --json --lockfile Cargo.lock target/release/mlaser
+  python3 packaging/check_zero_cpp.py target/release/rslaser target/release/rslaser-cli target/release/rslaser-cardsim
+  python3 packaging/check_zero_cpp.py --json --lockfile Cargo.lock target/release/rslaser
 
 Exit codes:
   0: pass (zero C++ dependencies, symbols, or banned crates)

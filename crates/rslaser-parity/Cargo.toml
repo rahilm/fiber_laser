@@ -1,0 +1,33 @@
+[package]
+name = "rslaser-parity"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rslaser-parity"
+path = "src/main.rs"
+
+[dependencies]
+rslaser-model = { workspace = true }
+rslaser-geom = { workspace = true }
+rslaser-protocol = { workspace = true }
+rslaser-toolpath = { workspace = true }
+rslaser-parity-ports = { workspace = true }
+rslaser-formats-cad = { workspace = true }
+rslaser-cam-nc = { workspace = true }
+rslaser-io = { workspace = true }
+rslaser-machine = { workspace = true }
+rslaser-supervisor = { workspace = true }
+rslaser-controller = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+bstr = { workspace = true }
+encoding_rs = { workspace = true }
+sha2 = { workspace = true }
+indexmap = { workspace = true }
+clap = { workspace = true }
+anyhow = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

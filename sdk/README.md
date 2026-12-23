@@ -1,22 +1,22 @@
-# mlaser Plugin API v3 SDK (Rust WebAssembly Component)
+# rslaser Plugin API v3 SDK (Rust WebAssembly Component)
 
 This directory contains the turnkey Rust SDK for authoring, packaging,
 Ed25519-signing, verifying, and publishing sandboxed **Plugin API v3**
-(`.mlplugin`) extensions for `mlaser`.
+(`.rsplugin`) extensions for `rslaser`.
 
 ## Contents
 
 | Path | Description |
 |---|---|
-| `mlplugin-packer/` | Pure-Rust CLI tool that validates `mlaser-plugin.toml`, encodes core `.wasm` modules into WebAssembly Components via `wit-component`, rejects ambient `wasi:*` imports by default, computes `SHA256SUMS` + `RECORD`, signs with Ed25519 (`SIGNATURE.ed25519`), verifies bundles, and generates `mlaser-plugin-index.json`. |
-| `mlaser-plugin-template/` | Standalone copy-paste-ready third-party plugin repository (`mlaser-box-maker`, parametric 6-panel finger-joint laser box generator) with its own `[workspace]` table, local `wit/mlaser-plugin.wit`, SVG icon, unit tests, and GitHub Actions release workflow. |
+| `rsplugin-packer/` | Pure-Rust CLI tool that validates `rslaser-plugin.toml`, encodes core `.wasm` modules into WebAssembly Components via `wit-component`, rejects ambient `wasi:*` imports by default, computes `SHA256SUMS` + `RECORD`, signs with Ed25519 (`SIGNATURE.ed25519`), verifies bundles, and generates `rslaser-plugin-index.json`. |
+| `rslaser-plugin-template/` | Standalone copy-paste-ready third-party plugin repository (`rslaser-box-maker`, parametric 6-panel finger-joint laser box generator) with its own `[workspace]` table, local `wit/rslaser-plugin.wit`, SVG icon, unit tests, and GitHub Actions release workflow. |
 
 ---
 
-## Why Zero-WASI Components (`wasm32-unknown-unknown` + `mlplugin-packer`)?
+## Why Zero-WASI Components (`wasm32-unknown-unknown` + `rsplugin-packer`)?
 
-`mlaser-services` runs plugins inside `wasmtime 52.0` configured **without**
-`wasmtime-wasi`. Only the capability-gated `mlaser:plugin/*@3.0.0` host
+`rslaser-services` runs plugins inside `wasmtime 52.0` configured **without**
+`wasmtime-wasi`. Only the capability-gated `rslaser:plugin/*@3.0.0` host
 interfaces are linked into the sandbox:
 
 - A Rust `cdylib` compiled for `wasm32-wasip2` with `std` automatically
@@ -26,30 +26,30 @@ interfaces are linked into the sandbox:
 - Compiling a `#![no_std]` + `alloc` guest crate for
   `wasm32-unknown-unknown` using `wit-bindgen` (`macros`, `realloc`) and
   `dlmalloc`, then wrapping it into a valid Component Model binary via
-  `mlplugin-packer pack`, produces a compact, hermetically sandboxed WebAssembly
+  `rsplugin-packer pack`, produces a compact, hermetically sandboxed WebAssembly
   Component with **zero `wasi:*` imports**.
-- Both `sdk/mlaser-plugin-template` and `sdk/mlplugin-packer` have standalone
-  `[workspace]` tables, so you can copy `mlaser-plugin-template/` directly into
+- Both `sdk/rslaser-plugin-template` and `sdk/rsplugin-packer` have standalone
+  `[workspace]` tables, so you can copy `rslaser-plugin-template/` directly into
   a new repository and build it independently.
 
 ---
 
-## `.mlplugin` Bundle Layout
+## `.rsplugin` Bundle Layout
 
-A `.mlplugin` file is a standard ZIP archive containing only safe relative
+A `.rsplugin` file is a standard ZIP archive containing only safe relative
 paths (no leading `/`, `\`, `.`, or `..`):
 
 ```text
-mlaser-plugin.toml     # Manifest & declared permissions (<= 64 KiB UTF-8)
-<entry>.wasm           # Valid WebAssembly Component targeting world mlaser-plugin
+rslaser-plugin.toml     # Manifest & declared permissions (<= 64 KiB UTF-8)
+<entry>.wasm           # Valid WebAssembly Component targeting world rslaser-plugin
 icon.svg               # Optional workspace icon
 SHA256SUMS             # Standard hex SHA-256 checksums for bundled files
 RECORD                 # PEP-376-style `<path>,sha256=<b64url_nopad>,<byte_len>`
 SIGNATURE.ed25519      # Optional raw 64-byte Ed25519 signature over `<entry>.wasm`
 ```
 
-When verifying with trusted public keys (`mlplugin-packer verify --pubkey` or
-`mlaser_services::wasm_plugins::verify_mlplugin_zip`), the verifier checks:
+When verifying with trusted public keys (`rsplugin-packer verify --pubkey` or
+`rslaser_services::wasm_plugins::verify_rsplugin_zip`), the verifier checks:
 
 1. Safe archive entry paths and valid manifest fields.
 2. Exact SHA-256 match against `SHA256SUMS` and `RECORD` (digest + byte size).
@@ -58,16 +58,16 @@ When verifying with trusted public keys (`mlplugin-packer verify --pubkey` or
 
 ---
 
-## Manifest Schema (`mlaser-plugin.toml`)
+## Manifest Schema (`rslaser-plugin.toml`)
 
 ```toml
 [plugin]
 id = "box_maker"                  # Must match ^[a-z][a-z0-9_]{1,31}$
 name = "Box Maker"                # 1..=80 chars
 version = "0.1.0"
-entry = "box_maker.wasm"          # Relative path inside the .mlplugin ZIP
+entry = "box_maker.wasm"          # Relative path inside the .rsplugin ZIP
 api = "3"
-mlaser = ">=0.1"
+rslaser = ">=0.1"
 summary = "Parametric 6-panel finger-joint laser box generator"
 min_mode = "operator"             # operator | engineer | service
 
@@ -107,9 +107,9 @@ network = []                      # Lowercase host patterns (e.g. "api.example.c
 
 ---
 
-## WIT Interfaces (`world mlaser-plugin`)
+## WIT Interfaces (`world rslaser-plugin`)
 
-Host imports provided by `mlaser:plugin@3.0.0`:
+Host imports provided by `rslaser:plugin@3.0.0`:
 
 | Interface | Functions | Gate |
 |---|---|---|
@@ -154,46 +154,46 @@ Plugins never receive raw GUI widget pointers. Instead, they emit a
 rustup target add wasm32-unknown-unknown
 
 # 2. Run native geometry/logic unit tests
-cargo test --manifest-path sdk/mlaser-plugin-template/Cargo.toml --lib
+cargo test --manifest-path sdk/rslaser-plugin-template/Cargo.toml --lib
 
 # 3. Compile the zero-WASI guest module
-cargo build --manifest-path sdk/mlaser-plugin-template/Cargo.toml \
+cargo build --manifest-path sdk/rslaser-plugin-template/Cargo.toml \
   --release --target wasm32-unknown-unknown
 
-# 4. Build mlplugin-packer
-cargo build --manifest-path sdk/mlplugin-packer/Cargo.toml --release
-PACKER=sdk/mlplugin-packer/target/release/mlplugin-packer
+# 4. Build rsplugin-packer
+cargo build --manifest-path sdk/rsplugin-packer/Cargo.toml --release
+PACKER=sdk/rsplugin-packer/target/release/rsplugin-packer
 
 # 5. Generate an Ed25519 keypair (KEEP signing.key SECRET — never commit it!)
 "$PACKER" keygen --out-dir /tmp/my-plugin-keys --name publisher
 
 # 6. Encode to a WebAssembly Component, bundle, and Ed25519-sign
 "$PACKER" pack \
-  --manifest sdk/mlaser-plugin-template/mlaser-plugin.toml \
-  --wasm sdk/mlaser-plugin-template/target/wasm32-unknown-unknown/release/box_maker.wasm \
-  --wit sdk/mlaser-plugin-template/wit/mlaser-plugin.wit \
-  --world mlaser-plugin \
-  --icon sdk/mlaser-plugin-template/icon.svg \
+  --manifest sdk/rslaser-plugin-template/rslaser-plugin.toml \
+  --wasm sdk/rslaser-plugin-template/target/wasm32-unknown-unknown/release/box_maker.wasm \
+  --wit sdk/rslaser-plugin-template/wit/rslaser-plugin.wit \
+  --world rslaser-plugin \
+  --icon sdk/rslaser-plugin-template/icon.svg \
   --signing-key /tmp/my-plugin-keys/publisher.key \
-  --output dist/mlaser-box-maker-0.1.0.mlplugin
+  --output dist/rslaser-box-maker-0.1.0.rsplugin
 
-# 7. Verify with both mlplugin-packer and mlaser-cli
-"$PACKER" verify dist/mlaser-box-maker-0.1.0.mlplugin \
+# 7. Verify with both rsplugin-packer and rslaser-cli
+"$PACKER" verify dist/rslaser-box-maker-0.1.0.rsplugin \
   --pubkey /tmp/my-plugin-keys/publisher.pub
-mlaser-cli plugin verify dist/mlaser-box-maker-0.1.0.mlplugin
+rslaser-cli plugin verify dist/rslaser-box-maker-0.1.0.rsplugin
 
-# 8. Generate mlaser-plugin-index.json + bundle-level SHA256SUMS
-"$PACKER" index dist/mlaser-box-maker-0.1.0.mlplugin \
-  --output dist/mlaser-plugin-index.json \
+# 8. Generate rslaser-plugin-index.json + bundle-level SHA256SUMS
+"$PACKER" index dist/rslaser-box-maker-0.1.0.rsplugin \
+  --output dist/rslaser-plugin-index.json \
   --sha256sums dist/SHA256SUMS \
   --pubkey /tmp/my-plugin-keys/publisher.pub \
-  --name "My mlaser Plugin Repository" \
+  --name "My rslaser Plugin Repository" \
   --license MIT
 ```
 
 ## Publishing a Repository
 
-Host `dist/*.mlplugin`, `dist/mlaser-plugin-index.json`, `dist/SHA256SUMS`, and
+Host `dist/*.rsplugin`, `dist/rslaser-plugin-index.json`, `dist/SHA256SUMS`, and
 your public key (`publisher.pub`) over HTTPS (for example, GitHub Releases via
-`mlaser-plugin-template/.github/workflows/release.yml`). Store your hex-encoded
-private key solely in the repository secret `MLPLUGIN_SIGNING_KEY`.
+`rslaser-plugin-template/.github/workflows/release.yml`). Store your hex-encoded
+private key solely in the repository secret `RSPLUGIN_SIGNING_KEY`.

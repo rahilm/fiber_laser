@@ -1,6 +1,6 @@
-# UX review: mlaser rebuild (PySide6) vs. modern fiber-cutting software
+# UX review: rslaser rebuild (PySide6) vs. modern fiber-cutting software
 
-Date: 2026-10-18 · Scope: `rebuild/mlaser/ui/*` with all 8 extensions, in-process MCC100 simulator · Read-only review (no repo file changed).
+Date: 2026-10-18 · Scope: `rebuild/rslaser/ui/*` with all 8 extensions, in-process MCC100 simulator · Read-only review (no repo file changed).
 Screenshots: `work/review/shots/` · Driver scripts: `work/review/scripts/` (`shot1.py`, `flow.py`, `preflight.py`).
 
 ## 0. Summary
@@ -141,7 +141,7 @@ Effort: **S** ≤ 3 days, **M** 1–3 weeks, **L** > 3 weeks (one developer).
 
 ```
 Left rail (always visible)          Top bar (always visible)
- ┌───┐                              [≡ Mlaser] job.chf ●  ⌘K Search commands…   [SIMULATOR][LASER DISABLED]  user: operator ▾
+ ┌───┐                              [≡ Rslaser] job.chf ●  ⌘K Search commands…   [SIMULATOR][LASER DISABLED]  user: operator ▾
  │ ✎ │ Design     draw/import/edit
  │ ⚙ │ Process    technology, leads, kerf, joints, order, preview
  │ ▦ │ Nest       parts, sheets/remnants, nest results
@@ -234,9 +234,9 @@ min target 56 px · Space = Hold · Esc Esc = Stop · colour + text + icon for e
 
 ## 5. Competitive feature matrix (short)
 
-Y = yes, P = partial, N = no, ? = unverified. The mlaser column is from this review. The other columns come from a web benchmark of vendor docs and press (sources below). Several vendor cells are marketing claims, not hands-on tests.
+Y = yes, P = partial, N = no, ? = unverified. The rslaser column is from this review. The other columns come from a web benchmark of vendor docs and press (sources below). Several vendor cells are marketing claims, not hands-on tests.
 
-| Feature | **mlaser rebuild** | Original Mlaser | CypCut/CypNest | FSCUT/HypCut | BodorThinker | TRUMPF TruTops | Bystronic | LightBurn | Lantek/SigmaNEST | MeerK40t/LaserGRBL/Rayforge |
+| Feature | **rslaser rebuild** | Original Rslaser | CypCut/CypNest | FSCUT/HypCut | BodorThinker | TRUMPF TruTops | Bystronic | LightBurn | Lantek/SigmaNEST | MeerK40t/LaserGRBL/Rayforge |
 |---|---|---|---|---|---|---|---|---|---|---|
 | Material/thickness technology library | N | P (A250418) | Y | Y? | Y | Y? | Y | Y | Y? | P / N / Y |
 | Parameter wizard / auto-tune | N | N | N? | ? | Y (AutoMatch) | P | Y | N | N | N |
@@ -263,12 +263,12 @@ Benchmark highlights relevant to this review:
 * **TRUMPF TruTops Boost** splits HomeZone (automated order flow) from TecZone (expert, "shows only the functions needed for each work step"). That is the model for the task shell plus classic or expert access.
 * **Bystronic ByVision** uses a 22" touchscreen, guides the operator through programming and production, and draws parameters from a database keyed on material, thickness and geometry. Its *Parameter Wizard* targets less experienced operators.
 * **BodorThinker AutoMatch** is a picture-based tuning wizard. Bodor+ adds IoT monitoring, OTA updates and maintenance orders.
-* **CypCut/CypNest** is the de-facto baseline: the same ribbon IA as Mlaser, but with per-material process saving, multiple pierce modes, breakpoint resume before/after, remnant import, and Excel production and pricing reports. BOCHU's *Laser Cloud* app adds mobile monitoring.
-* **LightBurn** has a material library, a preview scrubber with red rapids and time, and camera alignment. Its known weakness is time estimates that ignore acceleration, which mlaser's planner already beats (21.72 s planned vs. 21.75 s replayed).
-* **Lantek and SigmaNEST** market collision avoidance (avoid-cut rapids, tip-up micro-joints) and remnant stock with exact shape and material certificate. mlaser already has avoid-cut rapids (`sort.avoid`), but buries it in a sort drop-down with a hard-coded English label.
+* **CypCut/CypNest** is the de-facto baseline: the same ribbon IA as Rslaser, but with per-material process saving, multiple pierce modes, breakpoint resume before/after, remnant import, and Excel production and pricing reports. BOCHU's *Laser Cloud* app adds mobile monitoring.
+* **LightBurn** has a material library, a preview scrubber with red rapids and time, and camera alignment. Its known weakness is time estimates that ignore acceleration, which rslaser's planner already beats (21.72 s planned vs. 21.75 s replayed).
+* **Lantek and SigmaNEST** market collision avoidance (avoid-cut rapids, tip-up micro-joints) and remnant stock with exact shape and material certificate. rslaser already has avoid-cut rapids (`sort.avoid`), but buries it in a sort drop-down with a hard-coded English label.
 * **LaserGRBL** decodes alarms and has a safety-glasses colour scheme. **MeerK40t** has dockable panes and a console. **Rayforge** has material recipes, camera and libadwaita theming.
 
-**Where mlaser can win:** it is the only open, scriptable option with a real motion planner and a simulator in the box. Built-in practice mode, honest estimates, a local web monitor with no vendor cloud, and a command palette are cheap differentiators that no Chinese controller suite offers.
+**Where rslaser can win:** it is the only open, scriptable option with a real motion planner and a simulator in the box. Built-in practice mode, honest estimates, a local web monitor with no vendor cloud, and a command palette are cheap differentiators that no Chinese controller suite offers.
 
 Sources: LightBurn docs (docs.lightburnsoftware.com: camera alignment, optimisation settings), Thunder Laser KB on estimate accuracy, OMTech and MechStream CypCut overviews, Piranha (CypCut pierce modes), bochu.com (CypNest, FSCUT8000/HypCut, RayBox), App Store "激光云", bodor.com (BodorThinker, AutoMatch), DirectIndustry (Bodor+), trumpf.com (TruTops Boost, Smart View), The Fabricator (HomeZone/TecZone), machinery.co.uk (TruTops Monitor), bystronic.com (convenience package / Parameter Wizard, ByCut Eco 22"), lantek.com (2020 collision avoidance, remnant handling), sigmanest.com, github.com/meerk40t, lasergrbl.com, rayforge.org. Not verified: the CypCut PDF manual contents, forum evidence of operator priorities, and Bystronic BySoft mobile.
 

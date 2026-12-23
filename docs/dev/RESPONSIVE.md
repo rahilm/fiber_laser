@@ -29,7 +29,7 @@ or "two columns of the widest section no longer fit".
 6. **One scroll container per page.** The shell wraps every page in a `FitArea`. It scrolls only
    when the screen is smaller than what the page needs.
 
-## Helpers (`mlaser/ui/responsive.py`)
+## Helpers (`rslaser/ui/responsive.py`)
 
 | Helper | Use |
 |---|---|
@@ -46,7 +46,7 @@ or "two columns of the widest section no longer fit".
 | `keep_min_size(widget, size)` | Keeps a minimum size when a style sheet's `min-height` rule stops matching. |
 | `columns_for(width, min_column, spacing, max_columns)` | The number of columns that fit. |
 
-## Docks (`mlaser/ui/shell/dock_policy.py`)
+## Docks (`rslaser/ui/shell/dock_policy.py`)
 
 * The side docks run the full height of the window. The log dock sits under the page only.
   Its minimum is its tab bar alone (no scroll bar squeezed into a line or two), and it gives
@@ -120,7 +120,7 @@ or "two columns of the widest section no longer fit".
   a 10 pt and a 12 pt font) and 1512 × 982 at 2×. 1366 × 768 is below the supported height and not checked.
 * **First start:** the whole available screen, without the menu bar and Dock or taskbar.
   **Later starts:** the saved geometry (`shell.geometry`), clamped to the current screen
-  (`Shell.fit_to_screen`, called by `mlaser.ui.__main__`).
+  (`Shell.fit_to_screen`, called by `rslaser.ui.__main__`).
 
 ## Layout harness
 
@@ -132,7 +132,7 @@ each tab of a tabbed workspace, each dock of a tabbed dock group, and each Machi
   683×875 and 756×945 (these are sample points, not design targets); every workspace gets a
   683 px wide window (`test_half_screen_window`);
 * a sweep of widths from the window minimum to 2560 px in 40 px steps
-  (`MLASER_LAYOUT_STEP`), at several heights;
+  (`RSLASER_LAYOUT_STEP`), at several heights;
 * a sweep of the side docks from their minimum width to wide;
 * live resizing: shrink from 2560 px to the minimum and grow back. The layout must end up as it
   started;
@@ -177,8 +177,8 @@ and `overlap` (siblings drawn over each other).
   styles. Those styles need their own window server. The CI test job runs it under the default
   style.
 
-`MLASER_LAYOUT_SHOTS=<dir>` writes the reports (`*.json`, `*.md`) and screenshots of every view
-at every sample size. `MLASER_LAYOUT_STYLE=<style>` runs under a Qt style: `macos`,
+`RSLASER_LAYOUT_SHOTS=<dir>` writes the reports (`*.json`, `*.md`) and screenshots of every view
+at every sample size. `RSLASER_LAYOUT_STYLE=<style>` runs under a Qt style: `macos`,
 `windows11`, `windowsvista` or `fusion`. The platform's native styles are only available on
 that platform, so `.github/workflows/native-check.yml` runs the harness on the macOS (`macOS`
 style, cocoa), Windows (`windows11`, windows) and Linux (Fusion, X11 under Xvfb) runners. The

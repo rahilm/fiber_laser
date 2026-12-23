@@ -1,9 +1,9 @@
 # Process: technology database, properties, preview and cost
 
-This page covers the Process features of mlaser: the material/technology database, the
+This page covers the Process features of rslaser: the material/technology database, the
 Process workspace, the Properties panel, and the preview with its time and cost estimate.
 
-> **The example technologies are examples.** mlaser ships a small set (mild steel with oxygen,
+> **The example technologies are examples.** rslaser ships a small set (mild steel with oxygen,
 > stainless steel and aluminium with nitrogen, 1–6 mm, 1.5 kW). They are marked
 > **EXAMPLE VALUES: verify on your machine before cutting** everywhere they appear. They were
 > not tested on any machine. Cut test pieces, tune the values, then save them as your own
@@ -85,8 +85,8 @@ name.
 
 ### Where it is stored
 
-There is one database per machine profile, in the mlaser data directory
-(`technology/<profile>.sqlite3`; on Linux `~/.local/share/mlaser/`). The profile name is the
+There is one database per machine profile, in the rslaser data directory
+(`technology/<profile>.sqlite3`; on Linux `~/.local/share/rslaser/`). The profile name is the
 setting *Machine profile (technology database)*. The example set is added to a new database
 once. If you delete examples, they are not added again.
 
@@ -118,7 +118,7 @@ technology has taken its name in the meantime, rename one of them first.
 
 ### Import and export
 
-* **JSON** (`mlaser-technology/1`): export all technologies, import them on another machine.
+* **JSON** (`rslaser-technology/1`): export all technologies, import them on another machine.
   Imported records keep their version history from the import on.
 * **The original program's craft and `LayerPara.xml` files**: every layer that the file
   defines becomes one technology with all of its values. Such a file does not say what it is
@@ -176,7 +176,7 @@ A technology belongs to a layer: every part on a layer is cut with the layer's t
 cut some parts with another one, select them (on the canvas, or in the **Parts** list; see
 [Design › Parts list](design.md#parts-list)) and press **Assign technology…** in the Parts list
 (also **Process › Assign technology to selected parts…**). Pick the material, thickness, gas and
-nozzle and press **Assign**. mlaser then, as one undo step:
+nozzle and press **Assign**. rslaser then, as one undo step:
 
 * moves the parts to a layer that already uses that technology (unchanged since it was
   assigned), when there is one;

@@ -70,4 +70,4 @@ press Start, Frame, Dry run or Resume. Stop (F12, and Esc while a job runs) work
 | - | User mode... | `Ctrl+Shift+M` | `⇧⌘M` | main window |
 | - | Zoom about the cursor | `Wheel` | `Wheel` | canvas focused |
 | - | Minimize | - | `⌘M` | main window |
-| - | Quit mlaser | - | `⌘Q` | main window |
+| - | Quit rslaser | - | `⌘Q` | main window |

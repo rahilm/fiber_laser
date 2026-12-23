@@ -1,7 +1,7 @@
 # Drawing and CAD editing (phase 3, agent F)
 
-Code: `mlaser/cad/` (geometry, Qt-free apart from `text.py`), `mlaser/ui/ext_draw.py`
-(commands, dialogs, canvas driver) and the interaction-tool hook in `mlaser/ui/canvas.py`.
+Code: `rslaser/cad/` (geometry, Qt-free apart from `text.py`), `rslaser/ui/ext_draw.py`
+(commands, dialogs, canvas driver) and the interaction-tool hook in `rslaser/ui/canvas.py`.
 Tests: `tests/test_draw_geometry.py`, `tests/test_draw_tools.py`.
 
 Tags: **O** = observed in the decomp or the binary (address given), **I** = inferred,
@@ -60,7 +60,7 @@ same rule with 2 screen pixels (`MIN_CLICK_PX`; the original's +0x38 value is **
 | curve | CCreateSpline 0x10083b90 | fit points until Finish; the original keeps a NURBS (splineAnalyer), the rebuild flattens a centripetal Catmull-Rom spline (I) |
 | text | CGlyText 0x100ab590 / 0x100aca20 | see §3 |
 
-Snapping (`mlaser/cad/snap.py`, O): CDynCaptureEng `0x10054420` asks each graph
+Snapping (`rslaser/cad/snap.py`, O): CDynCaptureEng `0x10054420` asks each graph
 (`IGraph+0x90`, CGlyContour `0x10062f10`: only inside the bbox ± tol) and each element
 (`+0x88`): segment start/end/mid (`0x10084550`), arc start/end/mid/centre (`0x10086f30`),
 circle centre + quadrants (`0x10091810`), square window |dx|,|dy| <= tol. The tolerance is
@@ -83,19 +83,19 @@ right-click with no points / Esc = mv3 End Draw.
 * **draw.advert_text** 广告字 (O): sets worker mode 1; the worker calls ICADModule+0x100 with
   `GRP.FillGlyDir` (pd725, 0 X / 1 Y / 2 along edge), `GRP.FillCircleRadius` (pd726, 4),
   `GRP.FillCircleStock` (pd727, 10), `GRP.FillCircleSpace` (pd728, 10) -> CFillCircle
-  `0x100ce2d0` (LED-hole circles inside luminous letters). Rebuild: `mlaser.cam.array.fill_circles`
+  `0x100ce2d0` (LED-hole circles inside luminous letters). Rebuild: `rslaser.cam.array.fill_circles`
   per outer contour of the selection; an open contour aborts with A251103_1.
 * **draw.adv_text** 精品字 (O): CGraphParaDlg section 0x21, `GRP.AdvTextType` (pd1810: 0 all
   shrink pd503, 1 all expand pd504) and `GRP.AdvTextOffset` (pd1811, mm, default 0); for every
   selected contour `0x100c3170` calls the kerf offset `FUN_100738b0` and adds the copy as a new
-  graph (COpCopyCmd). Rebuild: `mlaser.cam.kerf.compensate(c, 2 + type, offset)`; |offset| <
+  graph (COpCopyCmd). Rebuild: `rslaser.cam.kerf.compensate(c, 2 + type, offset)`; |offset| <
   0.01 does nothing (0x1011d800). The rebuild's dialog default offset is 1 mm (the registered 0
   is a no-op).
 * **draw.qr** (O): CQRCodeCreateDlg (`FUN_00423040`, title A260420_1): `QR.QRCodeNote` text,
   `QR.QRCodeSize` (A260420_2, 25 mm, 10..100), `QR.QRCodeLineDensity` (A260420_4, 12, 3..30).
   The code is written as a scan-line G-code `QR_Code_Transform.nc` with line spacing
   `1/density` mm (`FUN_004b67d0`) and imported by the scan G-code importer. Rebuild:
-  `segno` + `mlaser.cad.qr.qr_scan_lines` (serpentine horizontal lines, same spacing),
+  `segno` + `rslaser.cad.qr.qr_scan_lines` (serpentine horizontal lines, same spacing),
   option "outline squares" (rebuild); placed by click. Encoder details of the original
   (error level, version) are **U**; the rebuild uses level M.
 

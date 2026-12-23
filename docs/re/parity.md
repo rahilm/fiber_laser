@@ -4,7 +4,7 @@ Owner: agent J (phase 3). Harness: `<workspace>/parity/` (outside the package).
 Tests: `tests/parity/test_parity_*.py`. Latest generated report: `parity/out/report.md`
 (machine-readable: `parity/out/results.json`).
 
-The original Mlaser v0.0.1.51_SP1 binaries (32-bit) run under 32-bit Wine 9.0. Two levels:
+The original Rslaser v0.0.1.51_SP1 binaries (32-bit) run under 32-bit Wine 9.0. Two levels:
 
 1. **DLL level** (licence-independent): small i686 mingw programs load an original DLL, call its
    functions with test inputs and print JSON. Python then runs the rebuild's equivalent on the
@@ -44,7 +44,7 @@ parity/
 
 `./run_parity.sh` takes about 20 s for the DLL level. `./run_parity.sh --app` adds about 15 min
 for the app scenarios. `pytest tests/parity` reruns the comparisons. It skips when Wine, the
-harness or the orig copy is missing, and `MLASER_PARITY=0` skips it explicitly. It fails only on
+harness or the orig copy is missing, and `RSLASER_PARITY=0` skips it explicitly. It fails only on
 errors and on discrepancies **not** listed in `compare/known_diffs.py`.
 
 **Environment (O = observed, needed to make it work):**
@@ -195,7 +195,7 @@ original's behaviour is wanted. For DLL bugs (D-02), decide first whether to cop
 | D-19 | The auto start point is **stored when the lead is applied** (start_param in the .chf). For the closed LWPOLYLINE it is the middle of the **longest segment, a 34.8 mm arc** (0.374474). | start_param stays 0 in the .chf. `choose_start` mode 0 at toolpath time picks the first line longer than 2·lead = the 30 mm line (0.118537). It agrees on the rectangle (0.166667) and the circle (0). | `ui/docops.py apply_lead` and `cam/ordering.py choose_start` mode 0 (the original's lwpoly is one glyph, so its "line" test probably fails and it takes the longest piece; U) **FIXED (agent M):** `apply_lead` stores `Craft.extra['start_param']` with `choose_start(mode 0)`; mode 0 is ported from FUN_10071f80 on the original's glyphs (`ordering.contour_glyphs`: a .chf lwpoly is one glyph, so it starts in the middle of its longest piece). start_param 0 / 0.166667 / 0.374474 = original. **Remainder FIXED (agent O):** `contour_glyphs` now prefers `Contour.source_glyphs()` (split with `geom.curves.glyph_segments`, zero-length pieces dropped as the importer does), so contours from the rebuild's own DXF reader start like the original too (harness case "import_dxf(basic_r2000.dxf) -> lead": 0.374474, was 0.118537). |
 | D-08b | spline_ellipse.dxf (ezdxf-order rational quadratic SPLINE, weights dropped by the DLL): CADModule (FUN_100992d0) turns each quadratic Bezier into a cubic with k = 1.882·w/(2w+1), not 2/3; the original's .chf curve is 0.42 mm from the DLL's quadratic. It tests only the counts (odd n, n+3 knots), so mix.dxf's uniform-knot quadratic is also cut into (P0,P1,P2) triples: 2.0 mm from the DLL's curve. | Same conversion (copied). | none: inherent in the original; listed for the two checks that use the DLL's geometry as reference (DxfParse, loads_chf) |
 | D-12 (rest) | spline_ellipse, extrusion, mix, inserts2 (the last two added by agent L): the original reorders the graphs and stores some open contours reversed (spline_ellipse's partial ELLIPSE, start (77.61, 51.99); mix's rotated partial ellipse; inserts2's nested non-uniform INSERT pieces); FUN_100606d0 / the import sort with the MainApp import settings (CAD+0x8b8) were not ported (U). | Document order, inner first, DXF direction. Glyph data, knots, lengths and placement identical. | `io/dxf_import.py import_dxf` (port FUN_100606d0 and the import sort settings) **FIXED (agent O):** the reorder is the sort FUN_100b57c0 runs after chaining: dispatcher 0x1003f010 with IGP.AutoSortType (MainApp default 5 = local optimal) and small_first = 1, per tree level, then containers-last and post-order (cam.md §1, §8.4). Ported statement by statement (`ordering.import_sort` / `local_optimal_elems`), with the reversal of open contours through 0x10073980, which also toggles the lead side flag +0x1f8. Two more fixes were needed for the bytes: ELLIPSEs inside INSERTs are transformed as entities before the Bezier cut (FUN_10008e60; inserts2's mirrored ellipse runs CCW), and the sort bbox comes from the glyphs (inserts.dxf: an arc top and a line end are equal in exact arithmetic; the container test is strict). FUN_100606d0 (grid merge, only above 100 open contours) changes nothing on the samples. All 11 non-TEXT samples are now byte-identical except uninitialised ints. The shuffle is seeded with time() in the original: inserts.dxf's result depends on it (about 1 seed in 3 gives the observed file). |
-| D-16 (rest) | TEXT outlines: GDI GetGlyphOutline (hinted; Wine maps 宋体 to WenQuanYi Micro Hei), quadratic runs kept as spline glyphs, no overshoot below the baseline. | Qt outlines (`mlaser.cad.text`, unhinted) flattened to lines; the O's overshoot (0.067 mm below the baseline) also moves the placement of the other graphs on text_points.dxf. | `cad/text.py` / `io/dxf_import.py _text_contours` (would need GDI-compatible hinting) **Glyph kinds FIXED (agent O):** the original calls GetGlyphOutlineW with format 3 = **GGO_BEZIER** (FUN_100f51c0; not GGO_NATIVE): every run of off-curve points is ONE cubic spline glyph (u1 = 3, knots 0, i/P×3, 1), straight runs are segment glyphs (FUN_100ab710), and the letter contours are sorted mode 5 (FUN_100aca20). The rebuild now builds the same records from the font's glyf table (fontTools, `dxf_import._tt_text_contours`), so H/E/L are line glyphs and the O contours spline glyphs, inner contour first, closing tolerance 0.01. Remaining (accepted): hinted coordinates and advances (gmCellIncX), and some spline records that the original cuts into Bezier sub-pieces (O: 12 / 6 glyphs vs 4 / 4 records; the cutting code was not found, U). Not chased, as agreed. |
+| D-16 (rest) | TEXT outlines: GDI GetGlyphOutline (hinted; Wine maps 宋体 to WenQuanYi Micro Hei), quadratic runs kept as spline glyphs, no overshoot below the baseline. | Qt outlines (`rslaser.cad.text`, unhinted) flattened to lines; the O's overshoot (0.067 mm below the baseline) also moves the placement of the other graphs on text_points.dxf. | `cad/text.py` / `io/dxf_import.py _text_contours` (would need GDI-compatible hinting) **Glyph kinds FIXED (agent O):** the original calls GetGlyphOutlineW with format 3 = **GGO_BEZIER** (FUN_100f51c0; not GGO_NATIVE): every run of off-curve points is ONE cubic spline glyph (u1 = 3, knots 0, i/P×3, 1), straight runs are segment glyphs (FUN_100ab710), and the letter contours are sorted mode 5 (FUN_100aca20). The rebuild now builds the same records from the font's glyf table (fontTools, `dxf_import._tt_text_contours`), so H/E/L are line glyphs and the O contours spline glyphs, inner contour first, closing tolerance 0.01. Remaining (accepted): hinted coordinates and advances (gmCellIncX), and some spline records that the original cuts into Bezier sub-pieces (O: 12 / 6 glyphs vs 4 / 4 records; the cutting code was not found, U). Not chased, as agreed. |
 
 Harness fixes made with D-01..D-05 (agent K, `compare/cmp_motion.py`):
 - CVelocityPlanning cases now also require the same sample count. `max_abs_diff` pads the
@@ -257,7 +257,7 @@ reported at that moment, so relative moves compare value by value. Tolerance: id
 requests, order and values.
 
 **Harness additions to the card model: none any more.** `capture_sim.py` used to patch two
-rebuild discrepancies into the simulator (switch: `MLASER_SIM_PLAIN=1`); both are fixed in the
+rebuild discrepancies into the simulator (switch: `RSLASER_SIM_PLAIN=1`); both are fixed in the
 rebuild (agent P) and the wrapper now runs the unmodified `CardSimulator` (re-captured with it on
 2026-10-18: homing completes and every action matches):
 - **D-20** axis status bit 15 = homed (NCModule FUN_10039590 = VM slot 0x1f8 via CNCModule
@@ -338,19 +338,19 @@ without Wine, the harness or a capture.
 The Wine harness cannot capture a cutting job (§6: the original refuses Frame/Dry Cut/Start
 without its hardware authorisation). On **your own licensed machine** the original runs
 normally, so a packet capture of its traffic to the card holds the complete job stream. The
-tool `tools/compare_capture.py` (module `mlaser/parity/`, owner agent S) reads that capture,
+tool `tools/compare_capture.py` (module `rslaser/parity/`, owner agent S) reads that capture,
 rebuilds the original's FIFO stream and compares it with the rebuild's `compile_job` for the
 same drawing and parameter files. It only reads files and never sends anything to a card.
 
 ### 8.1 Safety first (read all of it before you start)
 
-The capture itself is passive, but the original Mlaser will move the machine. Treat every run as
+The capture itself is passive, but the original Rslaser will move the machine. Treat every run as
 a real machine operation:
 
 1. **Disable the laser physically.** Turn the laser source's key switch off or open its hardware
-   interlock (or switch the source off at its own breaker if Mlaser still lets you start; if it
+   interlock (or switch the source off at its own breaker if Rslaser still lets you start; if it
    then raises a laser alarm, use the key/interlock instead). A software setting alone
-   (Mlaser's laser button, a dry-run flag) is **not** enough. Close the assist-gas supply.
+   (Rslaser's laser button, a dry-run flag) is **not** enough. Close the assist-gas supply.
 2. **Dry Cut (空走) first.** It moves along the whole job path with the beam off. Only after a
    Dry Cut compares well, and only if you want the process items checked too (gas, pierce,
    follower, laser PWM items appear only in a real Start), run Start (开始) with the laser
@@ -365,16 +365,16 @@ a real machine operation:
 
 ### 8.2 Capturing
 
-1. On the Mlaser PC install Wireshark (with Npcap). Find the network interface that faces the
+1. On the Rslaser PC install Wireshark (with Npcap). Find the network interface that faces the
    card: the one IPSet.exe configured with a `10.1.1.x` address (the card is `10.1.1.168`).
-2. Start the capture **before** you start Mlaser (so the connect, the parameter download and the
+2. Start the capture **before** you start Rslaser (so the connect, the parameter download and the
    fast-status map are in the file; the tool also copes with a capture started later). In
    Wireshark use the capture filter `udp port 502` (use `port 502` if `File\ipAdd.ini` has
    `[Soft] AccessType=0`, i.e. TCP). From a command prompt the same is
    `dumpcap -i <interface> -f "udp port 502" -w job.pcapng`.
    Do not use a display filter instead of a capture filter, and do not save "displayed packets
    only" in a way that drops replies: the tool needs both directions.
-3. Start Mlaser, connect, home as usual, load the drawing and make the cutting settings you want
+3. Start Rslaser, connect, home as usual, load the drawing and make the cutting settings you want
    (leads, order, start points). **Save the drawing as `.chf` (File → Save As) right before the
    run**, so the file holds exactly what is cut.
 4. Note the head position, the coordinate system (工件坐标系 / 浮动 / 手动) and any edge-seek
@@ -390,9 +390,9 @@ a real machine operation:
 | the capture | `job.pcapng` from Wireshark/dumpcap | yes |
 | the drawing | the `.chf` saved in 8.2 step 3 (or the `.dxf`, less exact: the import, leads and order must then be reproduced) | yes |
 | parameter XMLs | `%LOCALAPPDATA%\NexCut\HardPara.xml`, `ManuPara.xml`, `LayerPara.xml` (copy the whole folder **after** the run) | yes |
-| `ipAdd.ini` | `<Mlaser install>\File\ipAdd.ini` | recommended (timeouts used for wait items, DAMinVal) |
-| `JumpAddTime.txt` | `<Mlaser install>\JumpAddTime.txt` | recommended (settle time after every rapid) |
-| the day's log | `<Mlaser install>\Log\<date>.log` | helpful for unclear cases |
+| `ipAdd.ini` | `<Rslaser install>\File\ipAdd.ini` | recommended (timeouts used for wait items, DAMinVal) |
+| `JumpAddTime.txt` | `<Rslaser install>\JumpAddTime.txt` | recommended (settle time after every rapid) |
+| the day's log | `<Rslaser install>\Log\<date>.log` | helpful for unclear cases |
 
 The capture contains only the PC ↔ card traffic, including the original's hardware challenge
 (register 59500, protocol.md §8), which the tool ignores.
@@ -415,12 +415,12 @@ card|xml` (default: adopt the card's step scale and period like the rebuild UI),
 sort_mode=5` (any `CamParams` field, if the original's order settings differ from the rebuild's
 defaults), `--tol` / `--path-tol` (pulses), `--card HOST[:PORT]`.
 
-What it does (`mlaser/parity/capture.py`, `pcap.py`, `report.py`):
+What it does (`rslaser/parity/capture.py`, `pcap.py`, `report.py`):
 
 * **Reading:** pcap and pcapng in pure Python (Ethernet with VLAN tags, Linux SLL/SLL2, Npcap
   loopback, raw IP; IPv4 fragments; UDP; TCP with stream reassembly for AccessType=0, including
   out-of-order, retransmitted and overlapping segments). Checksums are not checked (offload).
-* **Card traffic:** every request and reply is decoded with `mlaser.protocol.frames` and paired
+* **Card traffic:** every request and reply is decoded with `rslaser.protocol.frames` and paired
   by transaction id. An identical re-send with the same id is a retransmission of the original's
   retry loop (FUN_1001d6d0); a frame re-sent with a new id but the same sequence number (the
   "second fillFifo" retry, FUN_10052e90) counts once. Status reads give RO[15]/RO[16]/RO[19]
@@ -470,7 +470,7 @@ What it does (`mlaser/parity/capture.py`, `pcap.py`, `report.py`):
 ### 8.6 Tests and limits
 
 `tests/test_parity_capture.py` (22 tests) builds synthetic captures from the rebuild's own
-simulator traffic (`mlaser.parity.synth.record_job`, written with the pure-Python pcap/pcapng
+simulator traffic (`rslaser.parity.synth.record_job`, written with the pure-Python pcap/pcapng
 writer in UDP and TCP form, several link types), checks that the tool reports IDENTICAL for the
 rebuild's own job (also with retransmissions, a re-sent frame, a dry run with an estimated
 placement offset, a Frame run, TCP + pcapng + .chf), and that a dropped step, a changed duty and
@@ -611,7 +611,7 @@ zeroed VM whose vtable pointer is the DLL's own (the packer calls slot 0x1ec = F
 constructor FUN_10056850 / program start FUN_10047c50 set (direction words VM+0x1164.. = 1,
 VM+0x117c = −1), VM+0x860/+0x864/+0x868 (ipAdd.ini timeouts), +0x1190 (DAMinVal), +0x3c (laser
 link up) and +0x3e (focus device connected) = 1, and a zeroed config block at VM+8 filled from the
-rebuild's `ProcessConfig` and `LayerView` values at the `mlaser_params.json` offsets (layer i at
+rebuild's `ProcessConfig` and `LayerView` values at the `rslaser_params.json` offsets (layer i at
 +0x4ed8 + 0x480·i; aliased keys such as GP.DrillDelay{s} = GradualTime{s} written defaults first),
 +0xbc28 Z pulses/mm, +0xbbd0 axis count 4, +0x4a51 = 1 (peak-DA enable, U key), +0x4847 dry run,
 +0x4ad8 / +0xbc80 + 0xa0·axis the focus axis and its acceleration. The global pierce height
@@ -674,7 +674,7 @@ per-ManuItem packing).
 `cad_samples.json` (written by `cmp_job_cad`, read by agent R's `cmp_job_mainapp` run_cad):
 
 ```
-{ "schema": "mlaser-parity-job-samples/1", "period_ms": 1.0, "tol": 0.05, "feed": 100.0,
+{ "schema": "rslaser-parity-job-samples/1", "period_ms": 1.0, "tol": 0.05, "feed": 100.0,
   "planner": {PlannerParams fields},
   "cases": [ { "case": "<shape> / <craft>", "depth": 1|2,
                "craft": {kerf_comp, kerf_width, lead_in{}, lead_out{}, micro_joints[mm], extra{}},
@@ -720,7 +720,7 @@ and the template-ManuItem constructor FUN_00413760 on 0x9f29a4 (all zero). Nothi
 
 **Objects the harness builds.**
 - Parameter block: every ParaModule descriptor default written at its `struct_offset`
-  (`mlaser/formats/data/mlaser_params.json`; layer *i* = +0x4ed8 + 0x480·*i* = LayerParam*i+1*,
+  (`rslaser/formats/data/rslaser_params.json`; layer *i* = +0x4ed8 + 0x480·*i* = LayerParam*i+1*,
   CO2 layers too), then the case's values. Not descriptors: +0xbbd4 / +0xbbd8 (X / Y index into
   the MAC axis blocks, set 0 / 1, I) and +0x4847 (dry run). The rebuild gets the same values
   through `MachineParams` → `ProcessConfig.from_params`, `Machine.from_params`, `layer_params(i)`.

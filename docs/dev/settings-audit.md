@@ -6,8 +6,8 @@ The old `app.options` dialog was a generic grid over four parameter tables of th
 (SoftParam, GraphParam, ImportGraphParam, ManuParam: 475 entries, some registered twice). Most of
 them were never read by the rebuild, many defaults made no sense, and the dialog duplicated the
 Machine settings and several tool dialogs. `app.options` now opens the Settings window
-(`mlaser/ui/settings_dialog.py`, docs/user/settings.md), which shows only application preferences
-from `mlaser/services/settings_catalog.py`; each value has one home.
+(`rslaser/ui/settings_dialog.py`, docs/user/settings.md), which shows only application preferences
+from `rslaser/services/settings_catalog.py`; each value has one home.
 
 **Summary:** keep 24 · move 178 · drop 30 · parity-only 243.
 
@@ -38,28 +38,28 @@ comment next to a hard-coded default is listed as **no reader**.
 | SoftParam | `SOP.HardwareType` | Controller › Hardware Version | **no reader** | 0 | unchanged | parity-only: the controller model is read from the card |
 | SoftParam | `SP.LimitDeccFactor` | Software › Limit Deceleration Factor | `controller/startup.py` | 1 | unchanged | move: Machine settings › Motion, laser point and process control (hw.options, Service mode) |
 | SoftParam | `SP.LimitDeccLengthRatio` | Software › Limit Deceleration Length Ratio | **no reader** | 0.1 | unchanged | parity-only: no reader (the card's limit deceleration uses SP.LimitDeccFactor) |
-| SoftParam | `SP.MachineID` | Remote Monitor › Machine ID | **no reader** | 0 | unchanged | drop: the vendor's cloud remote monitor is not part of mlaser; the LAN monitor (Settings › Run & Queue) and the automation API replace it |
-| SoftParam | `SP.DataCardID` | Remote Monitor › Data Card ID | **no reader** | 0 | unchanged | drop: the vendor's cloud remote monitor is not part of mlaser; the LAN monitor (Settings › Run & Queue) and the automation API replace it |
-| SoftParam | `SP.CommandID` | Remote Monitor › Command ID | **no reader** | 0 | unchanged | drop: the vendor's cloud remote monitor is not part of mlaser; the LAN monitor (Settings › Run & Queue) and the automation API replace it |
+| SoftParam | `SP.MachineID` | Remote Monitor › Machine ID | **no reader** | 0 | unchanged | drop: the vendor's cloud remote monitor is not part of rslaser; the LAN monitor (Settings › Run & Queue) and the automation API replace it |
+| SoftParam | `SP.DataCardID` | Remote Monitor › Data Card ID | **no reader** | 0 | unchanged | drop: the vendor's cloud remote monitor is not part of rslaser; the LAN monitor (Settings › Run & Queue) and the automation API replace it |
+| SoftParam | `SP.CommandID` | Remote Monitor › Command ID | **no reader** | 0 | unchanged | drop: the vendor's cloud remote monitor is not part of rslaser; the LAN monitor (Settings › Run & Queue) and the automation API replace it |
 | SoftParam | `SOP.JoystickID4` | Remote Control › Match Code 1 | **no reader** | 0 | unchanged | parity-only: pendant pairing codes, written by the pairing command (hw.remoter_match) |
 | SoftParam | `SOP.JoystickID5` | Remote Control › Match Code 1 | **no reader** | 0 | unchanged | parity-only: pendant pairing codes, written by the pairing command (hw.remoter_match) |
 | SoftParam | `SOP.ShowManufacturerName` | Software › Show Default Manufacturer Name | **no reader** | True | unchanged | drop: vendor branding |
 | SoftParam | `SOP.IsStartNeedGoOrigin` | Software › System Need Go Origin | **no reader** | False | unchanged | move: the safety guard's `require_homed` policy (docs/SAFETY.md: always on for a real card, not a preference) |
 | SoftParam | `SOP.IsStartAutoLoadGraph` | Software › Auto Load Last Drawing | **no reader**; now `app.reopen_last` → `ui/__main__.py` | False | unchanged | keep: `app.reopen_last` (Settings › General) |
-| SoftParam | `SOP.EnableRemoteMonitor` | Remote Monitor › Enable Remote Monitor | **no reader** | False | unchanged | drop: the vendor's cloud remote monitor is not part of mlaser; the LAN monitor (Settings › Run & Queue) and the automation API replace it |
-| SoftParam | `SOP.RemoteMonitorHeartbeat` | Remote Monitor › Remote Monitor Heartbeat | **no reader** | 0 | unchanged | drop: the vendor's cloud remote monitor is not part of mlaser; the LAN monitor (Settings › Run & Queue) and the automation API replace it |
-| SoftParam | `SOP.MonitorStartID` | Remote Monitor Test › Test Start ID | **no reader** | 0 | unchanged | drop: the vendor's cloud remote monitor is not part of mlaser; the LAN monitor (Settings › Run & Queue) and the automation API replace it |
-| SoftParam | `SOP.MonitorEndID` | Remote Monitor Test › Test End ID | **no reader** | 0 | unchanged | drop: the vendor's cloud remote monitor is not part of mlaser; the LAN monitor (Settings › Run & Queue) and the automation API replace it |
-| SoftParam | `SOP.MonitorTestInterval` | Remote Monitor Test › Test Interval | **no reader** | 1 | unchanged | drop: the vendor's cloud remote monitor is not part of mlaser; the LAN monitor (Settings › Run & Queue) and the automation API replace it |
+| SoftParam | `SOP.EnableRemoteMonitor` | Remote Monitor › Enable Remote Monitor | **no reader** | False | unchanged | drop: the vendor's cloud remote monitor is not part of rslaser; the LAN monitor (Settings › Run & Queue) and the automation API replace it |
+| SoftParam | `SOP.RemoteMonitorHeartbeat` | Remote Monitor › Remote Monitor Heartbeat | **no reader** | 0 | unchanged | drop: the vendor's cloud remote monitor is not part of rslaser; the LAN monitor (Settings › Run & Queue) and the automation API replace it |
+| SoftParam | `SOP.MonitorStartID` | Remote Monitor Test › Test Start ID | **no reader** | 0 | unchanged | drop: the vendor's cloud remote monitor is not part of rslaser; the LAN monitor (Settings › Run & Queue) and the automation API replace it |
+| SoftParam | `SOP.MonitorEndID` | Remote Monitor Test › Test End ID | **no reader** | 0 | unchanged | drop: the vendor's cloud remote monitor is not part of rslaser; the LAN monitor (Settings › Run & Queue) and the automation API replace it |
+| SoftParam | `SOP.MonitorTestInterval` | Remote Monitor Test › Test Interval | **no reader** | 1 | unchanged | drop: the vendor's cloud remote monitor is not part of rslaser; the LAN monitor (Settings › Run & Queue) and the automation API replace it |
 | SoftParam | `GP.MicoLinkSlowDownVel` | Graph Process Control › Micro-joint Slow down Velocity | `nc/machine.py` | 10.0 mm/s | unchanged | move: Machine settings › Motion, laser point and process control (hw.options, Service mode) |
 | SoftParam | `GP.IsDrillInMicoLink` | Graph Process Control › Re-pierce in micro-joint position | `nc/machine.py` | False | unchanged | move: Machine settings › Motion, laser point and process control (hw.options, Service mode) |
 | SoftParam | `GP.CoolPostionDelay` | Graphic process control › Cooling point delay | **no reader** | 0 ms | unchanged | parity-only: no reader (pierce and cooling belong to the technology tables) |
 | SoftParam | `GP.PreDrillMaxNum` | Graph Process Control › Pre Pierce Max Num | **no reader** | 5 | unchanged | parity-only: no reader (pierce and cooling belong to the technology tables) |
 | SoftParam | `SOP.LastLoadFilePath` | Software › Auto Load Last Drawing | **no reader**; now `app.last_file` → `ui/__main__.py` | – | unchanged | keep: `app.last_file` (state (the last drawing opened)) |
-| SoftParam | `SOP.ManuCount` | System Parameters › Finished Count | **no reader** | 0 | unchanged | move: Diagnostics › processing count (mlaser.diag.batch, services.production) |
-| SoftParam | `SOP.PlanManuCount` | System Parameters › Plan Count (diag.md) | `diag/batch.py` | 100 | unchanged | move: Diagnostics › processing count (mlaser.diag.batch, services.production) |
-| SoftParam | `SOP.TotalManuCount` | System Parameters › Finished Count (diag.md) | `diag/batch.py` | 0 | unchanged | move: Diagnostics › processing count (mlaser.diag.batch, services.production) |
-| SoftParam | `SOP.AfterPlanFinishedActionType` | System Parameters › After Finished Action (diag.md) | `diag/batch.py` | 0 | unchanged | move: Diagnostics › processing count (mlaser.diag.batch, services.production) |
+| SoftParam | `SOP.ManuCount` | System Parameters › Finished Count | **no reader** | 0 | unchanged | move: Diagnostics › processing count (rslaser.diag.batch, services.production) |
+| SoftParam | `SOP.PlanManuCount` | System Parameters › Plan Count (diag.md) | `diag/batch.py` | 100 | unchanged | move: Diagnostics › processing count (rslaser.diag.batch, services.production) |
+| SoftParam | `SOP.TotalManuCount` | System Parameters › Finished Count (diag.md) | `diag/batch.py` | 0 | unchanged | move: Diagnostics › processing count (rslaser.diag.batch, services.production) |
+| SoftParam | `SOP.AfterPlanFinishedActionType` | System Parameters › After Finished Action (diag.md) | `diag/batch.py` | 0 | unchanged | move: Diagnostics › processing count (rslaser.diag.batch, services.production) |
 | SoftParam | `SP.InterfereAxisIndex` | Motion › Axis Type | `diag/interferometer.py`, `ui/ext_diag.py` | 0 | unchanged | move: Diagnostics › Laser interferometer panel (aux.interferometer) |
 | SoftParam | `SP.InterfereSpeed` | Motion › Speed | `diag/interferometer.py` | 100.0 | unchanged | move: Diagnostics › Laser interferometer panel (aux.interferometer) |
 | SoftParam | `SP.InterfereLoopTime` | Motion › Loop Times | `diag/interferometer.py` | 1 | unchanged | move: Diagnostics › Laser interferometer panel (aux.interferometer) |
@@ -68,18 +68,18 @@ comment next to a hard-coded default is listed as **no reader**.
 | SoftParam | `SP.InterfereStepLength` | Laser Interferometer › Interval | `diag/interferometer.py` | 150.0 | unchanged | move: Diagnostics › Laser interferometer panel (aux.interferometer) |
 | SoftParam | `SP.InterfereIsFirstPtGapAdjust` | Laser Interferometer › First Point Gap Adjust | `diag/interferometer.py` | True | unchanged | move: Diagnostics › Laser interferometer panel (aux.interferometer) |
 | SoftParam | `SP.InterfereGapAdjust` | Laser Interferometer › Gap Size | `diag/interferometer.py` | 5.0 | unchanged | move: Diagnostics › Laser interferometer panel (aux.interferometer) |
-| SoftParam | `SoftParam:SOP.PlanManuCount` | System Parameters › Plan Count (diag.md) | `diag/batch.py` | 100 | unchanged | move: Diagnostics › processing count (mlaser.diag.batch, services.production) |
-| SoftParam | `SoftParam:SOP.TotalManuCount` | System Parameters › Finished Count (diag.md) | `diag/batch.py` | 0 | unchanged | move: Diagnostics › processing count (mlaser.diag.batch, services.production) |
-| SoftParam | `SoftParam:SOP.AfterPlanFinishedActionType` | System Parameters › After Finished Action (diag.md) | `diag/batch.py` | 0 | unchanged | move: Diagnostics › processing count (mlaser.diag.batch, services.production) |
-| SoftParam | `SOP.DeviceSoftwareTotalUseTime` | Device Report › Software Total Use Time | `diag/devicereport.py` | 0.0 | unchanged | parity-only: a counter of the device report (state written by mlaser.diag.devicereport, not a setting) |
-| SoftParam | `SOP.DeviceControllerTotalUseTime` | Device Report › Controller Total Use Time | `diag/devicereport.py` | 0.0 | unchanged | parity-only: a counter of the device report (state written by mlaser.diag.devicereport, not a setting) |
-| SoftParam | `SOP.DeviceTotalManuTime` | Device Report › Device Total Processing Time | `diag/devicereport.py` | 0.0 | unchanged | parity-only: a counter of the device report (state written by mlaser.diag.devicereport, not a setting) |
-| SoftParam | `SOP.DeviceLastManuTime` | Device Report › Device Last Processing Time | `diag/devicereport.py` | 0.0 | unchanged | parity-only: a counter of the device report (state written by mlaser.diag.devicereport, not a setting) |
-| SoftParam | `SOP.DeviceTotalLaserOnTime` | Device Report › Device Total Laser On Time (diag.md) | `diag/devicereport.py` | 0.0 | unchanged | parity-only: a counter of the device report (state written by mlaser.diag.devicereport, not a setting) |
-| SoftParam | `SOP.DeviceTotalManuCount` | Device Report › Device Total Processing Count | `diag/devicereport.py` | 0 | unchanged | parity-only: a counter of the device report (state written by mlaser.diag.devicereport, not a setting) |
-| SoftParam | `SOP.DeviceXAxisTotalMoveLength` | Device Report › X Axis Total Move Length | `diag/devicereport.py` | 0.0 | unchanged | parity-only: a counter of the device report (state written by mlaser.diag.devicereport, not a setting) |
-| SoftParam | `SOP.DeviceYAxisTotalMoveLength` | Device Report › Y Axis Total Move Length | `diag/devicereport.py` | 0.0 | unchanged | parity-only: a counter of the device report (state written by mlaser.diag.devicereport, not a setting) |
-| SoftParam | `SOP.DeviceZAxisTotalMoveLength` | Device Report › Z Axis Total Move Length | `diag/devicereport.py` | 0.0 | unchanged | parity-only: a counter of the device report (state written by mlaser.diag.devicereport, not a setting) |
+| SoftParam | `SoftParam:SOP.PlanManuCount` | System Parameters › Plan Count (diag.md) | `diag/batch.py` | 100 | unchanged | move: Diagnostics › processing count (rslaser.diag.batch, services.production) |
+| SoftParam | `SoftParam:SOP.TotalManuCount` | System Parameters › Finished Count (diag.md) | `diag/batch.py` | 0 | unchanged | move: Diagnostics › processing count (rslaser.diag.batch, services.production) |
+| SoftParam | `SoftParam:SOP.AfterPlanFinishedActionType` | System Parameters › After Finished Action (diag.md) | `diag/batch.py` | 0 | unchanged | move: Diagnostics › processing count (rslaser.diag.batch, services.production) |
+| SoftParam | `SOP.DeviceSoftwareTotalUseTime` | Device Report › Software Total Use Time | `diag/devicereport.py` | 0.0 | unchanged | parity-only: a counter of the device report (state written by rslaser.diag.devicereport, not a setting) |
+| SoftParam | `SOP.DeviceControllerTotalUseTime` | Device Report › Controller Total Use Time | `diag/devicereport.py` | 0.0 | unchanged | parity-only: a counter of the device report (state written by rslaser.diag.devicereport, not a setting) |
+| SoftParam | `SOP.DeviceTotalManuTime` | Device Report › Device Total Processing Time | `diag/devicereport.py` | 0.0 | unchanged | parity-only: a counter of the device report (state written by rslaser.diag.devicereport, not a setting) |
+| SoftParam | `SOP.DeviceLastManuTime` | Device Report › Device Last Processing Time | `diag/devicereport.py` | 0.0 | unchanged | parity-only: a counter of the device report (state written by rslaser.diag.devicereport, not a setting) |
+| SoftParam | `SOP.DeviceTotalLaserOnTime` | Device Report › Device Total Laser On Time (diag.md) | `diag/devicereport.py` | 0.0 | unchanged | parity-only: a counter of the device report (state written by rslaser.diag.devicereport, not a setting) |
+| SoftParam | `SOP.DeviceTotalManuCount` | Device Report › Device Total Processing Count | `diag/devicereport.py` | 0 | unchanged | parity-only: a counter of the device report (state written by rslaser.diag.devicereport, not a setting) |
+| SoftParam | `SOP.DeviceXAxisTotalMoveLength` | Device Report › X Axis Total Move Length | `diag/devicereport.py` | 0.0 | unchanged | parity-only: a counter of the device report (state written by rslaser.diag.devicereport, not a setting) |
+| SoftParam | `SOP.DeviceYAxisTotalMoveLength` | Device Report › Y Axis Total Move Length | `diag/devicereport.py` | 0.0 | unchanged | parity-only: a counter of the device report (state written by rslaser.diag.devicereport, not a setting) |
+| SoftParam | `SOP.DeviceZAxisTotalMoveLength` | Device Report › Z Axis Total Move Length | `diag/devicereport.py` | 0.0 | unchanged | parity-only: a counter of the device report (state written by rslaser.diag.devicereport, not a setting) |
 | SoftParam | `SP.Lang` | Software › Language | **no reader**; now `shell.language` → `ui/mainwindow.py` | 0 | "" = the system language (else English): the original's 0 is 简体中文, wrong in an English interface | keep: `shell.language` (Settings › General) |
 | SoftParam | `SP.Skin` | Software › Theme | **no reader**; now `shell.theme` → `ui/shell/__init__.py` | 0 | light: one theme setting (shell.theme); SP.Skin and SP.SoftwareThemeType disagreed | keep: `shell.theme` (Settings › Appearance) |
 | SoftParam | `SP.UIDir` | Software › UI Direction | **no reader** | 0 | unchanged | drop: the shell's layout (rail, docks, saved per workspace) replaces the ribbon orientation |
@@ -272,12 +272,12 @@ comment next to a hard-coded default is listed as **no reader**.
 | GraphParam | `GRP.EdgeSeekXPercent` | Motion axis › X axis detection point spacing ratio | `controller/edgeseek.py` | 0.5 | unchanged | move: Machine settings › Motion, laser point and process control (hw.options, Service mode) |
 | GraphParam | `GRP.EdgeSeekYPercent` | Motion axis › Y axis detection point spacing ratio | `controller/edgeseek.py` | 0.5 | unchanged | move: Machine settings › Motion, laser point and process control (hw.options, Service mode) |
 | GraphParam | `GRP.EdgeSeekOutSpeed` | Motion axis › Edging velocity | `controller/edgeseek.py` | 50.0 | unchanged | move: Machine settings › Motion, laser point and process control (hw.options, Service mode) |
-| GraphParam | `GRP.minHorizontalLineGap` | Engraving Parameter › Minimal Horizontal Line Gap | **no reader** | 0.01 mm | unchanged | parity-only: the rebuild's engraving (mlaser.engrave) has its own per-job parameters |
-| GraphParam | `GRP.minScanLineLength` | Engraving Parameter › Minimal Scan Line Length | **no reader** | 0.01 mm | unchanged | parity-only: the rebuild's engraving (mlaser.engrave) has its own per-job parameters |
-| GraphParam | `GRP.scanSideLineLength` | Engraving Parameter › Side line length | **no reader** | 5.0 mm | unchanged | parity-only: the rebuild's engraving (mlaser.engrave) has its own per-job parameters |
-| GraphParam | `GRP.scanDirection` | Engraving Parameter › Scan direction | **no reader** | 0 | unchanged | parity-only: the rebuild's engraving (mlaser.engrave) has its own per-job parameters |
-| GraphParam | `GRP.FiberScanFlyCompensateStr` | Engraving Parameter › Scan direction | **no reader** | – | unchanged | parity-only: the rebuild's engraving (mlaser.engrave) has its own per-job parameters |
-| GraphParam | `GRP.CO2ScanFlyCompensateStr` | Engraving Parameter › Scan direction | **no reader** | – | unchanged | parity-only: the rebuild's engraving (mlaser.engrave) has its own per-job parameters |
+| GraphParam | `GRP.minHorizontalLineGap` | Engraving Parameter › Minimal Horizontal Line Gap | **no reader** | 0.01 mm | unchanged | parity-only: the rebuild's engraving (rslaser.engrave) has its own per-job parameters |
+| GraphParam | `GRP.minScanLineLength` | Engraving Parameter › Minimal Scan Line Length | **no reader** | 0.01 mm | unchanged | parity-only: the rebuild's engraving (rslaser.engrave) has its own per-job parameters |
+| GraphParam | `GRP.scanSideLineLength` | Engraving Parameter › Side line length | **no reader** | 5.0 mm | unchanged | parity-only: the rebuild's engraving (rslaser.engrave) has its own per-job parameters |
+| GraphParam | `GRP.scanDirection` | Engraving Parameter › Scan direction | **no reader** | 0 | unchanged | parity-only: the rebuild's engraving (rslaser.engrave) has its own per-job parameters |
+| GraphParam | `GRP.FiberScanFlyCompensateStr` | Engraving Parameter › Scan direction | **no reader** | – | unchanged | parity-only: the rebuild's engraving (rslaser.engrave) has its own per-job parameters |
+| GraphParam | `GRP.CO2ScanFlyCompensateStr` | Engraving Parameter › Scan direction | **no reader** | – | unchanged | parity-only: the rebuild's engraving (rslaser.engrave) has its own per-job parameters |
 | GraphParam | `GRP.RectShareType` | Rectangles have common edges › Type | **no reader** | 0 | unchanged | move: Rectangle common-edge dialog (ext_cam; per job) |
 | GraphParam | `GRP.RectShare_IsOverCut` | Rectangles have common edges › Over-cut | **no reader** | False | unchanged | move: Rectangle common-edge dialog (ext_cam; per job) |
 | GraphParam | `GRP.RectShare_OverCutLen` | Rectangles have common edges › Over-cut Length | **no reader** | 0.0 | unchanged | move: Rectangle common-edge dialog (ext_cam; per job) |
@@ -289,10 +289,10 @@ comment next to a hard-coded default is listed as **no reader**.
 | GraphParam | `GRP.GuideLineAngle_o` | Lead-Out › Angle | **no reader** | 90.0 | unchanged | move: Process › Library (the recipe's lead defaults) and Process › Properties (a part's leads); per-job values, not settings (SETTINGS_MAP 3.2, 3.3) |
 | GraphParam | `GRP.GuideLineLength_o` | Lead-Out › Length | **no reader** | 3.0 mm | unchanged | move: Process › Library (the recipe's lead defaults) and Process › Properties (a part's leads); per-job values, not settings (SETTINGS_MAP 3.2, 3.3) |
 | GraphParam | `GRP.GuideArcRadius_o` | Lead-Out › Radius | **no reader** | 2.0 mm | unchanged | move: Process › Library (the recipe's lead defaults) and Process › Properties (a part's leads); per-job values, not settings (SETTINGS_MAP 3.2, 3.3) |
-| GraphParam | `GRP.AutoScanEngrave` | Engraving Parameter › Auto scanning trace | **no reader** | True | unchanged | parity-only: the rebuild's engraving (mlaser.engrave) has its own per-job parameters |
-| GraphParam | `GRP.GCodeAutoScanEngrave` | Engraving Parameter › Auto scanning trace | **no reader** | True | unchanged | parity-only: the rebuild's engraving (mlaser.engrave) has its own per-job parameters |
-| GraphParam | `GRP.GCodeScanSideLineLength` | Engraving Parameter › Side line length | **no reader** | 5.0 mm | unchanged | parity-only: the rebuild's engraving (mlaser.engrave) has its own per-job parameters |
-| GraphParam | `GRP.GCodeScanDirection` | Engraving Parameter › Scan direction | **no reader** | 0 | unchanged | parity-only: the rebuild's engraving (mlaser.engrave) has its own per-job parameters |
+| GraphParam | `GRP.AutoScanEngrave` | Engraving Parameter › Auto scanning trace | **no reader** | True | unchanged | parity-only: the rebuild's engraving (rslaser.engrave) has its own per-job parameters |
+| GraphParam | `GRP.GCodeAutoScanEngrave` | Engraving Parameter › Auto scanning trace | **no reader** | True | unchanged | parity-only: the rebuild's engraving (rslaser.engrave) has its own per-job parameters |
+| GraphParam | `GRP.GCodeScanSideLineLength` | Engraving Parameter › Side line length | **no reader** | 5.0 mm | unchanged | parity-only: the rebuild's engraving (rslaser.engrave) has its own per-job parameters |
+| GraphParam | `GRP.GCodeScanDirection` | Engraving Parameter › Scan direction | **no reader** | 0 | unchanged | parity-only: the rebuild's engraving (rslaser.engrave) has its own per-job parameters |
 | GraphParam | `QR.QRCodeSize` | QR code › Width (draw.md) | **no reader** | 25.0 mm | unchanged | move: Draw › QR code dialog (per job) |
 | GraphParam | `QR.QRCodeLineDensity` | QR code › Line density (draw.md) | `ui/dialogs.py` | 12 mm | unchanged | move: Draw › QR code dialog (per job) |
 | GraphParam | `QR.QRCodeNote` | AF DA Map › AF DA Adjust Data (draw.md) | **no reader** | – | unchanged | move: Draw › QR code dialog (per job) |
@@ -410,7 +410,7 @@ comment next to a hard-coded default is listed as **no reader**.
 | ManuParam | `MP.RollSheetEnableFindHome` | Advanced › Enable reel axis zero return | **no reader** | False | unchanged | parity-only: this machine or card behaviour is not built in the rebuild; kept so a profile import / export round-trips |
 | ManuParam | `EC.ECIOType` | General › Control Type | **no reader** | 0 | unchanged | parity-only: this machine or card behaviour is not built in the rebuild; kept so a profile import / export round-trips |
 | ManuParam | `MGP.iProportionalOpenSleep` | Misc › Proportional valve opening delay (protocol.md) | `nc/process.py` | 50 ms | unchanged | move: Machine settings › Motion, laser point and process control (hw.options, Service mode) |
-| ManuParam | `MP.CustomCompanyPassword` | Customized › Company Password | **no reader** | 0 | unchanged | drop: a vendor password; mlaser has no vendor passwords (user modes use the owner's PINs, docs/user/shell.md) |
+| ManuParam | `MP.CustomCompanyPassword` | Customized › Company Password | **no reader** | 0 | unchanged | drop: a vendor password; rslaser has no vendor passwords (user modes use the owner's PINs, docs/user/shell.md) |
 | ManuParam | `MP.EnableOpenOperatePermission` | Customized › Start with operator privileges | **no reader** | False | unchanged | drop: replaced by the user modes (with an Engineer PIN the application starts in Operator mode) |
 | ManuParam | `MP.CO2DisabledZAxis` | ZF Parameters › CO2 Laser disabled Z axis | **no reader** | False | unchanged | parity-only: this machine or card behaviour is not built in the rebuild; kept so a profile import / export round-trips |
 | ManuParam | `MP.PWMOutputSync` | Adv Parameters › Fiber PWM laser output synchronous control (protocol.md) | `controller/startup.py` | False | unchanged | move: Machine settings › Motion, laser point and process control (hw.options, Service mode) |
@@ -526,8 +526,8 @@ comment next to a hard-coded default is listed as **no reader**.
 ## Other settings surfaces (one home each)
 
 Every `Setting` has a `home` (`settings` / `machine` / `process` / `nest` / `run` / `hidden`) and
-`live` (the rebuild reads it, `mlaser/services/settings_homes.py`); the Settings window lists only
-`settings`-home keys, and its search opens the home of the others (`mlaser.ui.homes.edit_in`).
+`live` (the rebuild reads it, `rslaser/services/settings_homes.py`); the Settings window lists only
+`settings`-home keys, and its search opens the home of the others (`rslaser.ui.homes.edit_in`).
 
 | Surface | Holds | In the Settings window |
 |---|---|---|

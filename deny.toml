@@ -1,4 +1,4 @@
-# cargo-deny policy for the 100% pure-Rust, C++-free mlaser workspace.
+# cargo-deny policy for the 100% pure-Rust, C++-free rslaser workspace.
 # Schema targets cargo-deny v0.16+ (version = 2).
 #
 # Run locally:

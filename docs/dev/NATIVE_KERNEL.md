@@ -1,12 +1,12 @@
 # Native kernel (default)
 
-`mlaser._native._emitter` is one C extension module with the hot loops of a compile, each a
+`rslaser._native._emitter` is one C extension module with the hot loops of a compile, each a
 **bit-identical** port of a Python port of the original (the Python code stays the reference
 and the automatic fallback):
 
 * the per-sample emitter loop (sample -> quantise -> encode, MainApp FUN_00462630 /
-  FUN_00473bd0, `mlaser/parity_ports/mainapp/sampling.py`), writing its step items straight into
-  the packed wire arrays (`Sink`, `mlaser/nc/packed.py`) (docs/review/architecture.md §4.1, §4.3
+  FUN_00473bd0, `rslaser/parity_ports/mainapp/sampling.py`), writing its step items straight into
+  the packed wire arrays (`Sink`, `rslaser/nc/packed.py`) (docs/review/architecture.md §4.1, §4.3
   item 6, P2-2; Review 2 P1-6);
 * the arithmetic of CContoutSmooth (Review 2 P1-5): the musl `acos` / `atan` / `atan2` /
   `hypot` of `crtmath.py`, the openNURBS curve tables of `cadmodule/curvetable.py`, the
@@ -14,7 +14,7 @@ and the automatic fallback):
   (`Plan.sample`, `Profile.sample`, also for the rapids);
 * the ring sort of sort modes 6 / 7 (`cadmodule/ordering.ring_sort`, CRingSort, Review 2 P3-1).
 
-It is compiled with mlaser whenever a C compiler is present and is **used by default**: the
+It is compiled with rslaser whenever a C compiler is present and is **used by default**: the
 default ParityProfile `"original"` runs it after a built-in self-check against the Python
 ports.  The C sources are `_emitter.c` (emitter, sink), `_geom.c` (crtmath, curve tables,
 sampling) and `_ring.c` (ring sort), with the shared declarations in `_geom.h`.
@@ -23,32 +23,32 @@ sampling) and `_ring.c` (ring sort), with the shared declarations in `_geom.h`.
 
 | path | what |
 |---|---|
-| `mlaser/_native/_emitter.c` | the emitter loop and the packed `Sink` / `Block` types; the module init (CPython C API, MIT), an optional extension of the mlaser distribution |
-| `mlaser/_native/_geom.c`, `_ring.c`, `_geom.h` | crtmath, `CTable` (curve tables), `sample_path`, `sample_plan`, `sample_profile`, `rapid_points`; `ring_order`; compiled into the same module |
-| `setup.py` | declares the extension and its compiler flags (the rest of the build is pyproject.toml); `MLASER_BUILD_NATIVE` |
-| `mlaser/_native/__init__.py` | imports `_emitter` if it was built (`None` and `IMPORT_ERROR` otherwise); `python -m mlaser._native [--require] [--json]` prints the status |
-| `mlaser/parity_ports/profiles/native.py` | `NativeEmitter`, `emit_samples`, the default selection (`DefaultEmitter`, `select`, `kernel_status`, `configure`, `selfcheck`), profile `native-sampling`, `STATS` |
-| `mlaser/parity_ports/profiles/native_smooth.py` | crtmath drop-ins, `NativeCurveTable`, `NativeContourSmoother`, `NativeSmoothedPath` (`points`, `sample_plan`), `profile_samples` / `rapid_points` (rapids), the default profile's `smooth_path_points`, its `selfcheck`, `STATS` |
-| `mlaser/parity_ports/cadmodule/ordering_fast.py` | `ring_sort` (the default profile's; the C scan when the kernel is selected), `ring_selfcheck` |
-| `mlaser/nc/packed.py` | `WireBuilder(native=True)`: the packed wire in the kernel's `Sink` |
+| `rslaser/_native/_emitter.c` | the emitter loop and the packed `Sink` / `Block` types; the module init (CPython C API, MIT), an optional extension of the rslaser distribution |
+| `rslaser/_native/_geom.c`, `_ring.c`, `_geom.h` | crtmath, `CTable` (curve tables), `sample_path`, `sample_plan`, `sample_profile`, `rapid_points`; `ring_order`; compiled into the same module |
+| `setup.py` | declares the extension and its compiler flags (the rest of the build is pyproject.toml); `RSLASER_BUILD_NATIVE` |
+| `rslaser/_native/__init__.py` | imports `_emitter` if it was built (`None` and `IMPORT_ERROR` otherwise); `python -m rslaser._native [--require] [--json]` prints the status |
+| `rslaser/parity_ports/profiles/native.py` | `NativeEmitter`, `emit_samples`, the default selection (`DefaultEmitter`, `select`, `kernel_status`, `configure`, `selfcheck`), profile `native-sampling`, `STATS` |
+| `rslaser/parity_ports/profiles/native_smooth.py` | crtmath drop-ins, `NativeCurveTable`, `NativeContourSmoother`, `NativeSmoothedPath` (`points`, `sample_plan`), `profile_samples` / `rapid_points` (rapids), the default profile's `smooth_path_points`, its `selfcheck`, `STATS` |
+| `rslaser/parity_ports/cadmodule/ordering_fast.py` | `ring_sort` (the default profile's; the C scan when the kernel is selected), `ring_selfcheck` |
+| `rslaser/nc/packed.py` | `WireBuilder(native=True)`: the packed wire in the kernel's `Sink` |
 | `tools/build_native.py` | rebuild in place (kernel required), `--wheel`, `--check` (FMA disassembly check, self-check, selection, parity smoke run) |
-| `tools/native_parity.py` | every golden job with `original-python` and with the default profile (must be on the kernel), compared bit for bit (also the estimate; `--workers N`: the compared run plans in a process pool, mlaser.nc.parallel) |
+| `tools/native_parity.py` | every golden job with `original-python` and with the default profile (must be on the kernel), compared bit for bit (also the estimate; `--workers N`: the compared run plans in a process pool, rslaser.nc.parallel) |
 | `tools/bench/bench_throughput.py` | the Review 2 measurements: compile time (smoothing on), memory per step, raster, ring sort; a fingerprint of everything a compile produces |
 | `tools/bench_native.py` | compile time and us/step, Python port vs kernel (compile_job, compile_items, the emitter alone) |
 | `tests/test_native_kernel.py` | hypothesis property tests, error paths, sample of golden jobs, FMA check; the full golden comparison is marked `golden` |
-| `tests/test_native_default.py` | default selection: `MLASER_NATIVE` values, `configure`, fallback on a missing kernel / failed self-check (with a warning), the self-check catching a perturbed kernel |
+| `tests/test_native_default.py` | default selection: `RSLASER_NATIVE` values, `configure`, fallback on a missing kernel / failed self-check (with a warning), the self-check catching a perturbed kernel |
 | `tests/test_native_throughput.py` | hypothesis against the Python references: the sink vs `WireBuilder`, the kernel into the sink, flat sample buffers, crtmath, curve tables, the smoother (planner points, plan samples, path points), the ring sort; a perturbed sink / table / crtmath / ring kernel fails the self-check |
 
 ## Selection
 
 | profile | emitter loop, packed sink | smoother arithmetic | ring sort |
 |---|---|---|---|
-| `"original"` (default) | the C kernel if it is built and passes its self-check, else the Python port (`MLASER_NATIVE`) | same selection | same selection |
-| `"original-python"` | always the Python port (the reference; `mlaser.parity_ports.ORIGINAL_PYTHON`) | always the port | C when selected (the ordering slot is the default one) |
+| `"original"` (default) | the C kernel if it is built and passes its self-check, else the Python port (`RSLASER_NATIVE`) | same selection | same selection |
+| `"original-python"` | always the Python port (the reference; `rslaser.parity_ports.ORIGINAL_PYTHON`) | always the port | C when selected (the ordering slot is the default one) |
 | `"original-reference"` | always the Python port, plus the statement-level ordering references | always the port | always the reference |
 | `"native-sampling"` | always the C kernel; raises `NativeKernelMissing` when it is not built (no fallback) | always C (raises without the kernel) | same selection as the default |
 
-One selection covers all pieces: one module, one self-check, one `MLASER_NATIVE`.
+One selection covers all pieces: one module, one self-check, one `RSLASER_NATIVE`.
 
 `ORIGINAL.sampling` points `Emitter` at `profiles.native.DefaultEmitter` and `emit_samples` at
 the kernel's `emit_samples` (which hands a plain port `Emitter` straight to the port's
@@ -59,10 +59,10 @@ the active profile (`compile_items`: `prof.sampling.Emitter(...)`, `emit_samples
 **At first use** (the first `DefaultEmitter(...)`, i.e. the first compile, or the first
 `kernel_status()`), once per process and under a lock, `select()` decides:
 
-1. `MLASER_NATIVE` (or `configure(mode)`, which overrides it until `configure(None)`):
+1. `RSLASER_NATIVE` (or `configure(mode)`, which overrides it until `configure(None)`):
    `0` / `off` / `false` / `python` = Python port; `1` / `on` / `true` / `require` = the kernel is
    required; unset / empty / `auto` = automatic.  Any other value: a warning and `auto`.
-2. `off`: the Python port.  Otherwise, if `mlaser._native._emitter` is not importable: `auto`
+2. `off`: the Python port.  Otherwise, if `rslaser._native._emitter` is not importable: `auto`
    uses the Python port with a logged **warning**; `on` makes every compile raise
    `NativeKernelMissing` (an `ImportError`).
 3. `selfcheck()`: a built-in known-answer vector (about 2 100 steps per machine, three machines:
@@ -90,12 +90,12 @@ the active profile (`compile_items`: `prof.sampling.Emitter(...)`, `emit_samples
    differs from the Python port in carry x, carry y"); only `_geom.c` compiled that way (79
    FMA instructions) fails it too ("smoother: crtmath hypot / atan2 differ ...").
 
-`kernel_status()` (also `mlaser.parity_ports.kernel_status()`) returns a `KernelStatus`:
-`active` (`native` / `python` / `error`), `mode`, `source` (`default`, `MLASER_NATIVE=..`,
+`kernel_status()` (also `rslaser.parity_ports.kernel_status()`) returns a `KernelStatus`:
+`active` (`native` / `python` / `error`), `mode`, `source` (`default`, `RSLASER_NATIVE=..`,
 `configure()`), `reason`, `selfcheck`, `module` (the extension's file), `kernel_version`;
 `.text()` is the one-line form.  It is shown in the About dialog, printed by
-`mlaser --selftest` (exit 1 when `MLASER_NATIVE=1` and the kernel cannot be used) and
-`--bundle-check` (a required item under `MLASER_NATIVE=1`), and logged at selection (INFO when
+`rslaser --selftest` (exit 1 when `RSLASER_NATIVE=1` and the kernel cannot be used) and
+`--bundle-check` (a required item under `RSLASER_NATIVE=1`), and logged at selection (INFO when
 the kernel runs, WARNING on a fallback).
 
 **Inside the kernel** there is a per-call fallback, which is part of the bit-identity proof:
@@ -128,7 +128,7 @@ one (committed only on success).  All arithmetic is IEEE binary64 in exactly the
 1. **Speeds** (`sample_speeds`): `k = 1000.0 / period_ms` (computed in Python);
    `sp[i] = (ss[i] - ss[i-1]) * k`, `sp[0] = sp[1]`, `sp = 0.0` for a single sample.
 2. **Duty / frequency** per sample: with curves, `dcurve(sp)` then `fcurve(sp)`.  A
-   `mlaser.nc.process.SpeedCurve` is evaluated in C: `base` if disabled or `v > threshold`;
+   `rslaser.nc.process.SpeedCurve` is evaluated in C: `base` if disabled or `v > threshold`;
    else the first segment with `a < v <= b` (else segment 0) and
    `int((v - a) * slope + (y0 + 0.5))` - one subtraction, one multiplication, one addition of
    the precomputed `(y0 + 0.5)`, truncation.  Any other callable is called back into Python.
@@ -357,24 +357,24 @@ process items, and the rapids looped over `em.to` in Python; the rapids are now 
 
 ## Building and packaging
 
-The extension is part of the mlaser distribution (root `setup.py`, `optional=True`):
+The extension is part of the rslaser distribution (root `setup.py`, `optional=True`):
 
 * **Development:** `uv sync` builds the editable install with setuptools and compiles the
-  extension in place (`mlaser/_native/_emitter.cpython-3XX-*.so`, git-ignored) from the three
+  extension in place (`rslaser/_native/_emitter.cpython-3XX-*.so`, git-ignored) from the three
   sources `_emitter.c`, `_geom.c`, `_ring.c`.  `[tool.uv] cache-keys` lists `setup.py` and
-  `mlaser/_native/*.c` / `*.h`, so a change to the C source makes the next `uv sync` / `uv run`
+  `rslaser/_native/*.c` / `*.h`, so a change to the C source makes the next `uv sync` / `uv run`
   rebuild it.  `python tools/build_native.py` rebuilds in
   place on demand (kernel required) and runs `--check`.
 * **No compiler:** the build prints setuptools' "building optional extension failed" warning and
-  installs mlaser without the module; the default profile then runs the Python port (warning at
+  installs rslaser without the module; the default profile then runs the Python port (warning at
   first use).  CI checks this path (job `sdist` of package.yml: the sdist installed with
   `CC=/bin/false`).
-* **`MLASER_BUILD_NATIVE`**: `1` makes a compile error fatal (CI, cibuildwheel, bundles), `0`
+* **`RSLASER_BUILD_NATIVE`**: `1` makes a compile error fatal (CI, cibuildwheel, bundles), `0`
   skips the extension, unset / `auto` = optional.
 * **Wheels:** cibuildwheel (`[tool.cibuildwheel]` in pyproject.toml, job `wheels` of
   package.yml): CPython 3.12 and 3.13 for manylinux x86_64 and aarch64, Windows AMD64, macOS
   arm64 (Apple silicon only: no Intel macOS build), one native runner per architecture.  Each
-  wheel is installed in a clean environment, `python -m mlaser._native --require` must report
+  wheel is installed in a clean environment, `python -m rslaser._native --require` must report
   the kernel active after its self-check, and `tools/build_native.py --check --installed`
   disassembles the installed module and refuses any FMA.  The Linux wheels are built in the
   manylinux_2_28 container but tested on the Ubuntu 24.04 runner afterwards: PySide6 6.12 only
@@ -382,8 +382,8 @@ The extension is part of the mlaser distribution (root `setup.py`, `optional=Tru
   cannot install.  No 32-bit builds (x87, below), no musllinux (no PySide6 wheels).
 * **sdist:** carries `setup.py`, the `.c` sources and `_geom.h` (MANIFEST.in), never a built
   module; the wheel carries the module, not the C source.
-* **PyInstaller:** `collect_submodules("mlaser")` picks up `mlaser._native._emitter` like any
-  other module; `packaging/build.py --smoke` runs the frozen program with `MLASER_NATIVE=1`,
+* **PyInstaller:** `collect_submodules("rslaser")` picks up `rslaser._native._emitter` like any
+  other module; `packaging/build.py --smoke` runs the frozen program with `RSLASER_NATIVE=1`,
   so a bundle without a working kernel fails its bundle check.
 
 ### Compiler flags and portability
@@ -412,7 +412,7 @@ Checks of the built module, per platform: `tools/build_native.py --check` disass
 (objdump / llvm-objdump; dumpbin on Windows when it is on PATH, otherwise skipped) and refuses
 any FMA mnemonic, then runs the self-check; at run time the self-check guards every process
 anyway; CI runs `tools/native_parity.py` (all 326 golden jobs, kernel vs port) and the goldens
-with `MLASER_NATIVE=1` and `=0` on Linux, Windows and macOS (ci.yml).
+with `RSLASER_NATIVE=1` and `=0` on Linux, Windows and macOS (ci.yml).
 
 ## Rules
 

@@ -1,24 +1,24 @@
 #!/usr/bin/env python3
-"""Disassembly FMA gate for mlaser_parity_ports (x86_64 and aarch64).
+"""Disassembly FMA gate for rslaser_parity_ports (x86_64 and aarch64).
 
 Disassembles the given binaries/archives with objdump or llvm-objdump (dumpbin on
 Windows) and asserts zero hardware fused multiply-add instructions
 (vfmadd*, vfmsub*, vfnmadd*, vfnmsub*, fnmadd*, fnmsub*, fmadd, fmsub, fmla, fmls,
-vfma*, vfms*) exist inside any `mlaser_parity_ports` function (crtmath, curvetable,
-smooth, profile, planner, sampling, etc.) or any other `mlaser_*` crate function
+vfma*, vfms*) exist inside any `rslaser_parity_ports` function (crtmath, curvetable,
+smooth, profile, planner, sampling, etc.) or any other `rslaser_*` crate function
 (catching LTO-inlined parity code).
 
-Runtime-dispatched SIMD rendering kernels outside `mlaser_*` (for example
+Runtime-dispatched SIMD rendering kernels outside `rslaser_*` (for example
 `fearless_simd` / `vello_cpu` / `image` AVX2 paths) are reported for visibility
 and do not fail the gate.
 
 Usage:
-  python3 packaging/check_no_fma.py target/release/mlaser
-  python3 packaging/check_no_fma.py --require-symbols target/release/mlaser-cli target/release/mlaser
-  python3 packaging/check_no_fma.py --json target/release/mlaser-cli
+  python3 packaging/check_no_fma.py target/release/rslaser
+  python3 packaging/check_no_fma.py --require-symbols target/release/rslaser-cli target/release/rslaser
+  python3 packaging/check_no_fma.py --json target/release/rslaser-cli
 
 Exit codes:
-  0: pass (zero FMA instructions in mlaser_parity_ports and all mlaser_* symbols)
+  0: pass (zero FMA instructions in rslaser_parity_ports and all rslaser_* symbols)
   1: FMA violation detected (or --require-symbols found zero parity symbols)
   2: missing input or disassembler error
 """
@@ -73,8 +73,8 @@ OBJDUMP_SYM_RE = re.compile(r"^[0-9A-Fa-f]+\s+<([^>]+)>:\s*$")
 DUMPBIN_SYM_RE = re.compile(r"^([^\s].*?):\s*$")
 DUMPBIN_NON_SYM_PREFIXES = ("File Type", "Section contains", "Summary", "Dump of file")
 DUMPBIN_INSN_RE = re.compile(r"^\s+[0-9A-Fa-f]+:\s+(?:(?:[0-9A-Fa-f]{2}\s)+\s*)?([A-Za-z][A-Za-z0-9.]*)")
-PARITY_SYM_RE = re.compile(r"(?:^|[^A-Za-z0-9_])(?:19)?mlaser_parity_ports(?:$|[^A-Za-z0-9_]|[0-9])")
-MLASER_SYM_RE = re.compile(r"(?:^|\d|[^A-Za-z0-9_])mlaser_[a-z0-9_]+")
+PARITY_SYM_RE = re.compile(r"(?:^|[^A-Za-z0-9_])(?:20)?rslaser_parity_ports(?:$|[^A-Za-z0-9_]|[0-9])")
+RSLASER_SYM_RE = re.compile(r"(?:^|\d|[^A-Za-z0-9_])rslaser_[a-z0-9_]+")
 NON_PARITY_CRATE_RE = re.compile(
     r"\d+(fearless_simd|vello_cpu|vello_common|image|compiler_builtins|rustfft|realfft|tiny_skia|skrifa|nalgebra)"
 )
@@ -89,11 +89,11 @@ def _is_real_symbol(name: str) -> bool:
 
 
 def _is_parity_symbol(name: str) -> bool:
-    return "mlaser_parity_ports" in name or bool(PARITY_SYM_RE.search(name))
+    return "rslaser_parity_ports" in name or bool(PARITY_SYM_RE.search(name))
 
 
-def _is_mlaser_symbol(name: str) -> bool:
-    return bool(MLASER_SYM_RE.search(name))
+def _is_rslaser_symbol(name: str) -> bool:
+    return bool(RSLASER_SYM_RE.search(name))
 
 
 def _parity_module_of(name: str) -> str | None:
@@ -176,13 +176,13 @@ def scan_binary(path: Path, max_hits: int = 40) -> dict[str, Any]:
 
     current_sym = ""
     current_is_parity = False
-    current_is_mlaser = False
+    current_is_rslaser = False
     named_symbols = 0
     parity_symbols = 0
-    mlaser_symbols = 0
+    rslaser_symbols = 0
     parity_modules: Counter[str] = Counter()
     parity_hits: list[dict[str, str]] = []
-    mlaser_hits: list[dict[str, str]] = []
+    rslaser_hits: list[dict[str, str]] = []
     other_fma_funcs: set[str] = set()
     other_fma_crates: Counter[str] = Counter()
     other_fma_insns = 0
@@ -196,18 +196,18 @@ def scan_binary(path: Path, max_hits: int = 40) -> dict[str, Any]:
                 current_sym = cand
                 named_symbols += 1
                 current_is_parity = _is_parity_symbol(cand)
-                current_is_mlaser = current_is_parity or _is_mlaser_symbol(cand)
+                current_is_rslaser = current_is_parity or _is_rslaser_symbol(cand)
                 if current_is_parity:
                     parity_symbols += 1
                     mod = _parity_module_of(cand)
                     if mod:
                         parity_modules[mod] += 1
-                if current_is_mlaser:
-                    mlaser_symbols += 1
+                if current_is_rslaser:
+                    rslaser_symbols += 1
             else:
                 current_sym = ""
                 current_is_parity = False
-                current_is_mlaser = False
+                current_is_rslaser = False
             continue
 
         word = _extract_mnemonic(line, is_dumpbin)
@@ -217,9 +217,9 @@ def scan_binary(path: Path, max_hits: int = 40) -> dict[str, Any]:
         if current_is_parity:
             if len(parity_hits) < max_hits:
                 parity_hits.append({"symbol": current_sym, "insn": line.strip()})
-        elif current_is_mlaser:
-            if len(mlaser_hits) < max_hits:
-                mlaser_hits.append({"symbol": current_sym, "insn": line.strip()})
+        elif current_is_rslaser:
+            if len(rslaser_hits) < max_hits:
+                rslaser_hits.append({"symbol": current_sym, "insn": line.strip()})
         else:
             other_fma_insns += 1
             if current_sym not in other_fma_funcs:
@@ -244,9 +244,9 @@ def scan_binary(path: Path, max_hits: int = 40) -> dict[str, Any]:
         "named_symbols": named_symbols,
         "parity_symbols": parity_symbols,
         "parity_modules": dict(sorted(parity_modules.items())),
-        "mlaser_symbols": mlaser_symbols,
+        "rslaser_symbols": rslaser_symbols,
         "parity_fma_hits": parity_hits,
-        "mlaser_fma_hits": mlaser_hits,
+        "rslaser_fma_hits": rslaser_hits,
         "other_fma_functions": len(other_fma_funcs),
         "other_fma_instructions": other_fma_insns,
         "other_fma_crates": dict(sorted(other_fma_crates.items())),
@@ -260,7 +260,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--require-symbols",
         action="store_true",
-        help="Fail if zero mlaser_parity_ports symbols are found across all targets",
+        help="Fail if zero rslaser_parity_ports symbols are found across all targets",
     )
     ap.add_argument("--json", action="store_true", help="Emit JSON report")
     args = ap.parse_args(argv)
@@ -279,8 +279,8 @@ def main(argv: list[str] | None = None) -> int:
 
     total_parity_syms = sum(r["parity_symbols"] for r in reports)
     total_parity_hits = sum(len(r["parity_fma_hits"]) for r in reports)
-    total_mlaser_hits = sum(len(r["mlaser_fma_hits"]) for r in reports)
-    failed = total_parity_hits > 0 or total_mlaser_hits > 0
+    total_rslaser_hits = sum(len(r["rslaser_fma_hits"]) for r in reports)
+    failed = total_parity_hits > 0 or total_rslaser_hits > 0
     if args.require_symbols and total_parity_syms == 0:
         failed = True
 
@@ -299,43 +299,43 @@ def main(argv: list[str] | None = None) -> int:
         return 1 if failed else 0
 
     for r in reports:
-        bad = bool(r["parity_fma_hits"] or r["mlaser_fma_hits"])
+        bad = bool(r["parity_fma_hits"] or r["rslaser_fma_hits"])
         status = "FAIL" if bad else "OK"
         mods = ", ".join(f"{k}:{v}" for k, v in r["parity_modules"].items()) or "none"
         print(
             f"[{status}] {r['path']} ({r['tool']}) "
             f"named_syms={r['named_symbols']} parity_syms={r['parity_symbols']} ({mods}) "
-            f"mlaser_syms={r['mlaser_symbols']} "
-            f"parity_fma={len(r['parity_fma_hits'])} mlaser_fma={len(r['mlaser_fma_hits'])}"
+            f"rslaser_syms={r['rslaser_symbols']} "
+            f"parity_fma={len(r['parity_fma_hits'])} rslaser_fma={len(r['rslaser_fma_hits'])}"
         )
         if r["stripped"]:
             print("  note: binary has no symbol table (stripped); run on unstripped build for per-function coverage")
         elif r["parity_symbols"] == 0:
-            print("  note: 0 mlaser_parity_ports symbols retained in this binary (DCE/LTO or crate not linked here)")
+            print("  note: 0 rslaser_parity_ports symbols retained in this binary (DCE/LTO or crate not linked here)")
         if r["other_fma_instructions"] > 0:
             crates = ", ".join(f"{k}:{v}" for k, v in r["other_fma_crates"].items())
             print(
                 f"  info: {r['other_fma_instructions']} FMA insn(s) in {r['other_fma_functions']} "
-                f"non-mlaser runtime-dispatched function(s) ({crates})"
+                f"non-rslaser runtime-dispatched function(s) ({crates})"
             )
         for hit in r["parity_fma_hits"][:15]:
             print(f"  PARITY FMA VIOLATION in {hit['symbol']}: {hit['insn']}")
-        for hit in r["mlaser_fma_hits"][:15]:
-            print(f"  MLASER FMA VIOLATION in {hit['symbol']}: {hit['insn']}")
+        for hit in r["rslaser_fma_hits"][:15]:
+            print(f"  RSLASER FMA VIOLATION in {hit['symbol']}: {hit['insn']}")
 
     if args.require_symbols and total_parity_syms == 0:
         print(
-            "check_no_fma: FAILED — --require-symbols set but 0 mlaser_parity_ports symbols were inspected",
+            "check_no_fma: FAILED — --require-symbols set but 0 rslaser_parity_ports symbols were inspected",
             file=sys.stderr,
         )
         return 1
-    if total_parity_hits > 0 or total_mlaser_hits > 0:
-        print("check_no_fma: FAILED — hardware FMA instructions detected in mlaser code", file=sys.stderr)
+    if total_parity_hits > 0 or total_rslaser_hits > 0:
+        print("check_no_fma: FAILED — hardware FMA instructions detected in rslaser code", file=sys.stderr)
         return 1
 
     print(
         f"check_no_fma: PASSED (0 FMA in {total_parity_syms} parity symbol(s) "
-        f"and {sum(r['mlaser_symbols'] for r in reports)} mlaser symbol(s))"
+        f"and {sum(r['rslaser_symbols'] for r in reports)} rslaser symbol(s))"
     )
     return 0
 

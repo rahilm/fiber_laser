@@ -1,6 +1,6 @@
-# The mlaser window: workspaces, command palette, user modes, themes
+# The rslaser window: workspaces, command palette, user modes, themes
 
-mlaser opens with a menu bar and a rail of task workspaces. The original's ribbon is still there
+rslaser opens with a menu bar and a rail of task workspaces. The original's ribbon is still there
 for anyone who prefers it (see [Classic ribbon](#4-classic-ribbon)).
 
 ```
@@ -28,8 +28,8 @@ progress line.
 
 The **menu bar** holds every command once: **File**, **Edit**, **View**, **Draw**, **Process**,
 **Workspace**, **Machine**, **Tools**, **Window** and **Help**; a plugin's commands appear in it
-too. It follows the platform: on macOS it is the global menu bar, and *About mlaser*,
-*Settings…* (⌘,), *Plugins…* and *Quit* are in the **mlaser** menu; on Windows *Options…* is at
+too. It follows the platform: on macOS it is the global menu bar, and *About rslaser*,
+*Settings…* (⌘,), *Plugins…* and *Quit* are in the **rslaser** menu; on Windows *Options…* is at
 the end of Tools and *Exit* at the end of File; on Linux *Preferences…* is at the end of Edit and
 *Quit* at the end of File. These guides write menu paths as on Windows and Linux, for example
 **Machine › Procedures › Commissioning checklist**.
@@ -47,13 +47,13 @@ The **top bar** below it:
   top bar does not change when an alarm comes. The banner and the run bar at the bottom are
   described in [docs/SAFETY.md](../SAFETY.md).
 * **User mode** — Operator, Engineer or Service ([§5](#5-user-modes)).
-* **Language** — switches immediately. Languages other than English come from your own Mlaser
+* **Language** — switches immediately. Languages other than English come from your own Rslaser
   install (**File › Parameters › Import language files…**).
 
 ### Files
 
-**File › Open** (`Ctrl+O`) reads mlaser projects (`.mlz`) and the original's `.chf`, DXF, SVG
-and G-code. **File › Save** (`Ctrl+S`) saves a new drawing as an `.mlz` project (the drawing
+**File › Open** (`Ctrl+O`) reads rslaser projects (`.rsz`) and the original's `.chf`, DXF, SVG
+and G-code. **File › Save** (`Ctrl+S`) saves a new drawing as an `.rsz` project (the drawing
 plus the technology, the job queue and the nest); a drawing opened from a `.chf` is saved back
 to that `.chf`. **File › Export .chf…** writes the interchange `.chf` for the original program.
 Closing, quitting, **File › New** or opening another drawing with unsaved changes asks *Save* /
@@ -123,10 +123,10 @@ run bar's are 56 px).
 
 **PINs.** In Service mode, **View › User mode › User mode PINs...** sets an optional PIN (4–12 digits) for
 Engineer and for Service. Switching *up* to a protected mode then asks for its PIN; switching
-down never does. With an Engineer PIN mlaser always starts in Operator mode, with only a
+down never does. With an Engineer PIN rslaser always starts in Operator mode, with only a
 Service PIN at most in Engineer mode. Only a salted hash (PBKDF2-SHA256) of each PIN is stored;
 there are no vendor passwords. A forgotten PIN is removed by deleting the `shell.pin.*` lines
-from `config.json` in the mlaser configuration folder.
+from `config.json` in the rslaser configuration folder.
 
 ## 6. Themes
 
@@ -169,7 +169,7 @@ canvas, so it does not cover the drawing. The rulers' numbers are in the theme's
 and the caption font. The safety banners keep their fixed colours in every theme and always
 say their state in words.
 
-With the theme left at **System** (the default when nothing was chosen), mlaser follows the
+With the theme left at **System** (the default when nothing was chosen), rslaser follows the
 operating system's contrast setting: Windows "Contrast themes", macOS "Increase contrast", or a
 GNOME / desktop-portal high-contrast setting switch it to the high-contrast theme, live where
 the platform reports the change. A theme you choose yourself always wins. Links follow the
@@ -222,9 +222,9 @@ The first start shows a **welcome sheet**:
 
 * **Practice on the simulator** — *Connect the simulator* runs the built-in motion-card
   simulator over the real protocol: import, simulate, frame and cut as on the machine.
-* **Your Mlaser parameters and languages** — *Import parameters…* reads `HardPara.xml` and
-  `ManuPara.xml` from the `dat` folder of your original Mlaser install and shows what would
-  change before anything is applied ([Importing your Mlaser setup](importing-mlaser-setup.md));
+* **Your Rslaser parameters and languages** — *Import parameters…* reads `HardPara.xml` and
+  `ManuPara.xml` from the `dat` folder of your original Rslaser install and shows what would
+  change before anything is applied ([Importing your Rslaser setup](importing-rslaser-setup.md));
   *Import languages…* reads its `Lang` folder.
 * **Connect your machine** — set the card's address on the Machine workspace's *Connection*
   page, then *Open the commissioning checklist* ([Machine](machine.md#commissioning-checklist-first-connection)).

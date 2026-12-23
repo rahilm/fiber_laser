@@ -1,6 +1,6 @@
 # Bundled assets: provenance and licences
 
-mlaser is MIT-licensed. This file lists every non-code resource in the package (`mlaser/`)
+rslaser is MIT-licensed. This file lists every non-code resource in the package (`rslaser/`)
 and in the test data (`tests/data/`), where it comes from, and its licence. It also records
 what was removed from earlier snapshots, and why.
 
@@ -15,12 +15,12 @@ own copy of the original at runtime.
 
 | Resource | What | Provenance | Licence |
 |---|---|---|---|
-| `mlaser/ui/resources/icons/tabler/*.svg` (173 files) | UI icons (ribbon, menus, control panel, CAM+/Devices tabs, machine and laser states) | [Tabler Icons](https://github.com/tabler/tabler-icons) 3.24.0, npm `@tabler/icons`, `icons/outline/`, unmodified. Only icons referenced by `mlaser/ui/icons.py` are vendored (a test checks that the set matches). | MIT, © Paweł Kuna; `icons/tabler/LICENSE` |
-| `mlaser/i18n/en.json` | English UI catalogue: 1,858 strings, readable ids, placeholder names, map from the original's keys | Written for mlaser (see §3) | MIT (mlaser) |
-| `mlaser/formats/data/mlaser_params.json` | 1,129 parameter descriptors | Facts recovered from MainApp.exe's descriptor tables (§4) | facts; file is mlaser's (MIT) |
-| `mlaser/ui/resources/layer_colors.json` | 11 RGB layer colours | Values read from MainApp.exe `.rdata` (FUN_004473c0; docs/re/ui.md §3.1). Needed so layers in the user's `.chf` files keep the colours they have in the original. | facts |
-| `mlaser/cad/fontdata/NotoSansSC-Regular-subset.otf` (1,763,304 B, SHA-256 `ca60a451…8dd1f9e`) | bundled CJK-capable text font (Draw → Text, DXF TEXT fallback): Noto Sans SC 2.004, subset to GB 2312 + Latin/Greek/Cyrillic + punctuation by `tools/build_bundled_fonts.py` (downloads https://github.com/notofonts/noto-cjk/raw/Sans2.004/Sans/SubsetOTF/SC/NotoSansSC-Regular.otf, checks its SHA-256 `faa6c9df…5ea9`, subsets deterministically; `--full-cjk` keeps all of U+4E00–9FFF, 5.2 MB; the full upstream SC file is 8.3 MB, Noto Sans CJK SC ~16 MB) | SIL OFL 1.1, no Reserved Font Name, © 2014-2021 Adobe; `fontdata/OFL-NotoSansCJK.txt` |
-| `mlaser/cad/fontdata/NotoSansArabic-Regular-subset.ttf` (112,560 B, SHA-256 `870a5d20…b493d`) | Arabic fallback font for shaping: Noto Sans Arabic 2.013 (release zip SHA-256 `1301acea…54f1`, member `NotoSansArabic/unhinted/ttf/NotoSansArabic-Regular.ttf`), subset by the same script | SIL OFL 1.1; `fontdata/OFL-NotoSansArabic.txt` |
+| `rslaser/ui/resources/icons/tabler/*.svg` (173 files) | UI icons (ribbon, menus, control panel, CAM+/Devices tabs, machine and laser states) | [Tabler Icons](https://github.com/tabler/tabler-icons) 3.24.0, npm `@tabler/icons`, `icons/outline/`, unmodified. Only icons referenced by `rslaser/ui/icons.py` are vendored (a test checks that the set matches). | MIT, © Paweł Kuna; `icons/tabler/LICENSE` |
+| `rslaser/i18n/en.json` | English UI catalogue: 1,858 strings, readable ids, placeholder names, map from the original's keys | Written for rslaser (see §3) | MIT (rslaser) |
+| `rslaser/formats/data/rslaser_params.json` | 1,129 parameter descriptors | Facts recovered from MainApp.exe's descriptor tables (§4) | facts; file is rslaser's (MIT) |
+| `rslaser/ui/resources/layer_colors.json` | 11 RGB layer colours | Values read from MainApp.exe `.rdata` (FUN_004473c0; docs/re/ui.md §3.1). Needed so layers in the user's `.chf` files keep the colours they have in the original. | facts |
+| `rslaser/cad/fontdata/NotoSansSC-Regular-subset.otf` (1,763,304 B, SHA-256 `ca60a451…8dd1f9e`) | bundled CJK-capable text font (Draw → Text, DXF TEXT fallback): Noto Sans SC 2.004, subset to GB 2312 + Latin/Greek/Cyrillic + punctuation by `tools/build_bundled_fonts.py` (downloads https://github.com/notofonts/noto-cjk/raw/Sans2.004/Sans/SubsetOTF/SC/NotoSansSC-Regular.otf, checks its SHA-256 `faa6c9df…5ea9`, subsets deterministically; `--full-cjk` keeps all of U+4E00–9FFF, 5.2 MB; the full upstream SC file is 8.3 MB, Noto Sans CJK SC ~16 MB) | SIL OFL 1.1, no Reserved Font Name, © 2014-2021 Adobe; `fontdata/OFL-NotoSansCJK.txt` |
+| `rslaser/cad/fontdata/NotoSansArabic-Regular-subset.ttf` (112,560 B, SHA-256 `870a5d20…b493d`) | Arabic fallback font for shaping: Noto Sans Arabic 2.013 (release zip SHA-256 `1301acea…54f1`, member `NotoSansArabic/unhinted/ttf/NotoSansArabic-Regular.ttf`), subset by the same script | SIL OFL 1.1; `fontdata/OFL-NotoSansArabic.txt` |
 
 Packaging (not in the Python package, copied into frozen bundles by `packaging/`):
 `packaging/licenses/LGPL-3.0.txt` and `GPL-3.0.txt` are the verbatim FSF licence texts; the
@@ -28,9 +28,9 @@ build generates `LICENSES/THIRD_PARTY_NOTICES.txt` from the installed dist-info 
 is actually in the bundle (`packaging/gen_licenses.py`), plus a Qt/PySide6 notice with the Qt
 version, the source location and how to replace the shared Qt libraries (LGPL-3.0 §4).
 
-Code-level tables of the original's protocol, register and alarm numbers (`mlaser/controller`,
-`mlaser/diag`, ...) are interoperability facts and are documented next to the code. Some modules
-carry short English fallback labels for registers and alarms (e.g. `mlaser/diag/registers.py`
+Code-level tables of the original's protocol, register and alarm numbers (`rslaser/controller`,
+`rslaser/diag`, ...) are interoperability facts and are documented next to the code. Some modules
+carry short English fallback labels for registers and alarms (e.g. `rslaser/diag/registers.py`
 `RO_EN`). These are plain technical names ("Input Status", "FIFO space margin"). They are used
 only when no translator is passed, and the catalogue supplies the UI's text.
 
@@ -38,16 +38,16 @@ only when no translator is passed, and the catalogue supplies the UI's text.
 
 | What | Where it was | Count | Why removed | Replaced by |
 |---|---|---|---|---|
-| Icons and bitmaps extracted from MainApp.exe (RT_PNG ribbon strips 346..452, RT_BITMAP control-panel buttons 467..1457 incl. dark-theme variants, dashboard tiles 458..506, edge-seek/verticality diagrams, gauges) | `mlaser/ui/resources/icons/{strips,buttons,misc}` | 478 files (15 + 348 + 115), ~5.5 MB | vendor artwork, not redistributable; raster images were also blurry at 150 % scaling | Tabler SVG icons through a palette-aware SVG icon engine (`mlaser/ui/icons.py`); commands without a fitting icon are text-only buttons |
-| The original's language files `lang.txt` (zh + en) and `Russian/German/Spanish/Portuguese/French/Italian/Polish/Vietnamese/Turkdili.txt` | `mlaser/ui/resources/lang` | 10 files | vendor-authored text and translations | our own English catalogue + the runtime importer (§3) |
-| `params.json`: parameter registry scraped from MainApp.exe string literals (name, label key, guessed section, neighbouring literals as "hints") | `mlaser/ui/resources/params.json` | 1 file, 862 entries | inaccurate (sections such as `%.3f`, hints such as `语言包`), a subset of the descriptor tables | `mlaser.ui.params.registry()` now derives from `mlaser_params.json` |
-| Vendor label text in the descriptor file: `label_en`, `label_zh` per descriptor and `en`/`zh` per enum option | `mlaser/formats/data/mlaser_params.json` | 1,129 × 2 labels + option labels | vendor-authored wording | labels resolved at run time from `en.json` (English) and imported translations (Chinese); `ParamDef.label_en`/`label_zh` keep working |
+| Icons and bitmaps extracted from MainApp.exe (RT_PNG ribbon strips 346..452, RT_BITMAP control-panel buttons 467..1457 incl. dark-theme variants, dashboard tiles 458..506, edge-seek/verticality diagrams, gauges) | `rslaser/ui/resources/icons/{strips,buttons,misc}` | 478 files (15 + 348 + 115), ~5.5 MB | vendor artwork, not redistributable; raster images were also blurry at 150 % scaling | Tabler SVG icons through a palette-aware SVG icon engine (`rslaser/ui/icons.py`); commands without a fitting icon are text-only buttons |
+| The original's language files `lang.txt` (zh + en) and `Russian/German/Spanish/Portuguese/French/Italian/Polish/Vietnamese/Turkdili.txt` | `rslaser/ui/resources/lang` | 10 files | vendor-authored text and translations | our own English catalogue + the runtime importer (§3) |
+| `params.json`: parameter registry scraped from MainApp.exe string literals (name, label key, guessed section, neighbouring literals as "hints") | `rslaser/ui/resources/params.json` | 1 file, 862 entries | inaccurate (sections such as `%.3f`, hints such as `语言包`), a subset of the descriptor tables | `rslaser.ui.params.registry()` now derives from `rslaser_params.json` |
+| Vendor label text in the descriptor file: `label_en`, `label_zh` per descriptor and `en`/`zh` per enum option | `rslaser/formats/data/rslaser_params.json` | 1,129 × 2 labels + option labels | vendor-authored wording | labels resolved at run time from `en.json` (English) and imported translations (Chinese); `ParamDef.label_en`/`label_zh` keep working |
 | Copies of the original's `lang.txt`, `French.txt`, `lang.ini` used as test data (the synthetic replacement first lived at the same path) | `tests/data/Lang` | 3 files | as above | a small synthetic fixture in the same file format, written for the tests, now in `tests/data/lang_fixture` |
-| The original's autosave drawings `File/autosave.chf` (v9, one 839-element scan graph) and `File/Temp/tempGraph.chf` (v5, one circle) | `tests/data/autosave.chf`, `tests/data/tempGraph.chf` | 2 files, 658 KB | came with the vendor's archive | `tests/data/chf/sample_v9.chf`, `sample_v5.chf`, written by `tools/make_test_chf.py` from mlaser's model |
+| The original's autosave drawings `File/autosave.chf` (v9, one 839-element scan graph) and `File/Temp/tempGraph.chf` (v5, one circle) | `tests/data/autosave.chf`, `tests/data/tempGraph.chf` | 2 files, 658 KB | came with the vendor's archive | `tests/data/chf/sample_v9.chf`, `sample_v5.chf`, written by `tools/make_test_chf.py` from rslaser's model |
 | Byte-identical copies of the original's state files: `File/AutosaveParam1/2.ini`, `File/ManuContour.dat`, `File/PithCompensate.pcf`, `File/softPara.ini`, `File/Temp/{AutosaveParam1,AutosaveParam2,ManuContour,tempIsBreak}.*`, `JumpAddTime.txt`, `LanFormatEStr.txt`, `Help/calib.csv` | `tests/data/` (root, `Temp/`, `Help/`) | 13 files | came with the vendor's archive (small numeric state, but copies all the same) | hand-written files in the same formats in `tests/data/appdir/` (install-folder layout) |
 
 The tests that check the original's own files byte for byte still exist; they read them from a
-local copy of the install (`MLASER_VENDOR_SAMPLES`, docs/dev/TESTING.md) and skip without it.
+local copy of the install (`RSLASER_VENDOR_SAMPLES`, docs/dev/TESTING.md) and skip without it.
 
 **Git history.** These files were part of the first commit (`87a0fad Baseline: import the
 current rebuild tree`); the test-data copies stayed until they were replaced. Removing them from
@@ -57,11 +57,11 @@ exists in the current tree, so the rewrite removes nothing that is still used):
 
 ```
 git filter-repo --invert-paths \
-  --path mlaser/ui/resources/icons/buttons \
-  --path mlaser/ui/resources/icons/strips \
-  --path mlaser/ui/resources/icons/misc \
-  --path mlaser/ui/resources/lang \
-  --path mlaser/ui/resources/params.json \
+  --path rslaser/ui/resources/icons/buttons \
+  --path rslaser/ui/resources/icons/strips \
+  --path rslaser/ui/resources/icons/misc \
+  --path rslaser/ui/resources/lang \
+  --path rslaser/ui/resources/params.json \
   --path tests/data/Lang \
   --path tests/data/autosave.chf \
   --path tests/data/tempGraph.chf \
@@ -76,10 +76,10 @@ git filter-repo --invert-paths \
   --path tests/data/Temp
 ```
 
-(`mlaser/ui/resources/icons/tabler` and `tests/data/lang_fixture` must stay: do not pass the
+(`rslaser/ui/resources/icons/tabler` and `tests/data/lang_fixture` must stay: do not pass the
 parent `icons` directory.)
 
-**Label text in earlier versions of `mlaser/formats/data/mlaser_params.json`.** The baseline
+**Label text in earlier versions of `rslaser/formats/data/rslaser_params.json`.** The baseline
 version of that file (blob `c6d04277`, commit `87a0fad`) still contains the vendor's label
 wording; since `62e608f` it is stripped (blob `6504c66c`, the current one). It cannot be removed
 with a path filter, because the file itself must stay; strip it with a blob callback instead.
@@ -106,12 +106,12 @@ if isinstance(d, list) and d and isinstance(d[0], dict) and "label_en" in d[0] a
     blob.data = (json.dumps(d, indent=1, ensure_ascii=False) + "\n").encode("utf-8")
 ```
 
-No other JSON file in the history has these fields (the old `mlaser/ui/resources/params.json`,
+No other JSON file in the history has these fields (the old `rslaser/ui/resources/params.json`,
 with its vendor string "hints", goes with the path list).
 
 ## 3. UI text (i18n)
 
-* **English** (`mlaser/i18n/en.json`) is mlaser's own catalogue. To build it, a script listed
+* **English** (`rslaser/i18n/en.json`) is rslaser's own catalogue. To build it, a script listed
   every key the code uses (`tools/i18n_keys.py`: string literals, module-level key tables, and
   the label keys of the descriptor file). Where the original's English column was a plain UI
   label ("Save as", "Cut Speed"), it served as a starting point. The text was then normalised
@@ -131,9 +131,9 @@ with its vendor string "hints", goes with the path list).
   `param.cut_basic.cut_speed` and `alarm.bus_fault`. The `legacy` table maps every original key
   (`mf15`, `pd125`, ...) to an id, so existing `tr("mf15")` call sites keep working. The format
   is plain JSON. A Qt Linguist `.ts` export can be generated from it when translators need one.
-* **Other languages** are not shipped. `mlaser.i18n.importer` reads the `Lang` folder of the
-  user's own Mlaser install, or one of its `.txt` files. It copies the texts into the user's
-  data folder (`~/.mlaser/lang/<code>.json`), keyed by the original's keys. The translator
+* **Other languages** are not shipped. `rslaser.i18n.importer` reads the `Lang` folder of the
+  user's own Rslaser install, or one of its `.txt` files. It copies the texts into the user's
+  data folder (`~/.rslaser/lang/<code>.json`), keyed by the original's keys. The translator
   joins them to our ids through the `legacy` table. Imported printf-style texts are formatted
   with the same call as our named placeholders. Usage is in the README ("Languages").
   `--lang-dir` reads an install in place without copying.
@@ -145,7 +145,7 @@ with its vendor string "hints", goes with the path list).
 
 | File | Kept (facts) | Removed / replaced |
 |---|---|---|
-| `mlaser_params.json` | file, table, index, category, XML key, label **key**, type, default, unit, min/max, condition, flag, struct offset, enum option **keys** (the `SP.Lang` options are language names, used as-is) | English/Chinese label text (§2) |
+| `rslaser_params.json` | file, table, index, category, XML key, label **key**, type, default, unit, min/max, condition, flag, struct offset, enum option **keys** (the `SP.Lang` options are language names, used as-is) | English/Chinese label text (§2) |
 | `layer_colors.json` | 11 colour values | — |
 | `params.json` (ui) | — | whole file (superseded, §2) |
 
@@ -158,14 +158,14 @@ expression.
 
 | Files | Provenance | Note |
 |---|---|---|
-| `chf/sample_v9.chf`, `chf/sample_v5.chf` | written by `tools/make_test_chf.py` (deterministic, from mlaser's model through `save_chf`; the text graph uses the bundled Noto font) | replace the original's autosave drawings; `--check` verifies them, and the golden `.chf` sample cases are built on them |
-| `appdir/` (`File/*.ini`, `File/ManuContour.dat`, `File/PithCompensate.pcf`, `File/softPara.ini`, `File/Temp/*`, `JumpAddTime.txt`, `LanFormatEStr.txt`, `Help/calib.csv`) | written by hand for mlaser's tests in the original's formats (docs/re/formats.md), with our own values; same layout as the install folder | replace the copies of the original's state files |
-| `lang_fixture/lang.txt`, `French.txt`, `lang.ini` | written for mlaser's tests in the original's format | synthetic (two short technical entries, `mf6` Start and `ROREgName_5` Input Status, read like the original's) |
-| `project/v0_sample.mlz` | an mlaser project written by mlaser (format 0) | own |
-| `dxf/*.dxf` | generated with ezdxf by the parity harness's `compare/make_samples.py` (outside this repository); differ from a fresh run only in timestamps and GUIDs | own; not from the Mlaser download (no byte match with its `dxfTemplate.dxf`) |
+| `chf/sample_v9.chf`, `chf/sample_v5.chf` | written by `tools/make_test_chf.py` (deterministic, from rslaser's model through `save_chf`; the text graph uses the bundled Noto font) | replace the original's autosave drawings; `--check` verifies them, and the golden `.chf` sample cases are built on them |
+| `appdir/` (`File/*.ini`, `File/ManuContour.dat`, `File/PithCompensate.pcf`, `File/softPara.ini`, `File/Temp/*`, `JumpAddTime.txt`, `LanFormatEStr.txt`, `Help/calib.csv`) | written by hand for rslaser's tests in the original's formats (docs/re/formats.md), with our own values; same layout as the install folder | replace the copies of the original's state files |
+| `lang_fixture/lang.txt`, `French.txt`, `lang.ini` | written for rslaser's tests in the original's format | synthetic (two short technical entries, `mf6` Start and `ROREgName_5` Input Status, read like the original's) |
+| `project/v0_sample.rsz` | an rslaser project written by rslaser (format 0) | own |
+| `dxf/*.dxf` | generated with ezdxf by the parity harness's `compare/make_samples.py` (outside this repository); differ from a fresh run only in timestamps and GUIDs | own; not from the Rslaser download (no byte match with its `dxfTemplate.dxf`) |
 
 The original's own files are read only from a local copy of the install
-(`MLASER_VENDOR_SAMPLES`, `tests/vendor_samples.py`). A few tests quote single short lines of the
+(`RSLASER_VENDOR_SAMPLES`, `tests/vendor_samples.py`). A few tests quote single short lines of the
 original's logs and reports as inline strings (`tests/test_controller.py` frame bytes,
 `tests/test_report_records.py` one record per report format, calibration numbers in
 `tests/test_devices_follower.py` / `test_settings_import.py`): facts needed to parse those
@@ -202,7 +202,7 @@ from the installed dist-info metadata and licence files, and the upstream reposi
 | **ruckig** (extra `ruckig`) | 0.19.4 | MIT (Community edition) | optional modern planner profile `modern-ruckig` | dist-info `licenses/LICENSE` (© 2021 Lars Berscheid). Only offline Community features are used (no intermediate waypoints / cloud API, which are Pro); a test checks it |
 | hidapi, pyserial (extra `devices`) | 0.15.0, 3.5 | BSD (hidapi dual BSD/GPL-3: used under BSD) | pendant, serial links | METADATA |
 | platformdirs | 4.13 | MIT | the configuration, data and log folders (required at start) | METADATA |
-| `mlaser._native` (optional C extension in the main package, `mlaser/_native/_emitter.c`) | (package version) | MIT (this project) | C emitter kernel, the default when it builds and passes its self-check (docs/dev/NATIVE_KERNEL.md) | own code; calls CPython's `math.hypot` at run time, copies nothing |
+| `rslaser._native` (optional C extension in the main package, `rslaser/_native/_emitter.c`) | (package version) | MIT (this project) | C emitter kernel, the default when it builds and passes its self-check (docs/dev/NATIVE_KERNEL.md) | own code; calls CPython's `math.hypot` at run time, copies nothing |
 | hypothesis (dev only) | 6.170 | MPL-2.0 | property tests, not distributed | METADATA |
 | PyInstaller (build tool only) | 6.22 | GPL-2.0-or-later with the bootloader exception | frozen builds | the exception allows distributing the frozen app under any licence; PyInstaller itself is not shipped as a library |
 

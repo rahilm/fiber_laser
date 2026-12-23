@@ -9,9 +9,9 @@
 **Tags:** **O** observed, **I** inferred, **U** unknown.
 
 **Code**
-- `mlaser/io/`: `dxf_import.py`, `svg_import.py`, `gcode.py`, `geom.py`.
-- `mlaser/cam/`: `items.py`, `geometry.py`, `leads.py`, `kerf.py`, `microjoint.py`, `ordering.py`, `toolpath.py`.
-- Phase 2 (agent C): `flycut.py` (§11), `commonedge.py` (§12), `corners.py` (§13), `array.py` (§14), `cleanup.py` (§15); UI in `mlaser/ui/ext_cam.py`; contour smoother in `mlaser/motion/smooth.py` (motion.md §9).
+- `rslaser/io/`: `dxf_import.py`, `svg_import.py`, `gcode.py`, `geom.py`.
+- `rslaser/cam/`: `items.py`, `geometry.py`, `leads.py`, `kerf.py`, `microjoint.py`, `ordering.py`, `toolpath.py`.
+- Phase 2 (agent C): `flycut.py` (§11), `commonedge.py` (§12), `corners.py` (§13), `array.py` (§14), `cleanup.py` (§15); UI in `rslaser/ui/ext_cam.py`; contour smoother in `rslaser/motion/smooth.py` (motion.md §9).
 
 **Intentionally omitted:** licensing, dongle and HID checks, activation, and the cloud phone-home (none of it is in the CAM path).
 
@@ -178,7 +178,7 @@ placement=(20, 0), text_outlines=True)` follows both stages with ezdxf for the p
   and the pen advances by the unhinted advance width (GDI: hinted gmCellIncX), so coordinates
   differ slightly (parity D-16). The family is 宋体 if installed, else WenQuanYi Micro Hei (what
   the parity Wine prefix substitutes). Without a TrueType file the Qt outline flattened to lines
-  is used (`mlaser.cad.text`). The texts are also listed in `doc.extra['texts']`, POINTs in
+  is used (`rslaser.cad.text`). The texts are also listed in `doc.extra['texts']`, POINTs in
   `doc.extra['points']`.
 - `placement=None` keeps the DXF coordinates; `group='nest'` groups holes with their outer contour
   (rebuild extension).
@@ -683,7 +683,7 @@ Marker, Rapid(prev -> lead-in start), [LayerChange], Follow(True), Pierce, Laser
 At a cooling point the sequence is: `LaserOff, Delay(cool_delay), Follow(False), Follow(True), Pierce(0), LaserOn`, then cutting continues. Contour order is inner before outer, using `CamParams.sort_mode`.
 
 The protocol layer turns this stream into ManuItems:
-1. Sample cut runs with `mlaser.motion.interp` (planner + 1 ms sampling).
+1. Sample cut runs with `rslaser.motion.interp` (planner + 1 ms sampling).
 2. Convert to pulses, carrying the rounding remainder.
 3. Set duty 0 on spans with `laser=False`.
 4. Expand Pierce, Follow and Laser items into the system-command classes listed above.
@@ -704,7 +704,7 @@ Tags: **O** observed (address), **I** inferred, **U** unknown. CADModule address
 | 0x34f3 (dialog FUN_004310c0(0)) | 4 scan engraving (`mf112_5`) | engraving dialog | 0x100a9d80 |
 | 0x34f4 (dialog FUN_004310c0(2)) | 5 (G-code scan engraving, I) | | 0x100a6580 |
 
-- Arguments (MainApp 0x00480520, GraphParam struct offsets; names from `mlaser_params.json`):
+- Arguments (MainApp 0x00480520, GraphParam struct offsets; names from `rslaser_params.json`):
 
 | Arg | Offset | Param | Key | Default |
 |---|---|---|---|---|
@@ -947,7 +947,7 @@ No lang key, command or code for a circular/polar array or a "fill the sheet" ar
 version (searched lang.txt, MainApp and CADModule strings). They are provided as conveniences:
 `circular_array(parts, count, center, total_angle_deg=360, rotate_items=True)` and
 `fill_sheet_array(parts, sheet_rect, gap, margin)` (spacing-mode rectangular array sized to the sheet).
-Real nesting is in `mlaser.nest`.
+Real nesting is in `rslaser.nest`.
 
 ### Fill circle / linear fill (O, details I)
 
@@ -1084,7 +1084,7 @@ U spline smoother), `cleanup_contours` / `cleanup_document` (the `0x10061c90` or
 - ManuItem fields +0x0c / +0x10, and the follower opcode payloads.
 - Whether the UI kerf value is a full or half width.
 
-## 16. UI (`mlaser/ui/ext_cam.py`)
+## 16. UI (`rslaser/ui/ext_cam.py`)
 
 `register(window)` rewires these existing ribbon commands: `tool.array`, `tool.scan_cut`/`scan_circle`/`scan_line`,
 `tool.share_edge`/`_c`, `tool.optimize`, `opt.dedup`/`join`/`smooth`, `geom.smooth`, `craft.chamfer*`, `craft.unload`,

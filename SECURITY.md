@@ -1,6 +1,6 @@
 # Security and machine-safety policy
 
-mlaser drives a multi-kilowatt fiber laser and a moving gantry. A software fault can hurt
+rslaser drives a multi-kilowatt fiber laser and a moving gantry. A software fault can hurt
 people, not only data. This policy covers **two kinds of report**, and both are handled the
 same way: privately, first.
 
@@ -39,15 +39,15 @@ Also report findings in the simulator alone: most of the safety tests run agains
 simulator gap can hide a real-machine hazard.
 
 If you have an **immediate hazard on a machine**, make it safe first (e-stop, laser key off,
-power off) and do not rely on software to protect people. mlaser is not a certified machine
+power off) and do not rely on software to protect people. rslaser is not a certified machine
 controller (README, "Safety warning").
 
 ## What counts as a security issue
 
 * code execution, file writes outside the user's data directories, or resource exhaustion
-  (memory, CPU, file descriptors) from an opened file (`.mlz`, `.chf`, `.dxf`, `.svg`, G-code,
+  (memory, CPU, file descriptors) from an opened file (`.rsz`, `.chf`, `.dxf`, `.svg`, G-code,
   parameter / language imports);
-* the LAN monitor (`mlaser/web`): authentication bypass, token leaks, injection, denial of
+* the LAN monitor (`rslaser/web`): authentication bypass, token leaks, injection, denial of
   service of the controlling process;
 * anything that lets a network peer or a file change the machine configuration or the safety
   settings.
@@ -66,13 +66,13 @@ a plugin of this repository (`plugins/`) here.
 
 ## What to include
 
-* the mlaser version and commit (the About dialog, the first line of `mlaser.log`), the OS and
+* the rslaser version and commit (the About dialog, the first line of `rslaser.log`), the OS and
   Python;
 * simulator or real machine (card, laser source, follower), and the command line;
 * steps to reproduce, a minimal file or a script (attach it to the private report);
 * what happened, what you expected, and a **diagnostic bundle**: **Help › Save diagnostic
   bundle…** (also in the log viewer and the fault and crash-recovery dialogs) or
-  `mlaser-cli diag-bundle out.zip`. It is a zip on your computer, never uploaded: versions, the
+  `rslaser-cli diag-bundle out.zip`. It is a zip on your computer, never uploaded: versions, the
   settings with tokens, passwords, notification credentials, e-mail addresses and home-folder
   paths removed, the machine parameters, the safety transitions and halts, the last card messages,
   the alarm history and the logs (newest first, size-limited). The drawing is included only when
@@ -84,7 +84,7 @@ a plugin of this repository (`plugins/`) here.
 The **update check** is off by default and never switched on automatically (Help › Check for
 updates asks once; Settings › Network & API › Updates also asks at start). It makes one HTTPS `GET` of
 `https://api.github.com/repos/rahilm/fiber_laser/releases?per_page=20` with `User-Agent:
-mlaser-update-check`, `Accept: application/vnd.github+json` and `Accept-Encoding: identity`: no
+rslaser-update-check`, `Accept: application/vnd.github+json` and `Accept-Encoding: identity`: no
 version, no identifier, no cookie or token; it never downloads or installs anything
 ([docs/user/settings.md](docs/user/settings.md), "Update check: exactly what is sent").
 
@@ -99,7 +99,7 @@ version, no identifier, no cookie or token; it never downloads or installs anyth
 
 ## Supported versions
 
-mlaser is pre-release software (0.1.0 release candidates). Only the latest release and the
+rslaser is pre-release software (0.1.0 release candidates). Only the latest release and the
 `main` branch receive fixes; there are no backports to older release candidates.
 
 | Version | Supported |

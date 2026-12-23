@@ -1,6 +1,6 @@
 # Raster engraving tool (Bitmap/Bitmap.exe = next_cut.dll)
 
-Rebuild package: `mlaser/engrave/` (`image_ops.py`, `raster.py`); the dialog is `mlaser/ui/engrave_dialog.py`.
+Rebuild package: `rslaser/engrave/` (`image_ops.py`, `raster.py`); the dialog is `rslaser/ui/engrave_dialog.py`.
 Original: `$ORIG/Bitmap/Bitmap.exe` (.NET apphost) + `next_cut.dll` (.NET 8 WinForms, OpenCvSharp
 4.11, Costura/Fody), form title "PicConvert(1.06)", G-code header "(BitmapRaster)".
 
@@ -180,7 +180,7 @@ U here. Rebuild: `write_status_ini(dir, 0|1)`, `read_status_ini(dir)`, `generate
 ## 7. Rebuild API
 
 ```python
-from mlaser.engrave import RasterParams, process_image, generate_gcode, generate_to_dir
+from rslaser.engrave import RasterParams, process_image, generate_gcode, generate_to_dir
 p = RasterParams(mode="dither", width_mm=60, rho=6, power=20)   # height from aspect
 text = generate_gcode(gray_or_rgb_array, p)
 generate_to_dir("/path/Bitmap", img, p)   # newGcode.nc + status.ini = 1
@@ -188,7 +188,7 @@ generate_to_dir("/path/Bitmap", img, p)   # newGcode.nc + status.ini = 1
 
 `BitmapDialog(tr=None, parent=None, out_dir=None)`: `set_image(array)`, `params`,
 `set_mode()`, `generate()` -> writes `out_dir/newGcode.nc` (temp dir if no `out_dir`), sets
-`gcode_path`, `accept()`. Messages go to a status label (no modal boxes). `mlaser.io.gcode.parse_gcode`
+`gcode_path`, `accept()`. Messages go to a status label (no modal boxes). `rslaser.io.gcode.parse_gcode`
 reads the output: `M4` turns the laser on, `S` words are ignored, each `G1` run becomes one
 2-point open contour/part.
 

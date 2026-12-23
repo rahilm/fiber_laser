@@ -1,40 +1,40 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/mlaser-model",
-    "crates/mlaser-geom",
-    "crates/mlaser-modbus-codecs",
-    "crates/mlaser-protocol",
-    "crates/mlaser-toolpath",
-    "crates/mlaser-hal",
-    "crates/mlaser-i18n",
-    "crates/mlaser-parity-ports",
-    "crates/mlaser-formats-cad",
-    "crates/mlaser-cam-nc",
-    "crates/mlaser-nest",
-    "crates/mlaser-io",
-    "crates/mlaser-ops",
-    "crates/mlaser-machine",
-    "crates/mlaser-supervisor",
-    "crates/mlaser-devices",
-    "crates/mlaser-driver-fscut",
-    "crates/mlaser-driver-grblhal",
-    "crates/mlaser-controller",
-    "crates/mlaser-web-api",
-    "crates/mlaser-notify",
-    "crates/mlaser-diag-report",
-    "crates/mlaser-services",
-    "crates/mlaser-canvas",
-    "crates/mlaser-ui",
-    "crates/mlaser-cli",
-    "crates/mlaser-cardsim",
-    "crates/mlaser-parity",
+    "crates/rslaser-model",
+    "crates/rslaser-geom",
+    "crates/rslaser-modbus-codecs",
+    "crates/rslaser-protocol",
+    "crates/rslaser-toolpath",
+    "crates/rslaser-hal",
+    "crates/rslaser-i18n",
+    "crates/rslaser-parity-ports",
+    "crates/rslaser-formats-cad",
+    "crates/rslaser-cam-nc",
+    "crates/rslaser-nest",
+    "crates/rslaser-io",
+    "crates/rslaser-ops",
+    "crates/rslaser-machine",
+    "crates/rslaser-supervisor",
+    "crates/rslaser-devices",
+    "crates/rslaser-driver-fscut",
+    "crates/rslaser-driver-grblhal",
+    "crates/rslaser-controller",
+    "crates/rslaser-web-api",
+    "crates/rslaser-notify",
+    "crates/rslaser-diag-report",
+    "crates/rslaser-services",
+    "crates/rslaser-canvas",
+    "crates/rslaser-ui",
+    "crates/rslaser-cli",
+    "crates/rslaser-cardsim",
+    "crates/rslaser-parity",
 ]
 exclude = [
-    "sdk/mlplugin-packer",
-    "sdk/mlaser-plugin-template",
-    "plugins/mlaser-onshape",
-    "plugins/mlaser-gamepad",
+    "sdk/rsplugin-packer",
+    "sdk/rslaser-plugin-template",
+    "plugins/rslaser-onshape",
+    "plugins/rslaser-gamepad",
 ]
 
 [workspace.package]
@@ -52,30 +52,28 @@ strip = "symbols"
 
 [workspace.dependencies]
 # Internal workspace crates (strictly layered downward-only DAG)
-mlaser-model = { version = "0.1.0", path = "crates/mlaser-model" }
-mlaser-geom = { version = "0.1.0", path = "crates/mlaser-geom" }
-mlaser-modbus-codecs = { version = "0.1.0", path = "crates/mlaser-modbus-codecs" }
-mlaser-protocol = { version = "0.1.0", path = "crates/mlaser-protocol" }
-mlaser-toolpath = { version = "0.1.0", path = "crates/mlaser-toolpath" }
-mlaser-hal = { version = "0.1.0", path = "crates/mlaser-hal" }
-mlaser-i18n = { version = "0.1.0", path = "crates/mlaser-i18n" }
-mlaser-parity-ports = { version = "0.1.0", path = "crates/mlaser-parity-ports" }
-mlaser-formats-cad = { version = "0.1.0", path = "crates/mlaser-formats-cad" }
-mlaser-cam-nc = { version = "0.1.0", path = "crates/mlaser-cam-nc" }
-mlaser-nest = { version = "0.1.0", path = "crates/mlaser-nest" }
-mlaser-io = { version = "0.1.0", path = "crates/mlaser-io" }
-mlaser-ops = { version = "0.1.0", path = "crates/mlaser-ops" }
-mlaser-machine = { version = "0.1.0", path = "crates/mlaser-machine" }
-mlaser-supervisor = { version = "0.1.0", path = "crates/mlaser-supervisor" }
-mlaser-devices = { version = "0.1.0", path = "crates/mlaser-devices" }
-mlaser-driver-fscut = { version = "0.1.0", path = "crates/mlaser-driver-fscut" }
-mlaser-driver-grblhal = { version = "0.1.0", path = "crates/mlaser-driver-grblhal" }
-mlaser-controller = { version = "0.1.0", path = "crates/mlaser-controller" }
-mlaser-web-api = { version = "0.1.0", path = "crates/mlaser-web-api" }
-mlaser-notify = { version = "0.1.0", path = "crates/mlaser-notify" }
-mlaser-diag-report = { version = "0.1.0", path = "crates/mlaser-diag-report" }
-mlaser-services = { version = "0.1.0", path = "crates/mlaser-services" }
-mlaser-canvas = { version = "0.1.0", path = "crates/mlaser-canvas" }
+rslaser-model = { version = "0.1.0", path = "crates/rslaser-model" }
+rslaser-geom = { version = "0.1.0", path = "crates/rslaser-geom" }
+rslaser-modbus-codecs = { version = "0.1.0", path = "crates/rslaser-modbus-codecs" }
+rslaser-protocol = { version = "0.1.0", path = "crates/rslaser-protocol" }
+rslaser-toolpath = { version = "0.1.0", path = "crates/rslaser-toolpath" }
+rslaser-hal = { version = "0.1.0", path = "crates/rslaser-hal" }
+rslaser-i18n = { version = "0.1.0", path = "crates/rslaser-i18n" }
+rslaser-parity-ports = { version = "0.1.0", path = "crates/rslaser-parity-ports" }
+rslaser-formats-cad = { version = "0.1.0", path = "crates/rslaser-formats-cad" }
+rslaser-cam-nc = { version = "0.1.0", path = "crates/rslaser-cam-nc" }
+rslaser-nest = { version = "0.1.0", path = "crates/rslaser-nest" }
+rslaser-io = { version = "0.1.0", path = "crates/rslaser-io" }
+rslaser-machine = { version = "0.1.0", path = "crates/rslaser-machine" }
+rslaser-supervisor = { version = "0.1.0", path = "crates/rslaser-supervisor" }
+rslaser-devices = { version = "0.1.0", path = "crates/rslaser-devices" }
+rslaser-driver-fscut = { version = "0.1.0", path = "crates/rslaser-driver-fscut" }
+rslaser-driver-grblhal = { version = "0.1.0", path = "crates/rslaser-driver-grblhal" }
+rslaser-controller = { version = "0.1.0", path = "crates/rslaser-controller" }
+rslaser-notify = { version = "0.1.0", path = "crates/rslaser-notify" }
+rslaser-diag-report = { version = "0.1.0", path = "crates/rslaser-diag-report" }
+rslaser-services = { version = "0.1.0", path = "crates/rslaser-services" }
+rslaser-canvas = { version = "0.1.0", path = "crates/rslaser-canvas" }
 
 # Pure-Rust core, math, data & concurrency
 serde = { version = "1.0", features = ["derive", "rc"] }

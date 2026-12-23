@@ -9,7 +9,7 @@ file name) in [protocol.md](../re/protocol.md) and switch the simulator to what 
 
 1. Laser key off and the laser source switched off. No sheet on the table. Head in the middle of
    the table, away from the limits. Emergency stop within reach.
-2. Close the original program and mlaser: the check talks to the card on its own.
+2. Close the original program and rslaser: the check talks to the card on its own.
 3. Start a packet capture of the card traffic on the PC (Wireshark with the capture filter
    `udp port 502`, or `dumpcap -i <interface> -f "udp port 502" -w check.pcapng`; details in
    [parity.md §8.2](../re/parity.md#82-capturing)). Keep the capture with the result. It stays
@@ -38,7 +38,7 @@ default is `accept-twice`, the worst case, until this check is done.
 
 **Procedure.**
 
-1. The preparation above. Power the card, home it (with the original or mlaser), close the
+1. The preparation above. Power the card, home it (with the original or rslaser), close the
    program again.
 2. Rehearse: `uv run python tools/bench_duplicate_frame.py --sim accept-twice` (and `dedupe`,
    `reject`) shows what each answer looks like.
@@ -65,11 +65,11 @@ Exit status 1 (no verdict) means the answers fit no model: for example the secon
 acknowledged and RO[16] dropped by a different amount. Then look at the capture:
 `uv run python tools/compare_capture.py check.pcapng --list` lists the FIFO jobs (the two copies
 are one exchange with a retransmission), `--dump frames.json` writes the decoded stream, and
-`MLASER_CAPTURE_DIR=<folder> uv run pytest tests/test_capture_replay.py` replays the capture
+`RSLASER_CAPTURE_DIR=<folder> uv run pytest tests/test_capture_replay.py` replays the capture
 through the decoder and the documented invariants ([Testing](TESTING.md#replaying-your-own-captures)).
 
 **Afterwards.** Set the verdict as the default of `CardSimulator(duplicate_fifo=...)` in
-`mlaser/controller/simulator.py` and note the result in
+`rslaser/controller/simulator.py` and note the result in
 [protocol.md §15](../re/protocol.md#15-fifo-capacity-underrun-and-streaming-robustness). If the
 card is `accept-twice`, the host has to learn to notice a re-sent frame (for example compare
 RO[16] with the bytes it sent before it re-sends a FIFO frame). That changes the wire traffic and
@@ -84,7 +84,7 @@ while the card reports a program (RO[19] low byte 1). The owner's captures show 
 going to 0 after 103 := 3; what a FIFO clear alone does is not recorded. The simulator assumes
 the clear ends the program.
 
-**Procedure.** The preparation above, then in mlaser a Dry Cut (laser disabled) of a large
+**Procedure.** The preparation above, then in rslaser a Dry Cut (laser disabled) of a large
 rectangle; press **Pause** after a few seconds, wait until the head stopped, press **Resume**.
 
 **Reading the result.** If the job continues, the assumption holds. If Resume is refused with

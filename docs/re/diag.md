@@ -1,6 +1,6 @@
 # Monitoring, diagnostics, reports and auxiliary functions
 
-Phase 3, agent I. Code: `mlaser/diag/`, `mlaser/report/`, UI `mlaser/ui/ext_diag.py`
+Phase 3, agent I. Code: `rslaser/diag/`, `rslaser/report/`, UI `rslaser/ui/ext_diag.py`
 (`register(window)`). Tests: `tests/test_diag_*.py`, `tests/test_report_*.py`.
 
 Tags: **O** observed (address given; MainApp.exe unless another module is named, NC =
@@ -14,8 +14,8 @@ NCModule.dll, CAD = CADModule.dll, report.exe = `Report/report.exe`), **I** infe
 * Handlers from the dynamically initialised message maps (`_DAT_009ce…` blocks around
   MainApp.c line 99130..99640: `{0x111, code, id, id_last, sig, pfn}`; extracted with
   `work/diag/scripts/dynmap.py`).
-* Parameters from the descriptor table (`mlaser/formats/data/mlaser_params.json`, struct
-  offsets), used through `mlaser.diag.paramset.ParamSet` so every dialog shows the original
+* Parameters from the descriptor table (`rslaser/formats/data/rslaser_params.json`, struct
+  offsets), used through `rslaser.diag.paramset.ParamSet` so every dialog shows the original
   parameter names, defaults, ranges and enum options.
 * report.exe was decompiled with the REA CLI (Ghidra 12.1.4); its UTF-8/GBK strings were
   read from .rdata.
@@ -77,7 +77,7 @@ per-axis `ss19` NEG / `ss20` ORG / `ss21` POS. Other controls: ReadOnly `ss9` / 
 `ss10` (password `ss11`, Advanced Mode `ss12`), axis pulse send (`ss13`/`ss14`/`ss8`/`ss15`,
 `newLang400..403`), DA1/DA2/PWM test (`ss16..18` errors), System Reset `ss0`.
 
-Rebuild: `mlaser.diag.registers.read_snapshot` (read-only `MotionController.read_status`,
+Rebuild: `rslaser.diag.registers.read_snapshot` (read-only `MotionController.read_status`,
 `read_regs(1050, 3)`, `read_system_params`, `read_axis_params`), `table_rows`, and
 `ControllerMonitor` (refresh 500 ms; parameter pages on demand). Writes only in Read&Write
 mode: `set_output`, `jog` (`[3, axis, speed, acc, acc·10, distance]`, FUN_10032b80),
@@ -87,7 +87,7 @@ reproduced (vendor password); Read&Write is a checkbox.
 
 ### 2.2 FTC (mf120), auto focus (mf249), extended card (mf620)
 
-Status words and scales are the tables of `mlaser.devices` (docs/re/devices.md): follower
+Status words and scales are the tables of `rslaser.devices` (docs/re/devices.md): follower
 `getReg(7, i)` = card registers 10000..10017 labelled `ZFReadOnly01..18`; AF `getReg(9, i)`
 (card registers 13000.. for AF types 3/5/6, network RTU otherwise; labels `af0..af8`, `af17`,
 `af18`, `af30_*`); EC `getReg(11, i)` (labels `ec0..ec10`). Buttons (O keys): FTC refresh /
@@ -170,10 +170,10 @@ File/ProcessesStatistic.txt (GBK)
 `\r\r\n`; the size separator is `x` (report.txt) or `×` (TotalReport). Untitled jobs are named
 `未命名-1`.
 
-Rebuild: `mlaser.report.records` (`JobRecord`, `parse_line`, `ReportStore`),
-`mlaser.report.recorder.StatsRecorder` fed by `mlaser.diag.jobwatch.JobWatcher` (start =
+Rebuild: `rslaser.report.records` (`JobRecord`, `parse_line`, `ReportStore`),
+`rslaser.report.recorder.StatsRecorder` fed by `rslaser.diag.jobwatch.JobWatcher` (start =
 controller log `"<mode>: …"`, completion = `"done: <mode>…"`, stop/abort otherwise; state
-polling fallback). The estimates come from `mlaser.motion.interp.estimate_time` of the
+polling fallback). The estimates come from `rslaser.motion.interp.estimate_time` of the
 window's CAM toolpath (cut, rapid, dwell → pierce time), the duration from the real run time.
 
 ### 4.2 Work Report [New] / [All] (mf252 / mf253)
@@ -184,7 +184,7 @@ renders the job contours to `Report\<name>.jpg` (GDI+, white background, `CImage
 writes `Report\lang.txt` (`lang==0` Chinese, `lang==1` other) and starts `Report\report.exe`.
 Rebuild: the same files in `<data dir>/Report`, then the PySide6 viewer.
 
-### 4.3 Viewer (report.exe → `mlaser.report.window.ReportWindow`)
+### 4.3 Viewer (report.exe → `rslaser.report.window.ReportWindow`)
 
 report.exe (Qt 5, class `Qlist_test`, decompiled with the REA CLI, O):
 
@@ -206,7 +206,7 @@ report.exe (Qt 5, class `Qlist_test`, decompiled with the REA CLI, O):
 
 Rebuild differences: Count/Bill is visible (it is the only way to reach the billing dialog);
 the cost formula `Σ quantity × unit price` is **I** (five price labels exist, the fifth
-quantity is **U**). Run standalone with `python -m mlaser.report [data dir]`.
+quantity is **U**). Run standalone with `python -m rslaser.report [data dir]`.
 
 ## 5. Auxiliary functions
 
@@ -254,7 +254,7 @@ as relative jog steps, optional return move, interval); `xyCycle = 0` runs until
 
 Ball arm (O): GraphParam `GRP.BallArm*` (pd1100..1106) in FUN_005ee240(0x1f); CAD slot +0xcc
 (CAD FUN_100f2c60 → FUN_100c5bf0) replaces the drawing with a guide line from the origin and
-one arc of n turns; geometry table in `mlaser/diag/ballarm.py` (constants π, 2π, π/2, 3 at
+one arc of n turns; geometry table in `rslaser/diag/ballarm.py` (constants π, 2π, π/2, 3 at
 CAD 0x101212f8/0x1013dc50/0x1013dc58/0x1011da80).
 
 Interferometer (O): panel toggle FUN_004bbc60; SoftParam `SP.Interfere*` (pd455..462,
@@ -293,13 +293,13 @@ chosen prompt type; "Operation OK" resets an item.
 ### 5.8 Help (mf23)
 
 O: FUN_00560e90 shows `res\help.bmp` and `File\help.bmp` (vendor picture). `File\sources.txt`
-(`https://app.gweikecloud.com/mlaser/PC`) is used by the online update check FUN_004e93a0
+(`https://app.gweikecloud.com/rslaser/PC`) is used by the online update check FUN_004e93a0
 (A250708_*) — omitted. Rebuild: offline `HelpWindow` over `docs/*.md` (search, local links
 only) and About.
 
 ## 6. Data directory
 
-`settings["data_dir"]` → `$MLASER_DATA_DIR` → `~/.mlaser` (a temp dir while pytest runs):
+`settings["data_dir"]` → `$RSLASER_DATA_DIR` → `~/.rslaser` (a temp dir while pytest runs):
 `Log/`, `Report/` (report.txt, LogReport.txt, TotalReport.txt, lang.txt, `<name>.jpg`),
 `File/ProcessesStatistic.txt`, `diag_state.json` (counters, ST/LT/SP/GRP/MC/DO parameters of
 these dialogs).

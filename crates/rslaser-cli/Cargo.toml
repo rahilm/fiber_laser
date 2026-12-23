@@ -1,0 +1,29 @@
+[package]
+name = "rslaser-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rslaser-cli"
+path = "src/main.rs"
+
+[dependencies]
+rslaser-model = { workspace = true }
+rslaser-geom = { workspace = true }
+rslaser-parity-ports = { workspace = true }
+rslaser-formats-cad = { workspace = true }
+rslaser-cam-nc = { workspace = true }
+rslaser-nest = { workspace = true }
+rslaser-io = { workspace = true }
+rslaser-diag-report = { workspace = true }
+rslaser-services = { workspace = true }
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+tempfile = { workspace = true }
+serde_json = { workspace = true }

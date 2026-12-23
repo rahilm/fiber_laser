@@ -27,8 +27,8 @@ jobs:
       - name: Run cargo-deny check (core + standalone add-ons)
         run: |
           cargo deny --config "$PWD/deny.toml" check advisories bans licenses sources
-          cargo deny --config "$PWD/deny.toml" --manifest-path plugins/mlaser-onshape/Cargo.toml check advisories bans licenses sources
-          cargo deny --config "$PWD/deny.toml" --manifest-path plugins/mlaser-gamepad/Cargo.toml check advisories bans licenses sources
+          cargo deny --config "$PWD/deny.toml" --manifest-path plugins/rslaser-onshape/Cargo.toml check advisories bans licenses sources
+          cargo deny --config "$PWD/deny.toml" --manifest-path plugins/rslaser-gamepad/Cargo.toml check advisories bans licenses sources
 
   test:
     name: ${{ matrix.name }}
@@ -84,73 +84,24 @@ jobs:
         with:
           workspaces: |
             .
-            sdk/mlplugin-packer
-            plugins/mlaser-onshape
-            plugins/mlaser-gamepad
+            sdk/rsplugin-packer
+            plugins/rslaser-onshape
+            plugins/rslaser-gamepad
           key: ${{ matrix.target }}-v3-addons
 
       - name: Check formatting (core + standalone add-ons)
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: |
           cargo fmt --all -- --check
-          cargo fmt --manifest-path sdk/mlplugin-packer/Cargo.toml -- --check
-          cargo fmt --manifest-path plugins/mlaser-onshape/Cargo.toml -- --check
-          cargo fmt --manifest-path plugins/mlaser-gamepad/Cargo.toml -- --check
+          cargo fmt --manifest-path sdk/rsplugin-packer/Cargo.toml -- --check
+          cargo fmt --manifest-path sdk/rslaser-plugin-template/Cargo.toml -- --check
+          cargo fmt --manifest-path plugins/rslaser-onshape/Cargo.toml -- --check
+          cargo fmt --manifest-path plugins/rslaser-gamepad/Cargo.toml -- --check
 
-      - name: Build, test, and package standalone .mlplugin add-ons
-        shell: bash
+      - name: Build, test, and package standalone .rsplugin add-ons
         env:
           RUSTFLAGS: "-D warnings"
-        run: |
-          set -euo pipefail
-          case "${{ matrix.target }}" in
-            x86_64-unknown-linux-gnu)  PLATFORM="linux-x86_64" ;;
-            aarch64-unknown-linux-gnu) PLATFORM="linux-aarch64" ;;
-            x86_64-pc-windows-msvc)    PLATFORM="windows-x86_64" ;;
-            aarch64-apple-darwin)      PLATFORM="macos-aarch64" ;;
-            *) echo "unknown target ${{ matrix.target }}"; exit 1 ;;
-          esac
-
-          cargo test --manifest-path plugins/mlaser-onshape/Cargo.toml
-          cargo test --manifest-path plugins/mlaser-gamepad/Cargo.toml
-          cargo build --manifest-path plugins/mlaser-onshape/Cargo.toml --target wasm32-unknown-unknown --release
-          cargo build --manifest-path plugins/mlaser-gamepad/Cargo.toml --release --target ${{ matrix.target }}
-          cargo build --manifest-path sdk/mlplugin-packer/Cargo.toml --release
-
-          GAMEPAD_BIN="plugins/mlaser-gamepad/target/${{ matrix.target }}/release/mlaser-gamepad-addon${{ matrix.ext }}"
-          python packaging/check_zero_cpp.py --lockfile plugins/mlaser-gamepad/Cargo.lock "$GAMEPAD_BIN"
-
-          PACKER="sdk/mlplugin-packer/target/release/mlplugin-packer${{ matrix.ext }}"
-          ADDON_REPO="${RUNNER_TEMP}/mlaser-addon-repo"
-          mkdir -p "$ADDON_REPO"
-          cp test-fixtures/files/mlaser-box-maker-0.1.0.mlplugin "$ADDON_REPO/"
-
-          "$PACKER" pack \
-            --manifest plugins/mlaser-onshape/mlaser-plugin.toml \
-            --wasm plugins/mlaser-onshape/target/wasm32-unknown-unknown/release/onshape.wasm \
-            --wit wit/mlaser-plugin.wit \
-            --icon plugins/mlaser-onshape/icon.svg \
-            --output "$ADDON_REPO/mlaser-onshape-0.1.0.mlplugin"
-          "$PACKER" verify "$ADDON_REPO/mlaser-onshape-0.1.0.mlplugin"
-
-          "$PACKER" pack-native \
-            --manifest plugins/mlaser-gamepad/mlaser-plugin.toml \
-            --binary "$GAMEPAD_BIN" \
-            --entry-name "mlaser-gamepad-addon${{ matrix.ext }}" \
-            --platform "$PLATFORM" \
-            --icon plugins/mlaser-gamepad/icon.svg \
-            --output "$ADDON_REPO/mlaser-gamepad-0.1.0-${PLATFORM}.mlplugin"
-          "$PACKER" verify "$ADDON_REPO/mlaser-gamepad-0.1.0-${PLATFORM}.mlplugin"
-
-          "$PACKER" index \
-            "$ADDON_REPO/mlaser-box-maker-0.1.0.mlplugin" \
-            "$ADDON_REPO/mlaser-onshape-0.1.0.mlplugin" \
-            "$ADDON_REPO/mlaser-gamepad-0.1.0-${PLATFORM}.mlplugin" \
-            --output "$ADDON_REPO/mlaser-plugin-index.json" \
-            --sha256sums "$ADDON_REPO/SHA256SUMS" \
-            --name "mlaser CI Add-on Repository" \
-            --license MIT
-          echo "MLASER_PREBUILT_ADDON_REPO=$ADDON_REPO" >> "$GITHUB_ENV"
+        run: python packaging/build_addons.py --target ${{ matrix.target }} --mode ci --github-env
 
       - name: Check workspace and tests (warnings denied)
         env:
@@ -170,16 +121,16 @@ jobs:
         shell: bash
         run: |
           python packaging/check_zero_cpp.py \
-            "target/${{ matrix.target }}/release/mlaser${{ matrix.ext }}" \
-            "target/${{ matrix.target }}/release/mlaser-cli${{ matrix.ext }}" \
-            "target/${{ matrix.target }}/release/mlaser-cardsim${{ matrix.ext }}"
+            "target/${{ matrix.target }}/release/rslaser${{ matrix.ext }}" \
+            "target/${{ matrix.target }}/release/rslaser-cli${{ matrix.ext }}" \
+            "target/${{ matrix.target }}/release/rslaser-cardsim${{ matrix.ext }}"
 
-      - name: No-FMA disassembly audit (mlaser_parity_ports)
+      - name: No-FMA disassembly audit (rslaser_parity_ports)
         shell: bash
         run: |
           python packaging/check_no_fma.py --require-symbols \
-            "target/${{ matrix.target }}/release/mlaser-cli${{ matrix.ext }}" \
-            "target/${{ matrix.target }}/release/mlaser${{ matrix.ext }}"
+            "target/${{ matrix.target }}/release/rslaser-cli${{ matrix.ext }}" \
+            "target/${{ matrix.target }}/release/rslaser${{ matrix.ext }}"
 
   sdk-wasm:
     name: sdk / wasm32 component plugin & packer
@@ -193,29 +144,29 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
-            sdk/mlplugin-packer
-            sdk/mlaser-plugin-template
+            sdk/rsplugin-packer
+            sdk/rslaser-plugin-template
           key: sdk-wasm32
-      - name: Test, build, pack, sign, and verify .mlplugin SDK
+      - name: Test, build, pack, sign, and verify .rsplugin SDK
         shell: bash
         env:
           RUSTFLAGS: "-D warnings"
         run: |
           set -euo pipefail
-          test -f wit/mlaser-plugin.wit
-          cargo test --manifest-path sdk/mlplugin-packer/Cargo.toml
-          cargo test --manifest-path sdk/mlaser-plugin-template/Cargo.toml --lib
-          cargo build --manifest-path sdk/mlaser-plugin-template/Cargo.toml --target wasm32-unknown-unknown --release
-          cargo build --manifest-path sdk/mlplugin-packer/Cargo.toml --release
-          PACKER="sdk/mlplugin-packer/target/release/mlplugin-packer"
+          test -f wit/rslaser-plugin.wit
+          cargo test --manifest-path sdk/rsplugin-packer/Cargo.toml
+          cargo test --manifest-path sdk/rslaser-plugin-template/Cargo.toml --lib
+          cargo build --manifest-path sdk/rslaser-plugin-template/Cargo.toml --target wasm32-unknown-unknown --release
+          cargo build --manifest-path sdk/rsplugin-packer/Cargo.toml --release
+          PACKER="sdk/rsplugin-packer/target/release/rsplugin-packer"
           OUT_DIR="$(mktemp -d)"
           trap 'rm -rf "$OUT_DIR"' EXIT
           "$PACKER" keygen --out-dir "$OUT_DIR" --name ci
           "$PACKER" pack \
-            --manifest sdk/mlaser-plugin-template/mlaser-plugin.toml \
-            --wasm sdk/mlaser-plugin-template/target/wasm32-unknown-unknown/release/box_maker.wasm \
-            --wit wit/mlaser-plugin.wit \
-            --icon sdk/mlaser-plugin-template/icon.svg \
+            --manifest sdk/rslaser-plugin-template/rslaser-plugin.toml \
+            --wasm sdk/rslaser-plugin-template/target/wasm32-unknown-unknown/release/box_maker.wasm \
+            --wit wit/rslaser-plugin.wit \
+            --icon sdk/rslaser-plugin-template/icon.svg \
             --signing-key "$OUT_DIR/ci.key" \
-            --output "$OUT_DIR/mlaser-box-maker-0.1.0.mlplugin"
-          "$PACKER" verify "$OUT_DIR/mlaser-box-maker-0.1.0.mlplugin" --pubkey "$OUT_DIR/ci.pub"
+            --output "$OUT_DIR/rslaser-box-maker-0.1.0.rsplugin"
+          "$PACKER" verify "$OUT_DIR/rslaser-box-maker-0.1.0.rsplugin" --pubkey "$OUT_DIR/ci.pub"

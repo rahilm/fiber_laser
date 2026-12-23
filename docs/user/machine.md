@@ -9,9 +9,9 @@ history.  Its pages are listed on the left; the **Machine** menu has the same co
 
 | Section | What it does | Lowest user mode |
 |---|---|---|
-| Connection | Built-in simulator or a network address (a motion card or the network simulator `mlaser-cardsim`: IP address, port; the card does not say which, so it is shown as "not identified"; the choice starts on the network address once one is stored, and while connected it shows what is connected), Connect / Disconnect, the live status (connection, safety state, address, link, homed) and the network self-test (`mlaser --selftest`), optionally with one status request to the card | Operator |
+| Connection | Built-in simulator or a network address (a motion card or the network simulator `rslaser-cardsim`: IP address, port; the card does not say which, so it is shown as "not identified"; the choice starts on the network address once one is stored, and while connected it shows what is connected), Connect / Disconnect, the live status (connection, safety state, address, link, homed) and the network self-test (`rslaser --selftest`), optionally with one status request to the card | Operator |
 | Homing and jog | Position in mm, Home X/Y, X, Y, X/Y/Z, focus homing; **hold-to-jog** X± Y± Z± (release stops; a step size of 0.1 / 1 / 10 mm makes one click one step; **Speed** next to Fast is the jog speed, the slow one or the fast one while Fast is on, the same values as Setup `MC.JogSlowSpeed` / `MC.JogFastSpeed`; the jog stops when the window loses focus or is hidden, docs/SAFETY.md §8); coordinate system, set origin, go to origin (in a tool coordinate system or Manual; disabled, with the reason, in Float, where the job starts at the head), clear the sheet rotation | Operator |
-| Procedures | The guided procedures below and *Import from my Mlaser installation*, each with the mode it needs (also **Machine › Procedures**) | per procedure |
+| Procedures | The guided procedures below and *Import from my Rslaser installation*, each with the mode it needs (also **Machine › Procedures**) | per procedure |
 | Monitors | Controller, follower (FTC), autofocus and EtherCAT monitors as panels (they poll only while visible); **Machine › Monitors** opens them here | Engineer |
 | Setup | The machine parameter sections (*Section* list) with readable names, a search box, typed editors with units and ranges; **Apply** validates every value, asks first and backs up the configuration; **Revert** drops unapplied edits; read-only below Service mode.  Changes reach the card at the next connect.  **Safety I/O...** opens the interlock and heartbeat settings ([below](#safety-io-interlocks-and-the-pc-alive-heartbeat)) | Engineer (view), Service (edit); Safety I/O: Engineer |
 | Alarms | Every card alarm and latched fault with raise and clear time, duration, code, text and **what to do**; **Reset alarm**; Clear history (asks first; Cancel is the default).  Kept in `alarm_history.jsonl` in the data folder | Operator |
@@ -33,7 +33,7 @@ interlocks read and which card output drives the watchdog relay (docs/SAFETY.md 
 | Alarm when | input ON (normally open contact) or input OFF (normally closed: a broken wire trips too, the safer choice) |
 | This machine has no such sensor | the service engineer's declaration: the pre-flight stops warning, the Run screen still lists it |
 | Follower alarm interlock | the on-board follower's alarm word (on by default) |
-| PC-alive heartbeat | the output toggled while mlaser runs normally (0 = off) and its frequency (5 Hz) |
+| PC-alive heartbeat | the output toggled while rslaser runs normally (0 = off) and its frequency (5 Hz) |
 
 Inputs are 1..28, outputs 1..26, 0 = not wired.  Every input starts at 0 because the wiring of
 a machine is unknown until it is commissioned, but "not configured" is never silent: the **Run**
@@ -83,7 +83,7 @@ two points of one edge and press Record each time).
 Put a clean, flat, grounded sheet under the nozzle.  The follower must be homed (as in the
 original).  Calibrate lowers the head and measures; the curve (raw capacitance over height) is
 plotted with its grade and checks (points, span, monotonic) and saved as `calib.csv` in the
-mlaser data folder (the previous file is kept as `.bak`).
+rslaser data folder (the previous file is kept as `.bak`).
 
 ### Focus homing
 
@@ -139,10 +139,10 @@ network check, the parameter import, Reset alarm).  In a dry run the rows offer 
 sensor** instead, and never change the parameters.  Sections with nothing to fix fold first
 when the window is short.
 
-## Import from my Mlaser installation
+## Import from my Rslaser installation
 
-**Machine › Import from my Mlaser installation** (or the *Procedures* page; Service mode) takes
-the settings of an existing Mlaser installation:
+**Machine › Import from my Rslaser installation** (or the *Procedures* page; Service mode) takes
+the settings of an existing Rslaser installation:
 
 1. choose the install folder, and the parameter folder (`%LOCALAPPDATA%\NexCut` or a copy of
    it; it is found automatically when it sits in the install folder as `dat` or `NexCut`);
@@ -153,17 +153,17 @@ the settings of an existing Mlaser installation:
    backs up the configuration (`config.json.<date>-<time>.bak`) and, with the card connected,
    offers **Reconnect now** (the card takes the new values when it connects).
    **Compare with backup or file…** shows the difference to a backup and restores it.
-   **File › Parameters › Import parameters from an Mlaser installation…** opens this same window
-   in every mode ([Importing your Mlaser setup](importing-mlaser-setup.md)).
+   **File › Parameters › Import parameters from an Rslaser installation…** opens this same window
+   in every mode ([Importing your Rslaser setup](importing-rslaser-setup.md)).
 
 | Area | From | To |
 |---|---|---|
 | Machine parameters | `HardPara.xml`, `ManuPara.xml` (or `SystemPara.xml`) | the configuration (machine profile "params") |
-| Layer table | `LayerPara.xml` | a copy in the mlaser data folder, used as the machine layer table |
+| Layer table | `LayerPara.xml` | a copy in the rslaser data folder, used as the machine layer table |
 | IP addresses, card port and link, timeouts | `File/ipAdd.ini` | the card endpoint record (`ip`), the process timeouts (machine profile), and a copy of the file |
 | Rapid settle time | `JumpAddTime.txt` | the machine profile |
 | Follower calibration | `Help/calib.csv` | `calib.csv` in the data folder |
 | Languages | `Lang/*.txt` | the imported translations |
 
-The original installation is only read: mlaser refuses to write anything inside the install
+The original installation is only read: rslaser refuses to write anything inside the install
 folder or the parameter folder.  The previous `config.json` is kept as a dated `.bak`.

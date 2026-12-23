@@ -18,16 +18,16 @@
    "sha256": "6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2"
   },
   "i18n/en.json": {
-   "bytes": 468150,
-   "sha256": "c87fe9b98e522791a2a3b3f6b2ee375fc4c9c7f4854a386dcb38a380bea6ce85"
+   "bytes": 468198,
+   "sha256": "805c198cfc0e08ea48bab00f41a2114aa357ea49e9b6fe23c262b3deb776383c"
   },
-  "params/mlaser_params.json": {
+  "params/rslaser_params.json": {
    "bytes": 356636,
    "sha256": "4f58b2754dec8fe454b564aaf2a2d882bf41bc783091a959fd8185bd119a26a3"
   },
-  "ui/icons/app/mlaser.svg": {
-   "bytes": 1728,
-   "sha256": "302f11e7f1ed25cf5c07f2e6c40acda382c4328946978def7dc15dda0fbaa1a2"
+  "ui/icons/app/rslaser.svg": {
+   "bytes": 1730,
+   "sha256": "4e8486778d690cc89a346290054570e7cd7b06d56c8db2c9ea34a47bc3542740"
   },
   "ui/icons/tabler/LICENSE": {
    "bytes": 1073,
@@ -741,7 +741,7 @@
   "fonts/OFL-NotoSansCJK.txt"
  ],
  "params_files": [
-  "params/mlaser_params.json"
+  "params/rslaser_params.json"
  ],
  "tabler_svg_count": 174,
  "total_files": 183

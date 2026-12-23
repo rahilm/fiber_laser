@@ -1,7 +1,7 @@
 name: Parity guard
 
 # Enforces explicit review declaration whenever the parity fence
-# (crates/mlaser-parity-ports/**) or frozen Rust goldens
+# (crates/rslaser-parity-ports/**) or frozen Rust goldens
 # (test-fixtures/golden_rust/**) are modified.
 #
 # Allowed when either:
@@ -14,7 +14,7 @@ on:
   push:
     branches: [main]
     paths:
-      - "crates/mlaser-parity-ports/**"
+      - "crates/rslaser-parity-ports/**"
       - "test-fixtures/golden_rust/**"
 
 permissions:
@@ -55,7 +55,7 @@ jobs:
           import subprocess
           import sys
 
-          PROTECTED = ("crates/mlaser-parity-ports/", "test-fixtures/golden_rust/")
+          PROTECTED = ("crates/rslaser-parity-ports/", "test-fixtures/golden_rust/")
           LABEL = "parity-change"
           TRAILER = "Parity-Change"
           TRAILER_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9-]*)\s*:\s*(.*)$")

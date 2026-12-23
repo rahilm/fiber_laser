@@ -1,11 +1,11 @@
 # Automation API reference
 
-The automation API is an opt-in local REST + WebSocket server inside the running mlaser
-program (`mlaser.api`, plugin `mlaser.ui.ext_automation`). It gives the shop's own tools the
+The automation API is an opt-in local REST + WebSocket server inside the running rslaser
+program (`rslaser.api`, plugin `rslaser.ui.ext_automation`). It gives the shop's own tools the
 machine status, an event stream and a queue intake whose jobs need the operator's approval.
 The user-facing description and the settings are in
 [docs/user/automation.md](../user/automation.md); the machine-readable description is served at
-`/api/v1/openapi.json` (OpenAPI 3.1, `mlaser/api/openapi.py`).
+`/api/v1/openapi.json` (OpenAPI 3.1, `rslaser/api/openapi.py`).
 
 ## No remote motion
 
@@ -16,9 +16,9 @@ property, not a missing feature:
   events that the application publishes, and two callables that write into the intake inbox
   (`IntakeStore.submit`, `store_upload`). It never receives the controller, the window or the
   queue object. The import-linter contract *Automation API and notifications cannot reach the
-  machine* forbids `mlaser.api` (and `mlaser.notify`) to import `mlaser.controller`,
-  `mlaser.devices`, `mlaser.protocol`, `mlaser.nc.stream`, `mlaser.machine.api` and
-  `mlaser.machine.safety`.
+  machine* forbids `rslaser.api` (and `rslaser.notify`) to import `rslaser.controller`,
+  `rslaser.devices`, `rslaser.protocol`, `rslaser.nc.stream`, `rslaser.machine.api` and
+  `rslaser.machine.safety`.
 * **The only write is queue intake**, and a submitted job is *pending approval*: it lives in
   `<data>/production/pending.json`, never in `queue.json`, so neither the queue runner nor an
   older program version can run it. The operator approves it on the Run screen (Queue tab); the
@@ -66,7 +66,7 @@ a safety-rated remote stop device, never a program on the network.
   (missing or wrong: `401`, compared in constant time). REST never reads the token from the
   URL. The WebSocket also accepts `?token=` because browsers cannot set its headers; the log
   masks it.
-* Limits (the LAN monitor's, `mlaser.web.server`): socket timeout 10 s, connection lifetime 30 s,
+* Limits (the LAN monitor's, `rslaser.web.server`): socket timeout 10 s, connection lifetime 30 s,
   16 connections at once and 4 per client address (`503`), 5 requests/s per address with bursts
   of 20 (`429`, `Retry-After`). A request body needs `Content-Length` (chunked: `411`) and is
   capped before it is read (`413`): 1 MB for a JSON submission, the upload limit (default
@@ -81,7 +81,7 @@ a safety-rated remote stop device, never a program on the network.
 
 ### `GET /api/v1/health`
 
-`{"ok": true, "api": "mlaser-automation/1"}`. No token, no data.
+`{"ok": true, "api": "rslaser-automation/1"}`. No token, no data.
 
 ### `GET /api/v1/status`
 
@@ -198,7 +198,7 @@ while True:
 * New read-only data goes into the status dict (`AutomationPlugin.status_dict`) or an event
   (`publish_event`); both are built by the application, the server only serves them.
 * Never pass the controller, the window, a `MachineAPI` view or a queue object into
-  `mlaser.api`. A new write needs a design review against docs/SAFETY.md; it must go through the
+  `rslaser.api`. A new write needs a design review against docs/SAFETY.md; it must go through the
   intake (operator approval), never around it.
 * Tests: `tests/safety/test_automation_api.py` (auth, read-only, approval, no motion, limits) and
   `tests/test_intake.py`.

@@ -3766,580 +3766,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mlaser-cam-nc"
-version = "0.1.0"
-dependencies = [
- "cavalier_contours",
- "geo",
- "i_float 5.0.0",
- "i_overlay 9.4.0",
- "indexmap",
- "mlaser-formats-cad",
- "mlaser-geom",
- "mlaser-io",
- "mlaser-model",
- "mlaser-parity-ports",
- "mlaser-protocol",
- "mlaser-toolpath",
- "proptest",
- "rayon",
- "rstar 0.14.0",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "tempfile",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "mlaser-canvas"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
- "egui",
- "egui-wgpu",
- "egui_glow",
- "egui_kittest",
- "image",
- "indexmap",
- "kurbo",
- "parking_lot 0.13.0",
- "pollster 0.4.0",
- "proptest",
- "rstar 0.14.0",
- "serde",
- "serde_json",
- "tempfile",
- "tiny-skia 0.12.0",
-]
-
-[[package]]
-name = "mlaser-cardsim"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "mlaser-controller",
- "mlaser-machine",
- "mlaser-protocol",
- "proptest",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "mlaser-cli"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "mlaser-cam-nc",
- "mlaser-diag-report",
- "mlaser-formats-cad",
- "mlaser-geom",
- "mlaser-i18n",
- "mlaser-io",
- "mlaser-model",
- "mlaser-nest",
- "mlaser-ops",
- "mlaser-parity-ports",
- "mlaser-services",
- "proptest",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "mlaser-controller"
-version = "0.1.0"
-dependencies = [
- "arc-swap",
- "crossbeam-channel",
- "encoding_rs",
- "fs4",
- "mlaser-devices",
- "mlaser-driver-fscut",
- "mlaser-driver-grblhal",
- "mlaser-hal",
- "mlaser-machine",
- "mlaser-model",
- "mlaser-protocol",
- "mlaser-supervisor",
- "parking_lot 0.13.0",
- "proptest",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "mlaser-devices"
-version = "0.1.0"
-dependencies = [
- "crossbeam-channel",
- "hidapi",
- "mlaser-hal",
- "mlaser-machine",
- "mlaser-modbus-codecs",
- "mlaser-protocol",
- "mlaser-supervisor",
- "parking_lot 0.13.0",
- "proptest",
- "serde",
- "serde_json",
- "serialport",
- "tempfile",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "mlaser-diag-report"
-version = "0.1.0"
-dependencies = [
- "crossbeam-channel",
- "csv",
- "flate2",
- "mlaser-formats-cad",
- "mlaser-machine",
- "mlaser-model",
- "mlaser-protocol",
- "parking_lot 0.13.0",
- "proptest",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "zip",
-]
-
-[[package]]
-name = "mlaser-driver-fscut"
-version = "0.1.0"
-dependencies = [
- "arc-swap",
- "crossbeam-channel",
- "mlaser-cam-nc",
- "mlaser-hal",
- "mlaser-machine",
- "mlaser-model",
- "mlaser-protocol",
- "mlaser-supervisor",
- "mlaser-toolpath",
- "parking_lot 0.13.0",
- "proptest",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "mlaser-driver-grblhal"
-version = "0.1.0"
-dependencies = [
- "mlaser-hal",
- "mlaser-model",
- "mlaser-toolpath",
- "parking_lot 0.13.0",
- "proptest",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "mlaser-formats-cad"
-version = "0.1.0"
-dependencies = [
- "base64 0.23.1",
- "bstr",
- "encoding_rs",
- "flate2",
- "geo",
- "i_float 5.0.0",
- "i_overlay 9.4.0",
- "image",
- "indexmap",
- "mlaser-geom",
- "mlaser-model",
- "mlaser-parity-ports",
- "npyz",
- "proptest",
- "qrcode",
- "read-fonts 0.47.0",
- "roxmltree",
- "rustybuzz",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "skrifa 0.50.0",
- "tempfile",
- "thiserror 2.0.21",
- "unicode-bidi",
- "zip",
-]
-
-[[package]]
-name = "mlaser-geom"
-version = "0.1.0"
-dependencies = [
- "kurbo",
- "mlaser-model",
- "proptest",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "mlaser-hal"
-version = "0.1.0"
-dependencies = [
- "bitflags 2.13.2",
- "fs4",
- "hidapi",
- "mlaser-model",
- "mlaser-toolpath",
- "parking_lot 0.13.0",
- "proptest",
- "serde",
- "serde_json",
- "serialport",
- "sha2 0.11.3",
- "tempfile",
- "thiserror 2.0.21",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "mlaser-i18n"
-version = "0.1.0"
-dependencies = [
- "encoding_rs",
- "indexmap",
- "parking_lot 0.13.0",
- "proptest",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "mlaser-io"
-version = "0.1.0"
-dependencies = [
- "bstr",
- "dxf",
- "encoding_rs",
- "indexmap",
- "kurbo",
- "mlaser-geom",
- "mlaser-model",
- "nalgebra",
- "proptest",
- "read-fonts 0.47.0",
- "roxmltree",
- "rustybuzz",
- "serde",
- "serde_json",
- "skrifa 0.50.0",
- "tempfile",
- "thiserror 2.0.21",
- "usvg 0.51.0",
-]
-
-[[package]]
-name = "mlaser-machine"
-version = "0.1.0"
-dependencies = [
- "arc-swap",
- "bitflags 2.13.2",
- "crossbeam-channel",
- "fs4",
- "mlaser-hal",
- "mlaser-model",
- "mlaser-protocol",
- "parking_lot 0.13.0",
- "proptest",
- "serde",
- "serde_json",
- "signal-hook",
- "tempfile",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "mlaser-modbus-codecs"
-version = "0.1.0"
-dependencies = [
- "proptest",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "mlaser-model"
-version = "0.1.0"
-dependencies = [
- "bstr",
- "indexmap",
- "proptest",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "mlaser-nest"
-version = "0.1.0"
-dependencies = [
- "bstr",
- "encoding_rs",
- "geo",
- "i_float 5.0.0",
- "i_overlay 9.4.0",
- "jagua-rs",
- "mlaser-geom",
- "mlaser-model",
- "proptest",
- "rayon",
- "realfft",
- "rstar 0.14.0",
- "rustfft",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "mlaser-notify"
-version = "0.1.0"
-dependencies = [
- "crossbeam-channel",
- "hmac",
- "keyring",
- "lettre",
- "parking_lot 0.13.0",
- "proptest",
- "rustls",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "tempfile",
- "thiserror 2.0.21",
- "ureq",
-]
-
-[[package]]
-name = "mlaser-ops"
-version = "0.1.0"
-dependencies = [
- "indexmap",
- "mlaser-cam-nc",
- "mlaser-formats-cad",
- "mlaser-geom",
- "mlaser-model",
- "proptest",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "mlaser-parity"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bstr",
- "clap",
- "encoding_rs",
- "indexmap",
- "mlaser-cam-nc",
- "mlaser-controller",
- "mlaser-formats-cad",
- "mlaser-geom",
- "mlaser-io",
- "mlaser-machine",
- "mlaser-model",
- "mlaser-parity-ports",
- "mlaser-protocol",
- "mlaser-supervisor",
- "mlaser-toolpath",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "tempfile",
-]
-
-[[package]]
-name = "mlaser-parity-ports"
-version = "0.1.0"
-dependencies = [
- "bstr",
- "encoding_rs",
- "indexmap",
- "libm",
- "mlaser-geom",
- "mlaser-model",
- "mlaser-protocol",
- "parking_lot 0.13.0",
- "proptest",
- "rsruckig",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "mlaser-protocol"
-version = "0.1.0"
-dependencies = [
- "bitflags 2.13.2",
- "mlaser-modbus-codecs",
- "proptest",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "mlaser-services"
-version = "0.1.0"
-dependencies = [
- "arc-swap",
- "base64 0.23.1",
- "crossbeam-channel",
- "csv",
- "ed25519-dalek",
- "geo",
- "hmac",
- "i_overlay 9.4.0",
- "indexmap",
- "mlaser-cam-nc",
- "mlaser-formats-cad",
- "mlaser-geom",
- "mlaser-machine",
- "mlaser-model",
- "mlaser-notify",
- "mlaser-parity-ports",
- "mlaser-toolpath",
- "parking_lot 0.13.0",
- "pbkdf2",
- "proptest",
- "rayon",
- "rstar 0.14.0",
- "rusqlite",
- "rustls",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "subtle",
- "tempfile",
- "thiserror 2.0.21",
- "toml 0.8.23",
- "ureq",
- "uuid",
- "wasmtime",
- "zip",
-]
-
-[[package]]
-name = "mlaser-supervisor"
-version = "0.1.0"
-dependencies = [
- "arc-swap",
- "crossbeam-channel",
- "mlaser-hal",
- "mlaser-machine",
- "mlaser-protocol",
- "parking_lot 0.13.0",
- "proptest",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "mlaser-toolpath"
-version = "0.1.0"
-dependencies = [
- "mlaser-model",
- "proptest",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "mlaser-ui"
-version = "0.1.0"
-dependencies = [
- "arc-swap",
- "clap",
- "crossbeam-channel",
- "eframe",
- "egui",
- "egui-wgpu",
- "egui_extras",
- "egui_glow",
- "egui_kittest",
- "egui_plot",
- "egui_tiles",
- "indexmap",
- "mlaser-cam-nc",
- "mlaser-canvas",
- "mlaser-controller",
- "mlaser-devices",
- "mlaser-diag-report",
- "mlaser-formats-cad",
- "mlaser-geom",
- "mlaser-hal",
- "mlaser-i18n",
- "mlaser-io",
- "mlaser-machine",
- "mlaser-model",
- "mlaser-nest",
- "mlaser-notify",
- "mlaser-ops",
- "mlaser-services",
- "mlaser-toolpath",
- "mlaser-web-api",
- "parking_lot 0.13.0",
- "proptest",
- "serde",
- "serde_json",
- "tempfile",
- "tiny-skia 0.12.0",
-]
-
-[[package]]
-name = "mlaser-web-api"
-version = "0.1.0"
-dependencies = [
- "arc-swap",
- "axum",
- "parking_lot 0.13.0",
- "proptest",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "subtle",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "uuid",
-]
-
-[[package]]
 name = "moxcms"
 version = "0.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5948,6 +5374,572 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "rslaser-cam-nc"
+version = "0.1.0"
+dependencies = [
+ "cavalier_contours",
+ "geo",
+ "i_float 5.0.0",
+ "i_overlay 9.4.0",
+ "indexmap",
+ "proptest",
+ "rayon",
+ "rslaser-formats-cad",
+ "rslaser-geom",
+ "rslaser-io",
+ "rslaser-model",
+ "rslaser-parity-ports",
+ "rslaser-protocol",
+ "rslaser-toolpath",
+ "rstar 0.14.0",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "rslaser-canvas"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "egui",
+ "egui-wgpu",
+ "egui_kittest",
+ "indexmap",
+ "kurbo",
+ "parking_lot 0.13.0",
+ "pollster 0.4.0",
+ "proptest",
+ "rstar 0.14.0",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tiny-skia 0.12.0",
+]
+
+[[package]]
+name = "rslaser-cardsim"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "proptest",
+ "rslaser-controller",
+ "rslaser-machine",
+ "rslaser-protocol",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "rslaser-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "proptest",
+ "rslaser-cam-nc",
+ "rslaser-diag-report",
+ "rslaser-formats-cad",
+ "rslaser-geom",
+ "rslaser-io",
+ "rslaser-model",
+ "rslaser-nest",
+ "rslaser-parity-ports",
+ "rslaser-services",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "rslaser-controller"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "crossbeam-channel",
+ "encoding_rs",
+ "fs4",
+ "parking_lot 0.13.0",
+ "proptest",
+ "rslaser-devices",
+ "rslaser-driver-fscut",
+ "rslaser-driver-grblhal",
+ "rslaser-hal",
+ "rslaser-machine",
+ "rslaser-model",
+ "rslaser-protocol",
+ "rslaser-supervisor",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "rslaser-devices"
+version = "0.1.0"
+dependencies = [
+ "crossbeam-channel",
+ "hidapi",
+ "parking_lot 0.13.0",
+ "proptest",
+ "rslaser-hal",
+ "rslaser-machine",
+ "rslaser-modbus-codecs",
+ "rslaser-protocol",
+ "rslaser-supervisor",
+ "serde",
+ "serde_json",
+ "serialport",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "rslaser-diag-report"
+version = "0.1.0"
+dependencies = [
+ "crossbeam-channel",
+ "csv",
+ "flate2",
+ "parking_lot 0.13.0",
+ "proptest",
+ "rslaser-formats-cad",
+ "rslaser-machine",
+ "rslaser-model",
+ "rslaser-protocol",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "zip",
+]
+
+[[package]]
+name = "rslaser-driver-fscut"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "crossbeam-channel",
+ "parking_lot 0.13.0",
+ "proptest",
+ "rslaser-cam-nc",
+ "rslaser-hal",
+ "rslaser-machine",
+ "rslaser-model",
+ "rslaser-protocol",
+ "rslaser-supervisor",
+ "rslaser-toolpath",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "rslaser-driver-grblhal"
+version = "0.1.0"
+dependencies = [
+ "parking_lot 0.13.0",
+ "proptest",
+ "rslaser-hal",
+ "rslaser-model",
+ "rslaser-toolpath",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "rslaser-formats-cad"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "bstr",
+ "encoding_rs",
+ "flate2",
+ "geo",
+ "i_float 5.0.0",
+ "i_overlay 9.4.0",
+ "image",
+ "indexmap",
+ "npyz",
+ "proptest",
+ "qrcode",
+ "read-fonts 0.47.0",
+ "roxmltree",
+ "rslaser-geom",
+ "rslaser-model",
+ "rslaser-parity-ports",
+ "rustybuzz",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "skrifa 0.50.0",
+ "tempfile",
+ "thiserror 2.0.21",
+ "unicode-bidi",
+ "zip",
+]
+
+[[package]]
+name = "rslaser-geom"
+version = "0.1.0"
+dependencies = [
+ "kurbo",
+ "proptest",
+ "rslaser-model",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "rslaser-hal"
+version = "0.1.0"
+dependencies = [
+ "bitflags 2.13.2",
+ "fs4",
+ "hidapi",
+ "parking_lot 0.13.0",
+ "proptest",
+ "rslaser-model",
+ "rslaser-toolpath",
+ "serde",
+ "serde_json",
+ "serialport",
+ "sha2 0.11.3",
+ "tempfile",
+ "thiserror 2.0.21",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "rslaser-i18n"
+version = "0.1.0"
+dependencies = [
+ "encoding_rs",
+ "indexmap",
+ "parking_lot 0.13.0",
+ "proptest",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "rslaser-io"
+version = "0.1.0"
+dependencies = [
+ "bstr",
+ "dxf",
+ "encoding_rs",
+ "indexmap",
+ "kurbo",
+ "nalgebra",
+ "proptest",
+ "read-fonts 0.47.0",
+ "roxmltree",
+ "rslaser-geom",
+ "rslaser-model",
+ "rustybuzz",
+ "serde",
+ "serde_json",
+ "skrifa 0.50.0",
+ "tempfile",
+ "thiserror 2.0.21",
+ "usvg 0.51.0",
+]
+
+[[package]]
+name = "rslaser-machine"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "bitflags 2.13.2",
+ "crossbeam-channel",
+ "fs4",
+ "parking_lot 0.13.0",
+ "proptest",
+ "rslaser-hal",
+ "rslaser-model",
+ "rslaser-protocol",
+ "serde",
+ "serde_json",
+ "signal-hook",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "rslaser-modbus-codecs"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "rslaser-model"
+version = "0.1.0"
+dependencies = [
+ "bstr",
+ "indexmap",
+ "proptest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "rslaser-nest"
+version = "0.1.0"
+dependencies = [
+ "bstr",
+ "encoding_rs",
+ "geo",
+ "i_float 5.0.0",
+ "i_overlay 9.4.0",
+ "jagua-rs",
+ "proptest",
+ "rayon",
+ "realfft",
+ "rslaser-geom",
+ "rslaser-model",
+ "rstar 0.14.0",
+ "rustfft",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "rslaser-notify"
+version = "0.1.0"
+dependencies = [
+ "crossbeam-channel",
+ "hmac",
+ "keyring",
+ "lettre",
+ "parking_lot 0.13.0",
+ "proptest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "thiserror 2.0.21",
+ "ureq",
+]
+
+[[package]]
+name = "rslaser-ops"
+version = "0.1.0"
+dependencies = [
+ "indexmap",
+ "proptest",
+ "rslaser-cam-nc",
+ "rslaser-formats-cad",
+ "rslaser-geom",
+ "rslaser-model",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "rslaser-parity"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bstr",
+ "clap",
+ "encoding_rs",
+ "indexmap",
+ "rslaser-cam-nc",
+ "rslaser-controller",
+ "rslaser-formats-cad",
+ "rslaser-geom",
+ "rslaser-io",
+ "rslaser-machine",
+ "rslaser-model",
+ "rslaser-parity-ports",
+ "rslaser-protocol",
+ "rslaser-supervisor",
+ "rslaser-toolpath",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+]
+
+[[package]]
+name = "rslaser-parity-ports"
+version = "0.1.0"
+dependencies = [
+ "bstr",
+ "encoding_rs",
+ "indexmap",
+ "libm",
+ "parking_lot 0.13.0",
+ "proptest",
+ "rslaser-geom",
+ "rslaser-model",
+ "rslaser-protocol",
+ "rsruckig",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "rslaser-protocol"
+version = "0.1.0"
+dependencies = [
+ "bitflags 2.13.2",
+ "proptest",
+ "rslaser-modbus-codecs",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "rslaser-services"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "base64 0.23.1",
+ "crossbeam-channel",
+ "csv",
+ "ed25519-dalek",
+ "geo",
+ "hmac",
+ "i_overlay 9.4.0",
+ "indexmap",
+ "parking_lot 0.13.0",
+ "pbkdf2",
+ "proptest",
+ "rayon",
+ "rslaser-cam-nc",
+ "rslaser-formats-cad",
+ "rslaser-geom",
+ "rslaser-machine",
+ "rslaser-model",
+ "rslaser-notify",
+ "rslaser-parity-ports",
+ "rslaser-toolpath",
+ "rstar 0.14.0",
+ "rusqlite",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "subtle",
+ "tempfile",
+ "thiserror 2.0.21",
+ "toml 0.8.23",
+ "ureq",
+ "uuid",
+ "wasmtime",
+ "zip",
+]
+
+[[package]]
+name = "rslaser-supervisor"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "crossbeam-channel",
+ "parking_lot 0.13.0",
+ "proptest",
+ "rslaser-hal",
+ "rslaser-machine",
+ "rslaser-protocol",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "rslaser-toolpath"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "rslaser-model",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "rslaser-ui"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "clap",
+ "crossbeam-channel",
+ "eframe",
+ "egui",
+ "egui-wgpu",
+ "egui_extras",
+ "egui_glow",
+ "egui_kittest",
+ "egui_plot",
+ "egui_tiles",
+ "indexmap",
+ "parking_lot 0.13.0",
+ "proptest",
+ "rslaser-cam-nc",
+ "rslaser-canvas",
+ "rslaser-controller",
+ "rslaser-devices",
+ "rslaser-formats-cad",
+ "rslaser-geom",
+ "rslaser-hal",
+ "rslaser-i18n",
+ "rslaser-machine",
+ "rslaser-model",
+ "rslaser-nest",
+ "rslaser-notify",
+ "rslaser-services",
+ "rslaser-toolpath",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tiny-skia 0.12.0",
+]
+
+[[package]]
+name = "rslaser-web-api"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "axum",
+ "parking_lot 0.13.0",
+ "proptest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "subtle",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

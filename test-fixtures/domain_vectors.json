@@ -7116,7 +7116,7 @@
  },
  "enc_offline": {
   "bytes": 196233,
-  "note": "rebuild/mlaser/nc/offline.py writes the plain tag-concatenated container (comments: 'Whether .enc/.encex are additionally encrypted is U'). No 0xA5 XOR or zlib exists in rebuild.",
+  "note": "rebuild/rslaser/nc/offline.py writes the plain tag-concatenated container (comments: 'Whether .enc/.encex are additionally encrypted is U'). No 0xA5 XOR or zlib exists in rebuild.",
   "parts": {
    "_tempLayer.xml": 43794,
    "_tempManuItem.olpf": 150183,
@@ -9616,9 +9616,9 @@
    "bytes": 532,
    "sha256": "b20822329e24942926dc177696e292125349789496fd2385d7d60cb7ab89d121"
   },
-  "sample_current.mlz": {
-   "bytes": 1225,
-   "sha256": "cbe0d7574dc1a12514f92c6ff1b02339717f8cbb1387cfe3fd63e03625dbc583"
+  "sample_current.rsz": {
+   "bytes": 1226,
+   "sha256": "096f3f814fe2d43a785adba06b26d9b8c6c1e9df7be902e840106018c717b1d0"
   },
   "sample_opaque_edited.chf": {
    "bytes": 2116,
@@ -9633,12 +9633,12 @@
    "sha256": "071fdb2ff376bfb034362b556029b9ff7d5007a84c09af24dda69d99ff580201"
   },
   "sample_v9.chf": {
-   "bytes": 262036,
-   "sha256": "f28d5409a68ef9510ac286112321968c8206925ca118e7853f95904e372cd176"
+   "bytes": 262037,
+   "sha256": "6f8b20f792c3b34d79a6e1e17c7417ddf3cc1ecadf2807861b18051270f9e222"
   },
-  "v0_sample.mlz": {
-   "bytes": 857,
-   "sha256": "11dcafac8f580130a8e3cb73ecd7bfb7dc2382711f0cc91460788384c7f0f2dc"
+  "v0_sample.rsz": {
+   "bytes": 858,
+   "sha256": "8aee348b266123dbf1b9a523ea2e05d991be20fa9a964b23b77137a0d3c515e4"
   }
  },
  "flycut": {
@@ -9818,11 +9818,11 @@
  },
  "labels": {
   "pdf": {
-   "bytes_b64": "JVBERi0xLjQKJeLjz9MKMSAwIG9iago8PCAvVHlwZSAvQ2F0YWxvZyAvUGFnZXMgMiAwIFIgPj4KZW5kb2JqCjIgMCBvYmoKPDwgL1R5cGUgL1BhZ2VzIC9LaWRzIFs2IDAgUl0gL0NvdW50IDEgPj4KZW5kb2JqCjMgMCBvYmoKPDwgL1R5cGUgL0ZvbnQgL1N1YnR5cGUgL1R5cGUxIC9CYXNlRm9udCAvSGVsdmV0aWNhIC9FbmNvZGluZyAvV2luQW5zaUVuY29kaW5nID4+CmVuZG9iago0IDAgb2JqCjw8IC9UeXBlIC9Gb250IC9TdWJ0eXBlIC9UeXBlMSAvQmFzZUZvbnQgL0hlbHZldGljYS1Cb2xkIC9FbmNvZGluZyAvV2luQW5zaUVuY29kaW5nID4+CmVuZG9iago1IDAgb2JqCjw8IC9MZW5ndGggODggPj4Kc3RyZWFtCkJUIC9GMiAxMiBUZiAyOC4zNDYgNDIuNTIgVGQgKFBBUlQ6IEExKSBUaiBFVAowLjg1IHcgMTQuMTczIDE0LjE3MyAyNTUuMTE4IDE0MS43MzIgcmUgUwplbmRzdHJlYW0KZW5kb2JqCjYgMCBvYmoKPDwgL1R5cGUgL1BhZ2UgL1BhcmVudCAyIDAgUiAvTWVkaWFCb3ggWzAgMCAyODMuNDY1IDE3MC4wNzldIC9SZXNvdXJjZXMgPDwgL0ZvbnQgPDwgL0YxIDMgMCBSIC9GMiA0IDAgUiA+PiA+PiAvQ29udGVudHMgNSAwIFIgPj4KZW5kb2JqCjcgMCBvYmoKPDwgL1Byb2R1Y2VyIChtbGFzZXIpIC9UaXRsZSAobWxhc2VyLWZpeHR1cmUpIC9BdXRob3IgKG1sYXNlcikgPj4KZW5kb2JqCnhyZWYKMCA4CjAwMDAwMDAwMDAgNjU1MzUgZiAKMDAwMDAwMDAxNSAwMDAwMCBuIAowMDAwMDAwMDY0IDAwMDAwIG4gCjAwMDAwMDAxMjEgMDAwMDAgbiAKMDAwMDAwMDIxOCAwMDAwMCBuIAowMDAwMDAwMzIwIDAwMDAwIG4gCjAwMDAwMDA0NTcgMDAwMDAgbiAKMDAwMDAwMDYwMSAwMDAwMCBuIAp0cmFpbGVyCjw8IC9TaXplIDggL1Jvb3QgMSAwIFIgL0luZm8gNyAwIFIgPj4Kc3RhcnR4cmVmCjY4MgolJUVPRgo=",
+   "bytes_b64": "JVBERi0xLjQKJeLjz9MKMSAwIG9iago8PCAvVHlwZSAvQ2F0YWxvZyAvUGFnZXMgMiAwIFIgPj4KZW5kb2JqCjIgMCBvYmoKPDwgL1R5cGUgL1BhZ2VzIC9LaWRzIFs2IDAgUl0gL0NvdW50IDEgPj4KZW5kb2JqCjMgMCBvYmoKPDwgL1R5cGUgL0ZvbnQgL1N1YnR5cGUgL1R5cGUxIC9CYXNlRm9udCAvSGVsdmV0aWNhIC9FbmNvZGluZyAvV2luQW5zaUVuY29kaW5nID4+CmVuZG9iago0IDAgb2JqCjw8IC9UeXBlIC9Gb250IC9TdWJ0eXBlIC9UeXBlMSAvQmFzZUZvbnQgL0hlbHZldGljYS1Cb2xkIC9FbmNvZGluZyAvV2luQW5zaUVuY29kaW5nID4+CmVuZG9iago1IDAgb2JqCjw8IC9MZW5ndGggODggPj4Kc3RyZWFtCkJUIC9GMiAxMiBUZiAyOC4zNDYgNDIuNTIgVGQgKFBBUlQ6IEExKSBUaiBFVAowLjg1IHcgMTQuMTczIDE0LjE3MyAyNTUuMTE4IDE0MS43MzIgcmUgUwplbmRzdHJlYW0KZW5kb2JqCjYgMCBvYmoKPDwgL1R5cGUgL1BhZ2UgL1BhcmVudCAyIDAgUiAvTWVkaWFCb3ggWzAgMCAyODMuNDY1IDE3MC4wNzldIC9SZXNvdXJjZXMgPDwgL0ZvbnQgPDwgL0YxIDMgMCBSIC9GMiA0IDAgUiA+PiA+PiAvQ29udGVudHMgNSAwIFIgPj4KZW5kb2JqCjcgMCBvYmoKPDwgL1Byb2R1Y2VyIChyc2xhc2VyKSAvVGl0bGUgKHJzbGFzZXItZml4dHVyZSkgL0F1dGhvciAocnNsYXNlcikgPj4KZW5kb2JqCnhyZWYKMCA4CjAwMDAwMDAwMDAgNjU1MzUgZiAKMDAwMDAwMDAxNSAwMDAwMCBuIAowMDAwMDAwMDY0IDAwMDAwIG4gCjAwMDAwMDAxMjEgMDAwMDAgbiAKMDAwMDAwMDIxOCAwMDAwMCBuIAowMDAwMDAwMzIwIDAwMDAwIG4gCjAwMDAwMDA0NTcgMDAwMDAgbiAKMDAwMDAwMDYwMSAwMDAwMCBuIAp0cmFpbGVyCjw8IC9TaXplIDggL1Jvb3QgMSAwIFIgL0luZm8gNyAwIFIgPj4Kc3RhcnR4cmVmCjY4NQolJUVPRgo=",
    "fit_text_30pt": "LONG PART NA...",
    "header_line": "%PDF-1.4",
-   "sha256": "cec09ea75d83e48a7dcb7c3b6af26f3088c0932d8ed2e5d85664e5f604290d45",
-   "size": 917,
+   "sha256": "a3492995e768157294826883bc02aea3c9e7755aa46ff7e847585806f7d8d2bf",
+   "size": 920,
    "text_width_12pt": {
     "bits": "4626361813527657172",
     "hex": "0x1.4238ed1bf7ad4p+4",
@@ -9880,29 +9880,29 @@
    },
    "n_strokes": 2
   },
-  "qr_mlaser_001": {
+  "qr_rslaser_001": {
    "rows": [
-    "#######..###..#######",
-    "#.....#...###.#.....#",
-    "#.###.#.#.#.#.#.###.#",
+    "#######..#.##.#######",
+    "#.....#..##...#.....#",
+    "#.###.#...#.#.#.###.#",
     "#.###.#.##.#..#.###.#",
-    "#.###.#...##..#.###.#",
-    "#.....#....#..#.....#",
+    "#.###.#..#..#.#.###.#",
+    "#.....#.#.##..#.....#",
     "#######.#.#.#.#######",
-    ".........#.##........",
-    "...##.##.#.#.....##..",
-    ".#.#.#..##...#..#.##.",
-    ".#..###...##.###....#",
-    ".##..#...#..##.###.##",
-    "#.#####..#...#.##....",
-    "........###......#...",
-    "#######.#.#.#####.##.",
-    "#.....#...#...#.#..##",
-    "#.###.#.##.#.#####.##",
-    "#.###.#.#.####....#..",
-    "#.###.#..#...#.#.####",
-    "#.....#...##.#.#.###.",
-    "#######...#.##.#.#.#."
+    "........#.###........",
+    ".##...#..#....##.#...",
+    "..#.#....###.#...#.##",
+    "#..##.#...#.#####..#.",
+    "####.#.#..###....#.#.",
+    "###...#.#....####....",
+    "........##.#.##..#...",
+    "#######...#.##.##....",
+    "#.....#..#.#.##....#.",
+    "#.###.#....#.####...#",
+    "#.###.#...#......##..",
+    "#.###.#.#.#...#.##.##",
+    "#.....#.##..#..##.#.#",
+    "#######..##...#.##.##"
    ],
    "size": 21
   },
@@ -10095,7 +10095,7 @@
    }
   ]
  },
- "mlz_project": {
+ "rsz_project": {
   "current_members": [
    "mimetype",
    "manifest.json",
@@ -10104,7 +10104,7 @@
   ],
   "current_parts": 2,
   "current_version": 1,
-  "mimetype": "application/vnd.mlaser.project+zip",
+  "mimetype": "application/vnd.rslaser.project+zip",
   "v0_loaded_parts": 1
  },
  "nestproj": {

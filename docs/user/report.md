@@ -19,7 +19,7 @@ them).
   The device counters (processing hours, which drive the maintenance reminders), the planned
   quantity and the original's `TotalReport.txt` count real jobs only, always. A record written
   before this distinction existed counts as real. A simulator in another program reached over
-  the network (`mlaser-cardsim`) looks like a real card and is recorded as real.
+  the network (`rslaser-cardsim`) looks like a real card and is recorded as real.
 * Tiles: jobs (done / all), cutting time, actual vs. estimated time, cut length, pierces, mean
   utilisation, cost, alarms (count and time).
 * Chart: cutting time per day; a red mark under a day with stopped jobs.

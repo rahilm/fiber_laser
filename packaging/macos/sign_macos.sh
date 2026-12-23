@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Sign, notarise, and staple the pure-Rust macOS mlaser.app bundle (Developer ID, hardened runtime).
+# Sign, notarise, and staple the pure-Rust macOS rslaser.app bundle (Developer ID, hardened runtime).
 #
 # No-op (exit 0 with message) unless MACOS_SIGN_IDENTITY is set.
 # Notarisation runs only when notarytool credentials are configured as well.
@@ -13,10 +13,10 @@
 #     or APPLE_ID, APPLE_TEAM_ID, APPLE_APP_PASSWORD
 #
 # Usage:
-#   packaging/macos/sign_macos.sh [target/dist/stage/mlaser.app]
+#   packaging/macos/sign_macos.sh [target/dist/stage/rslaser.app]
 set -euo pipefail
 
-APP="${1:-target/dist/stage/mlaser.app}"
+APP="${1:-target/dist/stage/rslaser.app}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ENTITLEMENTS="$HERE/entitlements.plist"
 
@@ -37,7 +37,7 @@ trap cleanup EXIT
 TMPD="$(mktemp -d)"
 
 if [[ -n "${MACOS_CERT_P12_BASE64:-}" ]]; then
-  KEYCHAIN="$TMPD/mlaser-signing.keychain-db"
+  KEYCHAIN="$TMPD/rslaser-signing.keychain-db"
   KCPASS="$(uuidgen)"
   echo "$MACOS_CERT_P12_BASE64" | base64 --decode > "$TMPD/cert.p12"
   security create-keychain -p "$KCPASS" "$KEYCHAIN"
@@ -79,8 +79,8 @@ else
 fi
 
 echo "sign_macos: submitting $APP for notarisation"
-ditto -c -k --keepParent "$APP" "$TMPD/mlaser-notarize.zip"
-xcrun notarytool submit "$TMPD/mlaser-notarize.zip" "${NOTARY_ARGS[@]}" --wait --timeout 30m
+ditto -c -k --keepParent "$APP" "$TMPD/rslaser-notarize.zip"
+xcrun notarytool submit "$TMPD/rslaser-notarize.zip" "${NOTARY_ARGS[@]}" --wait --timeout 30m
 xcrun stapler staple "$APP"
 xcrun stapler validate "$APP"
 spctl --assess --type execute --verbose=2 "$APP" || true

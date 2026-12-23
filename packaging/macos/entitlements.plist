@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- Hardened-runtime entitlements for the pure-Rust mlaser.app bundle (packaging/macos/sign_macos.sh).
+<!-- Hardened-runtime entitlements for the pure-Rust rslaser.app bundle (packaging/macos/sign_macos.sh).
      - allow-jit: required by the embedded wasmtime 52.0 Cranelift JIT compiler for sandboxed
-       .mlplugin WebAssembly components under macOS Hardened Runtime (MAP_JIT).
+       .rsplugin WebAssembly components under macOS Hardened Runtime (MAP_JIT).
      - allow-unsigned-executable-memory and disable-library-validation are intentionally omitted:
-       unlike the legacy Python/ctypes build, pure-Rust mlaser needs neither.
+       unlike the legacy Python/ctypes build, pure-Rust rslaser needs neither.
      - No network entitlement is needed outside the App Sandbox; macOS 15+ Local Network access
        to the MCC100 motion card (10.1.1.168:502) is declared via NSLocalNetworkUsageDescription
        in packaging/macos/Info.plist. -->

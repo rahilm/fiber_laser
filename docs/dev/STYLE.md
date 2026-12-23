@@ -1,6 +1,6 @@
 # Design system
 
-`mlaser/ui/style.py` holds the tokens and a helper for every rule of the UI, so code follows
+`rslaser/ui/style.py` holds the tokens and a helper for every rule of the UI, so code follows
 the rules by calling the helper instead of remembering them. `tests/test_style_lint.py` and
 `tests/test_ui_consistency.py` keep the code on them. Layout rules that depend on the space a panel gets are in
 [Responsive layout](RESPONSIVE.md); platform rules are in [Native platform](NATIVE.md).
@@ -43,23 +43,23 @@ because a user who enlarges the system font should get a larger UI.
 FAULT...) and STOP. `style.menu_text()` gives Title Case for macOS menus only.
 
 **Colour roles** (`style.color(role)`, `style.css(role)`): every theme in
-`mlaser/ui/shell/theme.py` defines `danger`, `warning`, `info`, `success`, each with a `*_fill`
+`rslaser/ui/shell/theme.py` defines `danger`, `warning`, `info`, `success`, each with a `*_fill`
 and an `on_*` text colour (at least 4.5:1, checked by `tests/test_style.py`), plus `muted`,
 `text`, `border` and the palette tokens. `danger_fill` (STOP) is the same in every theme.
 The machine and laser states have their own tokens per theme, `STATE_TOKENS` in
-`mlaser/ui/shell/theme.py` (`style.state_colors(kind)`, `mlaser.ui.safety_ui.COLORS`), in the
+`rslaser/ui/shell/theme.py` (`style.state_colors(kind)`, `rslaser.ui.safety_ui.COLORS`), in the
 ISA-101 manner: the normal states (OFFLINE, NOT HOMED, READY, RUNNING, HOMING, MOVING, HOLD,
 DISARMED, DRY-RUN) are neutral greys and slates (RUNNING, HOMING and MOVING the dark slate of
 motion); ARMED is the amber hazard colour; ALARM and E-STOP red; FAULT dark red; SIMULATOR is a
 violet mode marker (never red, amber or grey). STOP is the only red control. Every text reads at 4.5:1 on its fill in the light, dark and
 high-contrast themes (`tests/test_state_display.py`). The states are one vocabulary on two named
-axes, Machine and Laser (`mlaser/ui/state_display.py`): the banner, the chips, the run bar's
+axes, Machine and Laser (`rslaser/ui/state_display.py`): the banner, the chips, the run bar's
 pill and the Run screen draw them with `StateBadge` (an SVG icon, the axis name and the word),
 never by colour alone. Red and amber are reserved: red for alarm, STOP and emission, amber for
 hazard (ARMED, a tripped interlock); a configuration notice ("Interlocks: 4 not configured")
 is neutral, and the canvas head marker and cut track are not red.
 
-**Icons** are the vendored SVG set (`mlaser/ui/icons.py`), never a font glyph ("▶", "⚠", "✓"
+**Icons** are the vendored SVG set (`rslaser/ui/icons.py`), never a font glyph ("▶", "⚠", "✓"
 take the platform font's shape, a colour emoji on Windows; `tests/test_glyph_icons.py`). A
 tinted icon names a colour role, `icons.icon("alert-triangle", "warning")`, looked up when the
 icon is painted, so it follows a live theme switch; a step's or a check's result is
@@ -146,7 +146,7 @@ tooltip and restores the normal tooltip when it is enabled again.
 
 ## The jog pad and the run controls
 
-`mlaser/ui/jogpad.py` is the one jog pad of the Run Control dock, the Machine workspace and the
+`rslaser/ui/jogpad.py` is the one jog pad of the Run Control dock, the Machine workspace and the
 wizards: the original's cross (Y+ top, X− left, X+ right, Y− bottom, Z+/Z− in a column on the
 right), every cell the same touch square with its icon and axis, **Go to origin** (program zero)
 in the centre where the page has no other Go-to-origin control, **Home** (the reference
@@ -158,7 +158,7 @@ rules and reasons come from `run_rules.run_enabled` (Qt-free; re-exported by `sa
 
 ## The lint
 
-`tests/test_style_lint.py` scans `mlaser/ui` and the bundled plugin UI for colour literals
+`tests/test_style_lint.py` scans `rslaser/ui` and the bundled plugin UI for colour literals
 (outside `shell/theme.py`, `style.py` and the safety colour table between the
 `# style-lint: colour table` and `# style-lint: end` comments), absolute font sizes, and literal
 layout margins and spacings other than 0. Files not migrated yet are in its `ALLOWLIST` with

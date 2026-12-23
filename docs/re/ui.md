@@ -1,8 +1,8 @@
-# Mlaser UI: reverse-engineered layout and feature map
+# Rslaser UI: reverse-engineered layout and feature map
 
-Target: Gweike **Mlaser v0.0.1.51_SP1** (`$ORIG/MainApp.exe`, internal name *NexCut*, MFC +
+Target: Gweike **Rslaser v0.0.1.51_SP1** (`$ORIG/MainApp.exe`, internal name *NexCut*, MFC +
 BCGControlBar Pro 22.1 ribbon). This document maps the original UI to the PySide6 rebuild in
-`mlaser/ui/`. **Observed** = seen in a shipped file (path/offset/function cited).
+`rslaser/ui/`. **Observed** = seen in a shipped file (path/offset/function cited).
 **Inferred** = deduced from naming, order or layout and not confirmed in code.
 
 ## 0. Sources and method
@@ -61,7 +61,7 @@ axis config/errors, `ab`/`ls`/`dog*` activation/licence (omitted, see 11).
   speed, X/Y/Z, laser power, focus, gas pressure, temperature, length sum, process time,
   pierce count). `pd862` "UI Direction" mirrors the layout (inferred).
 
-Rebuild: `mlaser/ui/mainwindow.py` (`MainWindow`), `ribbon.py` + `ribbon_spec.py`, `canvas.py`,
+Rebuild: `rslaser/ui/mainwindow.py` (`MainWindow`), `ribbon.py` + `ribbon_spec.py`, `canvas.py`,
 `panels.py`, `dialogs.py`, status bar in `MainWindow._status_bar`.
 
 ## 2. Ribbon (tabs, groups, buttons)
@@ -71,14 +71,14 @@ is **inferred** except where a decompiled builder exists. Priority: P0 must-have
 P2 later. The original's button icons are PNG strips 348/350 (Start), 351/352 (CAD tabs), 353/354
 (System analysis, observed `AddCategory(..,0x161,0x162)` in FUN_004a7d20), 355/356 (Advanced),
 441/442, 451/452 (Nest). The rebuild does not use them: each command maps to a Tabler SVG icon in
-`mlaser/ui/icons.py` (`COMMAND_ICONS`), or is a text-only button (docs/ASSETS.md). Labels below
-are the original's keys; the rebuild's English for them is in `mlaser/i18n/en.json`.
+`rslaser/ui/icons.py` (`COMMAND_ICONS`), or is a text-only button (docs/ASSETS.md). Labels below
+are the original's keys; the rebuild's English for them is in `rslaser/i18n/en.json`.
 
 ### 2.1 File (application button, `mf7`)
 | Key | Text | Pri | Rebuild |
 |---|---|---|---|
-| mf8 / mf9 / mf13 | New / Open / Import (merge) | P0 | `file.new/open/import` -> `mlaser.formats.chf.load_chf`, `mlaser.io.dxf_import.import_dxf` (lazy) |
-| mf10 / mf11 | Save / Save as (`.chf`) | P0 | `mlaser.formats.chf.save_chf` (lazy) |
+| mf8 / mf9 / mf13 | New / Open / Import (merge) | P0 | `file.new/open/import` -> `rslaser.formats.chf.load_chf`, `rslaser.io.dxf_import.import_dxf` (lazy) |
+| mf10 / mf11 | Save / Save as (`.chf`) | P0 | `rslaser.formats.chf.save_chf` (lazy) |
 | A250622_0 | Bitmap (launches `Bitmap\Bitmap.exe`, imports `newGcode.nc`/`newSVG.svg`) | P2 | not implemented |
 | A251104_0 | Import scan G-code | P2 | – |
 | A250320_0..2 | Task / Import task / Save task (`*.aut`, bundles graph+layers+breakpoint) | P2 | – |
@@ -137,7 +137,7 @@ Set (PC) IP `mf133` (IPSet.exe), Network test `mf436`, Access config `mf134`, Re
 `mf140/170/171`. P1 reconnect/IP/options; P2 rest.
 
 ### 2.8 Nest (`mf460`; builder FUN_004ad0f0, 4 panels)
-Implemented in `mlaser/ui/ext_nest.py`; engine, parameters and file format: [nest.md](nest.md).
+Implemented in `rslaser/ui/ext_nest.py`; engine, parameters and file format: [nest.md](nest.md).
 New/Save/Save-as project (`*.nestproj`), Import part `mf461`, Import sheet `mf473`, Simple nest
 `mf463`, Advanced nest `mf464` (params `mf412`, `pd_Nest_*`, `pd766..769`), Add part/sheet
 `mf465/466`, copy part/sheet/result to main view `nset_UI_*`, export to sheets `mf420`. Uses
@@ -152,7 +152,7 @@ SmartNest.dll/AutoNest.dll (`Nest_*` exports in CADModule). **P2**.
   colour drives `glColor3d` (CADModule.c ~84115).
 * **Layer colours** (observed FUN_004473c0, doubles in .rdata 0x833e50.. 0x843700), index 0..10:
   `#00FC00 #00FCFC #FC80FC #FCFC00 #00A0E8 #6E91BE #96DCE6 #B47855 #ED1C24 #999999 #E6E6E6`
-  (saved as `mlaser/ui/resources/layer_colors.json`). Names: index 0 "BackLayer"
+  (saved as `rslaser/ui/resources/layer_colors.json`). Names: index 0 "BackLayer"
   (`gp81` Bk layer), others "Layer %d" / "Engrave %d" when the layer is an engraving layer
   (`A250728_1`) (observed FUN_0057dc70; exact index offset inferred).
 * Grid columns (inferred from keys next to the layer grid code: `gp79..83`, `lp2` Power, `lp3`
@@ -160,7 +160,7 @@ SmartNest.dll/AutoNest.dll (`Nest_*` exports in CADModule). **P2**.
   plus per-layer flags `pd112..124`: Uncut, Short unlift, Unfollow, PreDrill, With film, Keep gas
   on, Direct cut, Section/Gradual/3-stage drill, Fix height, Dynamic power.
 * "Layer parameters" dialog = property grid of ~160 `GP.*` keys (section `LayerParam`, see
-  the descriptor table `mlaser/formats/data/mlaser_params.json`): Cut Basic (speed `pd125`, height `pd129`, focus `pd589`), Cut Laser
+  the descriptor table `rslaser/formats/data/rslaser_params.json`): Cut Basic (speed `pd125`, height `pd129`, focus `pd589`), Cut Laser
   (power `pd127`, freq `pd128`, peak current `pd132`), Cut Gas (type `pd130`, pressure `pd131`),
   Delay (laser on `pd126`, before/after off `pd137/138`), Adv (slow start `pd133..135`, up height
   `pd136`), first..fifth drill stages (height/focus/power/freq/current/gas/time/gradual), smooth
@@ -220,7 +220,7 @@ laser `gp44..58`, auto focus `gp100..115`, extended card `gp200..218`, EtherCAT
 Only 7 dialog templates exist and all are empty shells (RT_DIALOG 319, 331, 393, 443, 444, 448, 459,
 "MS Shell Dlg"); controls are created at run time, mostly BCGP property grids whose rows are the
 `pd*` labels (`Group.Name`) and whose storage keys are the `XX.Name` names of the descriptor
-table `mlaser/formats/data/mlaser_params.json` (1129 entries; categories GraphParam 190,
+table `rslaser/formats/data/rslaser_params.json` (1129 entries; categories GraphParam 190,
 ManuParam 192, LayerParam 164, SoftParam 75, DIParam 64, DOParam 41, LaserParam, MachineAxisConfig,
 ImportGraphParam, GasParam, ZFParam, AFParam, NestParam, FCParam, AxisParam, HomeParam, DAParam,
 ...). Earlier builds used a list scraped from string literals (`resources/params.json`, ~860
@@ -300,14 +300,14 @@ Rebuild: `MainWindow._shortcuts` and `_context_menu`; `F` = zoom fit and Ctrl+I 
 Rebuild: `canvas.CanvasView` (QGraphicsView, Y up, cosmetic pens, `pick()` nearest-segment hit
 test with 5 px tolerance, window/crossing rubber band, overlays, head marker, `start_simulation`).
 
-## 7. Bundled resources (`mlaser/ui/resources/`, `mlaser/i18n/`)
+## 7. Bundled resources (`rslaser/ui/resources/`, `rslaser/i18n/`)
 
 | Path | Content |
 |---|---|
-| `mlaser/ui/resources/icons/tabler/*.svg` + `LICENSE` | Tabler Icons 3.24.0 (MIT), only the icons the UI uses |
-| `mlaser/ui/resources/layer_colors.json` | layer colour values (3.1; facts needed to show layers as the original does) |
-| `mlaser/i18n/en.json` | mlaser's English catalogue with the map from the original's keys |
-| `mlaser/formats/data/mlaser_params.json` | parameter descriptors (keys, types, defaults, ranges, offsets; no label text) |
+| `rslaser/ui/resources/icons/tabler/*.svg` + `LICENSE` | Tabler Icons 3.24.0 (MIT), only the icons the UI uses |
+| `rslaser/ui/resources/layer_colors.json` | layer colour values (3.1; facts needed to show layers as the original does) |
+| `rslaser/i18n/en.json` | rslaser's English catalogue with the map from the original's keys |
+| `rslaser/formats/data/rslaser_params.json` | parameter descriptors (keys, types, defaults, ranges, offsets; no label text) |
 
 Earlier snapshots held 478 icons/bitmaps extracted from MainApp.exe (RT_PNG ribbon strips
 346..452, RT_BITMAP control-panel buttons 467..1457, dashboard tiles and diagrams), the 10
@@ -315,11 +315,11 @@ language files of `$ORIG/Lang`, and `params.json`. They were removed: see docs/A
 Never copied: splash/logo pictures RT_BITMAP 472 and 42885, `res/splash.bmp`,
 `File/help.bmp`, `File/logo_1.bmp`, app icon.
 
-## 8. Rebuild skeleton (`python -m mlaser.ui [--demo] [--lang zh] [file]`)
+## 8. Rebuild skeleton (`python -m rslaser.ui [--demo] [--lang zh] [file]`)
 
-* `i18n.py` Translator: `mlaser/i18n/en.json` (readable ids + a `legacy` map from the original's
+* `i18n.py` Translator: `rslaser/i18n/en.json` (readable ids + a `legacy` map from the original's
   keys, so `tr("mf15")` and `tr("cmd.machine.home")` both work), translations imported from the
-  user's own install (`mlaser.i18n.importer`), named placeholders (`format()`), live `bind()`
+  user's own install (`rslaser.i18n.importer`), named placeholders (`format()`), live `bind()`
   re-labelling, English fallback.
 * `icons.py` SVG icon engine (palette-aware, rendered at the device pixel ratio) and the
   command → Tabler icon table.
@@ -328,9 +328,9 @@ Never copied: splash/logo pictures RT_BITMAP 472 and 42885, `res/splash.bmp`,
 * `canvas.py`, `panels.py`, `dialogs.py`, `params.py`, `docops.py` (simple transforms, align,
   array, sort fallback, layer/lead/kerf assignment, demo document).
 * `facade.py` `ControllerFacade` (abstract) + `DemoController` (time-integrated simulation) +
-  `make_controller()` hook expecting `mlaser.controller.ui_adapter.UiController`.
-* Lazy imports: `mlaser.formats.chf.load_chf/save_chf`, `mlaser.io.dxf_import.import_dxf`,
-  optional `mlaser.io.svg_import.import_svg`, `mlaser.io.gcode_import.import_gcode`; if missing,
+  `make_controller()` hook expecting `rslaser.controller.ui_adapter.UiController`.
+* Lazy imports: `rslaser.formats.chf.load_chf/save_chf`, `rslaser.io.dxf_import.import_dxf`,
+  optional `rslaser.io.svg_import.import_svg`, `rslaser.io.gcode_import.import_gcode`; if missing,
   the UI logs that the importer is not available.
 * Tests: `tests/test_ui.py` (offscreen; screenshot -> `work/ui/screenshot.png`).
 
@@ -385,7 +385,7 @@ monitor phone-home (`pd518..534`, `pd870..873`, `mf225/226`, `mf242/243`, HTTP
 * Exact tab membership/order of the Start/Common/Process/Draw categories (their builder was not
   decompiled; current split follows string order + tiles).
 * Whether layer index 0 is the background layer or "Layer 1" (two code paths, FUN_0057dc70).
-* Defaults/ranges come from the descriptor tables (`mlaser_params.json`); ranges enforced
+* Defaults/ranges come from the descriptor tables (`rslaser_params.json`); ranges enforced
   elsewhere in NCModule/ParaModule (`pp0/pp1` messages) are not recovered.
 * Default canvas background and selection style; original rubber-band semantics.
 * Control panel placement (left/right) and which panes are docked by default.

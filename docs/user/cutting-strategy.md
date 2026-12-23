@@ -3,7 +3,7 @@
 These options decide *how* a sheet is cut, not what is cut: where each contour starts, whether a
 lead-in is safe, what happens to small parts that can tip in the slat bed, and how the skeleton
 and the leftover strip leave the machine. **Every option is off until you turn it on**; with all
-of them off mlaser cuts exactly as before (the frozen test jobs are bit-identical).
+of them off rslaser cuts exactly as before (the frozen test jobs are bit-identical).
 
 You find them in two places:
 
@@ -158,14 +158,14 @@ the remnant store as it was cut (not the staircase estimate) when the sheet is f
 It is cut after the parts and before the skeleton cut-up (so the cut-up lines can start in its
 kerf). It is pierced in the middle of the sheet and cut out to both edges.
 
-Sheets with cut-up or separation lines, or a tip-avoiding order, are queued as `.mlz` project
+Sheets with cut-up or separation lines, or a tip-avoiding order, are queued as `.rsz` project
 files (a `.chf` file cannot hold the cut order).
 
 ## 6. For developers
 
-`mlaser.cam.collision` (`analyse`, `fix`), `mlaser.cam.leadplace` (`LeadRules`, `candidates`,
-`place_leads`), `mlaser.cam.tipping` (`BedModel`, `analyse`, `apply`), `mlaser.nest.skeleton`
-(`strategy_lines`, `sheet_stats`) and `mlaser.services.nesting.sheet_document`. The toolpath reads
+`rslaser.cam.collision` (`analyse`, `fix`), `rslaser.cam.leadplace` (`LeadRules`, `candidates`,
+`place_leads`), `rslaser.cam.tipping` (`BedModel`, `analyse`, `apply`), `rslaser.nest.skeleton`
+(`strategy_lines`, `sheet_stats`) and `rslaser.services.nesting.sheet_document`. The toolpath reads
 two document tags: `Part.extra['cut_phase']` (0 parts, 1 tip-risk parts, 2 separation cut, 3
 cut-up; a stable reorder that keeps holes before their part) and `Part.extra['tip_risk']` /
 `Contour.extra['tip_risk']` (rapid avoidance). Tests: `tests/test_cutting_strategy.py`,

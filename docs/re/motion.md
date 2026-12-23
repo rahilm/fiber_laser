@@ -6,7 +6,7 @@ Sources:
 - `splineAnalyerVc100.dll`.
 - `JumpAddTime.txt`.
 
-Python code is in `mlaser/motion/`:
+Python code is in `rslaser/motion/`:
 - `profile.py`: 1-D profiles.
 - `planner.py`: look-ahead.
 - `interp.py`: exported interpolators, simulation and time estimate.
@@ -354,7 +354,7 @@ The rebuild matches both DLLs exactly:
   - It walks the 0xd0-byte primitives: type 1 line, 2 arc (0x48-byte arc struct at +0x20), 3 spline (uses `ISpline2DAnalyer`).
   - It builds NURBS (`CNurbsContour`) and outputs nodes of {curvature radius, s, factor}.
 - **K_X/K_Y** come from `JumpAddTime.txt [Arc2SegVelK]` (default 100) × 0.01. They are read in CADModule 0x101041d0 and stored at CInterpMrg+0x68/+0x70.
-- The smoothing and corner-rounding algorithm was recovered in phase 2: see §9 (`mlaser/motion/smooth.py`).
+- The smoothing and corner-rounding algorithm was recovered in phase 2: see §9 (`rslaser/motion/smooth.py`).
   - The rebuild runs this port by default (`MotionConfig.smooth = True`, as the original). The older
     substitute (`smooth=False`: sharp corners get R = tol·c/(1−c), c = cos(deflection/2), and line
     interiors get extra R = 1e9 points) is kept for comparison only (I).
@@ -389,7 +389,7 @@ Shipped values: `[Jump] AddTime=200`, `[Axis4Freq] Is4Freq=0`, `[LimitSamllCircl
 
 ## 9. CContoutSmooth algorithm (recovered)
 
-Code: `mlaser/motion/smooth.py` (`SmoothParams`, `ContourSmoother`, `smooth_nodes`, `smooth_path_points`, `SmoothedPath`). Tests: `tests/test_camx_smooth.py`.
+Code: `rslaser/motion/smooth.py` (`SmoothParams`, `ContourSmoother`, `smooth_nodes`, `smooth_path_points`, `SmoothedPath`). Tests: `tests/test_camx_smooth.py`.
 Addresses are MotionCtrl.dll unless prefixed "CAD" (CADModule.dll v1.3.23 copy). Tags: **O** observed, **I** inferred, **U** unknown.
 
 ### 9.1 Objects and calls
@@ -481,8 +481,8 @@ Side finding (O, not part of the smoother): right after vt[5], CInterpMrg checks
 
 ### 9.4 Curve pieces: the sample table (O, agent V)
 
-Blend (and spline) pieces are never evaluated directly. Code: `mlaser/motion/curvetable.py`
-(`CurveTable`), C runtime math: `mlaser/motion/crtmath.py`.
+Blend (and spline) pieces are never evaluated directly. Code: `rslaser/motion/curvetable.py`
+(`CurveTable`), C runtime math: `rslaser/motion/crtmath.py`.
 
 1. **Analyser curve** (splineAnalyer vt[1] 0x100bea60): the blend's control polygon and its clamped
    uniform knots i/(n-3) become a **rational** cubic openNURBS curve (m_is_rat = 1, weights 1,

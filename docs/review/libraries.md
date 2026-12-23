@@ -1,6 +1,6 @@
 # Library and platform review: what to replace, wrap or keep
 
-Scope: `<workspace>/rebuild/` (about 44.5k LOC of Python in `mlaser/`, 528 tests). This was a read-only review; no project file was changed.
+Scope: `<workspace>/rebuild/` (about 44.5k LOC of Python in `rslaser/`, 528 tests). This was a read-only review; no project file was changed.
 Library status was checked on 2026-10-18 against the PyPI JSON API, GitHub and the project docs. The GitHub and web-search rate limits hit partway through, so a few activity figures come from PyPI release cadence instead.
 
 ## 0. What I checked first
@@ -74,7 +74,7 @@ Legend:
 | S-curve profiles, segInterp/arcInterp | `motion/profile.py` 498, `interp.py` 551, `crtmath.py` 192 | **Ruckig** 0.19.4 (Community MIT; Pro commercial. In Community, intermediate waypoints are computed through a remote cloud API, so per-segment calls only); TOPP-RA 0.6.10 (MIT, Linux wheels only, no native jerk limit) | **Keep** faithful. Ruckig only inside the modern planner below | – | – | F (bit-exact) | kept; Ruckig used only inside `modern-ruckig`, per segment |
 | Look-ahead velocity planner | `motion/planner.py` 842 (CVelocityPlanning, 18/18 parity) | LinuxCNC `tp.c` (GPL-2, 2.10 adds a jerk-limited planner), grblHAL planner (GPL-3), Klipper lookahead (GPL-3): **reference only**. Ruckig per block (MIT) | **Keep** + optional **modern planner (b)**: our own block look-ahead (junction-deviation / curvature limits, ideas from the GPL planners re-derived, not copied) with Ruckig per segment for jerk-limited profiles. It must emit the same `Plan.sample` interface, so 1 ms sampling, quantisation and frames are unchanged | L | High (safety: untested hardware; validate against the simulator and real traces first) | F default; modern = (b) | **Done, optional** (Wave 2): profile `modern-ruckig` (`parity_ports/profiles/modern_motion.py`), off by default, **not validated on hardware** |
 | Contour smoothing (corner blend) | `motion/smooth.py` 1098, `curvetable.py` 736 | none suitable (openNURBS via rhino3dm evaluates splines but has no CContoutSmooth equivalent) | **Keep** | – | – | F | – |
-| Sampling, pulse quantisation, ManuItem/FIFO, frames, process items, `.chf` | `nc/*` 1750, `controller/frames.py` 771, `process.py` 1040, `formats/chf.py` 852 | – | **Keep** | – | – | F (byte-identical) | kept; packed numpy wire (`nc/packed.py`, identical); optional C kernel `mlaser-native` / profile `native-sampling` (bit-identical on all golden jobs) |
+| Sampling, pulse quantisation, ManuItem/FIFO, frames, process items, `.chf` | `nc/*` 1750, `controller/frames.py` 771, `process.py` 1040, `formats/chf.py` 852 | – | **Keep** | – | – | F (byte-identical) | kept; packed numpy wire (`nc/packed.py`, identical); optional C kernel `rslaser-native` / profile `native-sampling` (bit-identical on all golden jobs) |
 | Card client, streamer, simulator | `controller/client.py` 994, `simulator.py` 907, `nc/stream.py` 382 (stdlib sockets, threads/multiprocess) | asyncio / Qt sockets; pymodbus is not usable (the card's CExtModbus frame is custom: BE header, LE payload, own CRC) | **Keep** | – | – | F (traffic parity §7) | – |
 
 ### Devices and networking
@@ -131,13 +131,13 @@ What it does not have:
 - It does have kerf and tabs, and cut-plan travel optimisation (inner-first, NN, 2-opt).
 
 So a plugin would bring along everything this project has already built and verified: the planner, CContoutSmooth, 1 ms quantisation, FIFO streaming, process items and the cutting state machine. In return it would get a wx GUI and an element tree that don't fit a fiber-sheet workflow. The plugin would also give up:
-- PySide6 and the Mlaser-shaped UI (the ribbon, layer/craft model, `.chf` parity and lang packs);
+- PySide6 and the Rslaser-shaped UI (the ribbon, layer/craft model, `.chf` parity and lang packs);
 - control over threading for the real-time-sensitive streamer;
 - dependence on a project that is slowing down.
 
 Fiber in MeerK40t means galvo marking (Balor/JCZ). I found no gantry sheet-cutting users.
 
-**Verdict on MeerK40t:** a plugin would not beat standalone. It is reasonable, later and cheaply, to ship an *optional* MeerK40t device plugin that feeds MeerK40t CutCode into `mlaser.nc` + `controller`, if there is demand from MeerK40t users. The kernel/plugin pattern is also worth copying into the rebuild's own `ext_*` loader (entry points instead of the hard-coded `EXTENSIONS` list).
+**Verdict on MeerK40t:** a plugin would not beat standalone. It is reasonable, later and cheaply, to ship an *optional* MeerK40t device plugin that feeds MeerK40t CutCode into `rslaser.nc` + `controller`, if there is demand from MeerK40t users. The kernel/plugin pattern is also worth copying into the rebuild's own `ext_*` loader (entry points instead of the hard-coded `EXTENSIONS` list).
 
 **Other platforms:**
 
@@ -155,7 +155,7 @@ Fiber in MeerK40t means galvo marking (Balor/JCZ). I found no gantry sheet-cutti
 - **CypCut and SheetCAM** are the commercial references for features, not code sources.
 - No open-source gantry fiber sheet-cutting CAM/controller exists. The rebuild would be filling that gap, which argues for keeping it standalone and well-modularised (see the next paragraph) rather than subordinate to a host.
 
-**Make it embeddable.** `mlaser.cam` → `mlaser.motion` → `mlaser.nc` → `mlaser.controller` is already Qt-free. Publishing it as a headless library with a stable `Document → Job → stream` API is the best way to "integrate with" other platforms: a MeerK40t or Rayforge driver, or a CLI. It also costs little.
+**Make it embeddable.** `rslaser.cam` → `rslaser.motion` → `rslaser.nc` → `rslaser.controller` is already Qt-free. Publishing it as a headless library with a stable `Document → Job → stream` API is the best way to "integrate with" other platforms: a MeerK40t or Rayforge driver, or a CLI. It also costs little.
 
 ## 3. Top recommendations (in priority order)
 

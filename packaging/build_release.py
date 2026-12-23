@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Cross-OS release packager, binary auditor, and smoke runner for pure-Rust mlaser.
+"""Cross-OS release packager, binary auditor, and smoke runner for pure-Rust rslaser.
 
 Produces clean release archives in target/dist/:
-  - Linux / Windows: target/dist/mlaser-<version>-<os>-<arch>.{tar.gz,zip}
-  - macOS arm64:     target/dist/mlaser-<version>-macos-aarch64.tar.gz (mlaser.app bundle)
+  - Linux / Windows: target/dist/rslaser-<version>-<os>-<arch>.{tar.gz,zip}
+  - macOS arm64:     target/dist/rslaser-<version>-macos-aarch64.tar.gz (rslaser.app bundle)
 Plus:
   - target/dist/SHA256SUMS
   - target/dist/build-info.json
@@ -11,7 +11,7 @@ Plus:
 Usage:
   python3 packaging/build_release.py --smoke
   python3 packaging/build_release.py --target aarch64-apple-darwin --stage-only
-  # (run packaging/macos/sign_macos.sh target/dist/stage/mlaser.app)
+  # (run packaging/macos/sign_macos.sh target/dist/stage/rslaser.app)
   python3 packaging/build_release.py --target aarch64-apple-darwin --skip-stage --smoke
 """
 from __future__ import annotations
@@ -47,17 +47,17 @@ REQUIRED_ASSETS = (
     "fonts/OFL-NotoSansArabic.txt",
     "fonts/OFL-NotoSansCJK.txt",
     "i18n/en.json",
-    "params/mlaser_params.json",
+    "params/rslaser_params.json",
     "ui/layer_colors.json",
-    "ui/icons/app/mlaser.svg",
+    "ui/icons/app/rslaser.svg",
     "ui/icons/tabler/LICENSE",
 )
 
-BINARIES = ("mlaser", "mlaser-cli", "mlaser-cardsim")
+BINARIES = ("rslaser", "rslaser-cli", "rslaser-cardsim")
 
 MIT_LICENSE_TEXT = """MIT License
 
-Copyright (c) mlaser contributors
+Copyright (c) rslaser contributors
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -156,13 +156,13 @@ def write_licenses(lic_dir: Path, assets_dir: Path, version: str) -> None:
     shutil.copy2(assets_dir / "fonts/OFL-NotoSansArabic.txt", lic_dir / "OFL-NotoSansArabic.txt")
     shutil.copy2(assets_dir / "fonts/OFL-NotoSansCJK.txt", lic_dir / "OFL-NotoSansCJK.txt")
     shutil.copy2(assets_dir / "ui/icons/tabler/LICENSE", lic_dir / "Tabler-Icons-LICENSE.txt")
-    (lic_dir / "mlaser-LICENSE.txt").write_text(MIT_LICENSE_TEXT, encoding="utf-8")
+    (lic_dir / "rslaser-LICENSE.txt").write_text(MIT_LICENSE_TEXT, encoding="utf-8")
 
     jagua_ver = read_crate_version(ROOT / "Cargo.lock", "jagua-rs")
-    third_party = f"""mlaser {version} — Third-Party License Summary
+    third_party = f"""rslaser {version} — Third-Party License Summary
 ==============================================
 
-mlaser is a 100% pure-Rust, C++-free build (zero libstdc++, libc++, OpenSSL,
+rslaser is a 100% pure-Rust, C++-free build (zero libstdc++, libc++, OpenSSL,
 GEOS, Clipper2, Qt, or PySide6 dependencies). All dependency licenses are
 enforced by `deny.toml` via `cargo-deny`.
 
@@ -235,7 +235,7 @@ def stage_bundle(
     packaged_bins: list[Path] = []
 
     if os_name == "macos":
-        bundle_dir = stage_root / "mlaser.app"
+        bundle_dir = stage_root / "rslaser.app"
         contents = bundle_dir / "Contents"
         macos_dir = contents / "MacOS"
         res_dir = contents / "Resources"
@@ -260,7 +260,7 @@ def stage_bundle(
         shutil.copy2(ROOT / "README.md", res_dir / "README.md")
         write_internal_sha256sums(res_dir)
     else:
-        bundle_name = f"mlaser-{version}-{os_name}-{arch}"
+        bundle_name = f"rslaser-{version}-{os_name}-{arch}"
         bundle_dir = stage_root / bundle_name
         bundle_dir.mkdir(parents=True, exist_ok=True)
 
@@ -286,9 +286,9 @@ def stage_bundle(
             apps_dir.mkdir(parents=True, exist_ok=True)
             udev_dir.mkdir(parents=True, exist_ok=True)
             icons_dir.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(PACKAGING / "linux" / "io.github.mlaser.desktop", apps_dir / "io.github.mlaser.desktop")
-            shutil.copy2(PACKAGING / "linux" / "99-mlaser-xhc-pendant.rules", udev_dir / "99-mlaser-xhc-pendant.rules")
-            shutil.copy2(assets_src / "ui" / "icons" / "app" / "mlaser.svg", icons_dir / "io.github.mlaser.svg")
+            shutil.copy2(PACKAGING / "linux" / "io.github.rslaser.desktop", apps_dir / "io.github.rslaser.desktop")
+            shutil.copy2(PACKAGING / "linux" / "99-rslaser-xhc-pendant.rules", udev_dir / "99-rslaser-xhc-pendant.rules")
+            shutil.copy2(assets_src / "ui" / "icons" / "app" / "rslaser.svg", icons_dir / "io.github.rslaser.svg")
 
         write_internal_sha256sums(bundle_dir)
 
@@ -299,10 +299,10 @@ def locate_staged(stage_root: Path, version: str, target: str) -> tuple[Path, li
     os_name, arch, _ext, is_win = TARGET_MAP[target]
     exe_suffix = ".exe" if is_win else ""
     if os_name == "macos":
-        bundle_dir = stage_root / "mlaser.app"
+        bundle_dir = stage_root / "rslaser.app"
         bins = [bundle_dir / "Contents" / "MacOS" / f"{n}{exe_suffix}" for n in BINARIES]
     else:
-        bundle_dir = stage_root / f"mlaser-{version}-{os_name}-{arch}"
+        bundle_dir = stage_root / f"rslaser-{version}-{os_name}-{arch}"
         bins = [bundle_dir / f"{n}{exe_suffix}" for n in BINARIES]
     if not bundle_dir.is_dir():
         raise SystemExit(f"build_release: staged bundle not found: {bundle_dir}")
@@ -320,7 +320,7 @@ def run_audits(packaged_bins: list[Path], prestrip_bins: list[Path]) -> dict[str
         raise SystemExit(f"build_release: check_zero_cpp.py failed ({zc.returncode})")
     zc_data = json.loads(zc.stdout)
 
-    fma_targets = [str(p) for p in prestrip_bins if p.name.startswith(("mlaser-cli", "mlaser")) and "cardsim" not in p.name]
+    fma_targets = [str(p) for p in prestrip_bins if p.name.startswith(("rslaser-cli", "rslaser")) and "cardsim" not in p.name]
     fma_cmd = [sys.executable, str(PACKAGING / "check_no_fma.py"), "--json", *fma_targets]
     fm = subprocess.run(fma_cmd, capture_output=True, text=True)
     if fm.returncode != 0:
@@ -332,27 +332,27 @@ def run_audits(packaged_bins: list[Path], prestrip_bins: list[Path]) -> dict[str
 
 def run_smoke(packaged_bins: list[Path], expected_version: str) -> dict[str, Any]:
     by_stem = {p.stem: p for p in packaged_bins}
-    gui = by_stem["mlaser"]
-    cli = by_stem["mlaser-cli"]
-    cardsim = by_stem["mlaser-cardsim"]
+    gui = by_stem["rslaser"]
+    cli = by_stem["rslaser-cli"]
+    cardsim = by_stem["rslaser-cardsim"]
 
     results: dict[str, Any] = {}
 
     r_gui = subprocess.run([str(gui), "--smoke-test"], capture_output=True, text=True, timeout=60)
     if r_gui.returncode != 0 or "smoke-test OK" not in (r_gui.stdout + r_gui.stderr):
         raise SystemExit(
-            f"build_release: mlaser --smoke-test failed (rc={r_gui.returncode}): "
+            f"build_release: rslaser --smoke-test failed (rc={r_gui.returncode}): "
             f"{r_gui.stdout}{r_gui.stderr}"
         )
-    results["mlaser_smoke_test"] = r_gui.stdout.strip()
+    results["rslaser_smoke_test"] = r_gui.stdout.strip()
 
     r_ver = subprocess.run([str(cli), "--version"], capture_output=True, text=True, timeout=30)
     if r_ver.returncode != 0 or expected_version not in r_ver.stdout:
         raise SystemExit(
-            f"build_release: mlaser-cli --version failed (rc={r_ver.returncode}): "
+            f"build_release: rslaser-cli --version failed (rc={r_ver.returncode}): "
             f"{r_ver.stdout}{r_ver.stderr}"
         )
-    results["mlaser_cli_version"] = r_ver.stdout.strip()
+    results["rslaser_cli_version"] = r_ver.stdout.strip()
 
     sample = ROOT / "test-fixtures" / "files" / "sample.svg"
     if not sample.is_file():
@@ -365,28 +365,28 @@ def run_smoke(packaged_bins: list[Path], expected_version: str) -> dict[str, Any
     )
     if r_cmp.returncode != 0:
         raise SystemExit(
-            f"build_release: mlaser-cli compile failed (rc={r_cmp.returncode}): "
+            f"build_release: rslaser-cli compile failed (rc={r_cmp.returncode}): "
             f"{r_cmp.stdout}{r_cmp.stderr}"
         )
     cmp_json = json.loads(r_cmp.stdout)
     frames = int(cmp_json.get("data", {}).get("job", {}).get("frames", 0))
     if not cmp_json.get("ok") or frames <= 0:
-        raise SystemExit(f"build_release: mlaser-cli compile returned unexpected payload: {cmp_json}")
-    results["mlaser_cli_compile"] = {"sample": sample.name, "frames": frames}
+        raise SystemExit(f"build_release: rslaser-cli compile returned unexpected payload: {cmp_json}")
+    results["rslaser_cli_compile"] = {"sample": sample.name, "frames": frames}
 
     r_sim = subprocess.run([str(cardsim), "--help"], capture_output=True, text=True, timeout=30)
     if r_sim.returncode != 0:
         raise SystemExit(
-            f"build_release: mlaser-cardsim --help failed (rc={r_sim.returncode}): "
+            f"build_release: rslaser-cardsim --help failed (rc={r_sim.returncode}): "
             f"{r_sim.stdout}{r_sim.stderr}"
         )
-    results["mlaser_cardsim_help"] = "ok"
+    results["rslaser_cardsim_help"] = "ok"
     return results
 
 
 def make_archive(bundle_dir: Path, dist_dir: Path, version: str, target: str) -> Path:
     os_name, arch, ext, _is_win = TARGET_MAP[target]
-    archive_path = dist_dir / f"mlaser-{version}-{os_name}-{arch}.{ext}"
+    archive_path = dist_dir / f"rslaser-{version}-{os_name}-{arch}.{ext}"
     if archive_path.exists():
         archive_path.unlink()
 
@@ -435,7 +435,7 @@ def write_dist_sha256sums(dist_dir: Path) -> Path:
 
 def write_summary(path: Path, info: dict[str, Any]) -> None:
     lines = [
-        f"## mlaser {info['version']} (`{info['target']}`)",
+        f"## rslaser {info['version']} (`{info['target']}`)",
         "",
         f"- Archive: `{info.get('archive', '(stage-only)')}` ({info.get('archive_size_bytes', 0):,} bytes)",
         f"- SHA-256: `{info.get('archive_sha256', 'n/a')}`",
@@ -526,7 +526,7 @@ def main(argv: list[str] | None = None) -> int:
             f"({info['archive_size_bytes']:,} bytes, sha256={info['archive_sha256']})"
         )
     if "smoke" in info:
-        print(f"build_release: smoke OK ({info['smoke']['mlaser_smoke_test']}; compile frames={info['smoke']['mlaser_cli_compile']['frames']})")
+        print(f"build_release: smoke OK ({info['smoke']['rslaser_smoke_test']}; compile frames={info['smoke']['rslaser_cli_compile']['frames']})")
     return 0
 
 

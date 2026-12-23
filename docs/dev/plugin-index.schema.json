@@ -1,11 +1,11 @@
 {
  "$schema": "https://json-schema.org/draft/2020-12/schema",
  "$id": "https://github.com/rahilm/fiber_laser/blob/main/docs/dev/plugin-index.schema.json",
- "title": "mlaser plugin repository index (PLUGIN_STANDARD.md section 6)",
+ "title": "rslaser plugin repository index (PLUGIN_STANDARD.md section 6)",
  "type": "object",
  "required": ["format", "version", "plugins"],
  "properties": {
-  "format": {"const": "mlaser-plugin-index"},
+  "format": {"const": "rslaser-plugin-index"},
   "version": {"const": 1},
   "name": {"type": "string", "maxLength": 200},
   "homepage": {"type": "string", "maxLength": 2000},
@@ -41,7 +41,7 @@
     "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
     "size": {"type": "integer", "minimum": 0, "maximum": 100000000},
     "api": {"type": "string", "maxLength": 512, "description": "PEP 440 specifier against the plugin API"},
-    "mlaser": {"type": "string", "maxLength": 512, "description": "PEP 440 specifier against the application"},
+    "rslaser": {"type": "string", "maxLength": 512, "description": "PEP 440 specifier against the application"},
     "entry": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_.]*(:[A-Za-z_][A-Za-z0-9_.]*)?$"},
     "requires": {"type": "array", "maxItems": 100, "items": {"type": "string", "maxLength": 1024}},
     "permissions": {"$ref": "#/$defs/permissions"},

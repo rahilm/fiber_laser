@@ -1,0 +1,77 @@
+name: Release .rsplugin
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain with wasm32-unknown-unknown target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Build zero-WASI guest module
+        run: cargo build --release --target wasm32-unknown-unknown
+
+      - name: Run unit tests on host
+        run: cargo test --lib
+
+      - name: Install rsplugin-packer
+        run: cargo install --path ../rsplugin-packer
+
+      - name: Write signing key from secret
+        env:
+          RSPLUGIN_SIGNING_KEY: ${{ secrets.RSPLUGIN_SIGNING_KEY }}
+        run: |
+          mkdir -p dist
+          if [ -n "$RSPLUGIN_SIGNING_KEY" ]; then
+            printf '%s\n' "$RSPLUGIN_SIGNING_KEY" > "${{ runner.temp }}/signing.key"
+            chmod 600 "${{ runner.temp }}/signing.key"
+          fi
+
+      - name: Pack, encode WIT component, and sign .rsplugin
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [ -z "$VERSION" ] || [ "$VERSION" = "main" ]; then VERSION="0.1.0"; fi
+          OUT="dist/rslaser-box-maker-${VERSION}.rsplugin"
+          SIGN_ARG=""
+          if [ -f "${{ runner.temp }}/signing.key" ]; then
+            SIGN_ARG="--signing-key ${{ runner.temp }}/signing.key"
+          fi
+          rsplugin-packer pack \
+            --manifest rslaser-plugin.toml \
+            --wasm target/wasm32-unknown-unknown/release/box_maker.wasm \
+            --wit wit/rslaser-plugin.wit \
+            --world rslaser-plugin \
+            --icon icon.svg \
+            $SIGN_ARG \
+            --output "$OUT"
+          rm -f "${{ runner.temp }}/signing.key"
+          rsplugin-packer verify "$OUT"
+          rsplugin-packer index "$OUT" \
+            --output dist/rslaser-plugin-index.json \
+            --sha256sums dist/SHA256SUMS \
+            --name "rslaser Box Maker Plugin" \
+            --source "${{ github.server_url }}/${{ github.repository }}" \
+            --license MIT \
+            --published "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+      - name: Upload release artifacts
+        uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          files: |
+            dist/*.rsplugin
+            dist/rslaser-plugin-index.json
+            dist/SHA256SUMS

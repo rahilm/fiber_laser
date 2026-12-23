@@ -23,15 +23,15 @@ command palette finds it as *Settings* (`app.settings`; `app.options` opens the 
 * Unit-bearing values are shown in your display units (Settings › General); they are always stored in
   millimetres.
 * Values are stored in `config.json` in the user configuration folder (see
-  [Importing your Mlaser setup](importing-mlaser-setup.md) for the original program's files).
+  [Importing your Rslaser setup](importing-rslaser-setup.md) for the original program's files).
   When you import an original installation, the Options values you had changed there are taken
   into the matching settings once.
 * Every start that reads `config.json` without an error keeps a copy of it as `config.json.bak`.
   If `config.json` cannot be read, is damaged (a power cut, a hand edit with a mistake) or was
-  written by a newer version of mlaser, mlaser starts on the default settings, keeps a copy of
+  written by a newer version of rslaser, rslaser starts on the default settings, keeps a copy of
   the file as `config.json.bad-<date>-<time>` and shows a notice before anything else:
   **Restore last good settings** (from `config.json.bak`), **Continue with default settings**
-  or **Quit mlaser**.  Until you answer, the file is not changed and arming the laser is refused.
+  or **Quit rslaser**.  Until you answer, the file is not changed and arming the laser is refused.
   After continuing with the defaults, commission the machine again (step scale, Safety I/O).
 
 The tables below list every setting: its key (for scripts and `config.json`), its default and
@@ -45,7 +45,7 @@ Also on this page: the display units (metric or imperial, and per-quantity overr
 
 | Setting | Key | Default | What it does |
 |---|---|---|---|
-| Language | `shell.language` | system language | The language of the interface. System language follows the computer's language when mlaser has texts for it, else English. Other languages can be imported from an original Mlaser installation. Operator mode can change it. |
+| Language | `shell.language` | system language | The language of the interface. System language follows the computer's language when rslaser has texts for it, else English. Other languages can be imported from an original Rslaser installation. Operator mode can change it. |
 | Open the last drawing at start | `app.reopen_last` | off | At start, open the drawing that was open last. Off by default: a machine should start with an empty drawing unless you ask for one. Operator mode can change it. Applies after restart. |
 | Autosave interval | `plugin.ext_project.autosave_interval_s` | 120 s | How often a changed project is saved to the recovery file (0 = never). The recovery file is offered after a crash. |
 
@@ -178,15 +178,15 @@ The one-shot tools (array, fill, round corners, fly-cut, bridge…) are operatio
 | Accept uploaded drawings | `plugin.ext_automation.uploads` | on | Clients may upload drawings. Read-only here: Edit in Automation API settings. |
 | Job folders | `plugin.ext_automation.job_folders` | (empty) | Folders watched for new jobs (separated by ;). Read-only here: Edit in Automation API settings. |
 | Largest upload (MB) | `plugin.ext_automation.max_upload_mb` | 20 | The largest drawing a client may upload. Read-only here: Edit in Automation API settings. |
-| Check for updates at start | `plugin.ext_diag.update_check` | off | Off by default. When on, mlaser asks GitHub once at start whether a newer release exists and shows a notice with a link. Nothing is downloaded or installed, and no identifier is sent. Help › Check for updates asks at any time. |
+| Check for updates at start | `plugin.ext_diag.update_check` | off | Off by default. When on, rslaser asks GitHub once at start whether a newer release exists and shows a notice with a link. Nothing is downloaded or installed, and no identifier is sent. Help › Check for updates asks at any time. |
 
 ### Update check: exactly what is sent
 
 Neither the setting above nor **Help › Check for updates** is ever switched on or offered
-automatically. When you use one of them, mlaser makes **one** HTTPS request, in the background:
+automatically. When you use one of them, rslaser makes **one** HTTPS request, in the background:
 
 * `GET https://api.github.com/repos/rahilm/fiber_laser/releases?per_page=20`
-* headers: `User-Agent: mlaser-update-check` (no version, no operating system, no identifier),
+* headers: `User-Agent: rslaser-update-check` (no version, no operating system, no identifier),
   `Accept: application/vnd.github+json`, `Accept-Encoding: identity`, plus the `Host` and
   `Connection` headers Python adds; no cookie, no token, no body.
 * a redirect is followed only to `api.github.com`; 10 s timeout; at most 2 MB read; no retry.

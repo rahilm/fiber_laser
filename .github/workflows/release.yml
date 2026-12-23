@@ -64,8 +64,8 @@ jobs:
         with:
           workspaces: |
             .
-            sdk/mlplugin-packer
-            plugins/mlaser-gamepad
+            sdk/rsplugin-packer
+            plugins/rslaser-gamepad
           key: release-${{ matrix.target }}-v3-addons
 
       - name: Build core release binaries (plugin-free core workspace)
@@ -74,31 +74,8 @@ jobs:
           CARGO_PROFILE_RELEASE_DEBUG: "1"
         run: cargo build --workspace --release --target ${{ matrix.target }}
 
-      - name: Build and verify standalone Gamepad native-IPC .mlplugin add-on
-        shell: bash
-        run: |
-          set -euo pipefail
-          case "${{ matrix.target }}" in
-            x86_64-unknown-linux-gnu)  PLATFORM="linux-x86_64"; EXT="" ;;
-            aarch64-unknown-linux-gnu) PLATFORM="linux-aarch64"; EXT="" ;;
-            x86_64-pc-windows-msvc)    PLATFORM="windows-x86_64"; EXT=".exe" ;;
-            aarch64-apple-darwin)      PLATFORM="macos-aarch64"; EXT="" ;;
-            *) echo "unknown target ${{ matrix.target }}"; exit 1 ;;
-          esac
-          cargo build --manifest-path plugins/mlaser-gamepad/Cargo.toml --release --target ${{ matrix.target }}
-          cargo build --manifest-path sdk/mlplugin-packer/Cargo.toml --release
-          GAMEPAD_BIN="plugins/mlaser-gamepad/target/${{ matrix.target }}/release/mlaser-gamepad-addon${EXT}"
-          python packaging/check_zero_cpp.py --lockfile plugins/mlaser-gamepad/Cargo.lock "$GAMEPAD_BIN"
-          mkdir -p target/dist/addons
-          PACKER="sdk/mlplugin-packer/target/release/mlplugin-packer${EXT}"
-          "$PACKER" pack-native \
-            --manifest plugins/mlaser-gamepad/mlaser-plugin.toml \
-            --binary "$GAMEPAD_BIN" \
-            --entry-name "mlaser-gamepad-addon${EXT}" \
-            --platform "$PLATFORM" \
-            --icon plugins/mlaser-gamepad/icon.svg \
-            --output "target/dist/addons/mlaser-gamepad-0.1.0-${PLATFORM}.mlplugin"
-          "$PACKER" verify "target/dist/addons/mlaser-gamepad-0.1.0-${PLATFORM}.mlplugin"
+      - name: Build and verify standalone Gamepad native-IPC .rsplugin add-on
+        run: python packaging/build_addons.py --target ${{ matrix.target }} --mode release-native
 
       - name: Stage macOS/Windows release bundle
         if: runner.os == 'macOS' || runner.os == 'Windows'
@@ -117,7 +94,7 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
-        run: ./packaging/macos/sign_macos.sh target/dist/stage/mlaser.app
+        run: ./packaging/macos/sign_macos.sh target/dist/stage/rslaser.app
 
       - name: Sign Windows binaries (hook placeholder when Azure Trusted Signing is configured)
         if: runner.os == 'Windows' && env.HAVE_WIN_SIGNING == 'true'
@@ -141,64 +118,46 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: mlaser-${{ matrix.target }}
+          name: rslaser-${{ matrix.target }}
           path: |
-            target/dist/mlaser-*.tar.gz
-            target/dist/mlaser-*.zip
+            target/dist/rslaser-*.tar.gz
+            target/dist/rslaser-*.zip
             target/dist/build-info.json
           if-no-files-found: error
           retention-days: 14
 
       - uses: actions/upload-artifact@v4
         with:
-          name: mlaser-addon-gamepad-${{ matrix.target }}
-          path: target/dist/addons/*.mlplugin
+          name: rslaser-addon-gamepad-${{ matrix.target }}
+          path: target/dist/addons/*.rsplugin
           if-no-files-found: error
           retention-days: 14
 
   sdk-plugin:
-    name: addons / universal wasm .mlplugin artifacts (onshape + box-maker)
+    name: addons / universal wasm .rsplugin artifacts (onshape + box-maker)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
-            sdk/mlplugin-packer
-            sdk/mlaser-plugin-template
-            plugins/mlaser-onshape
+            sdk/rsplugin-packer
+            sdk/rslaser-plugin-template
+            plugins/rslaser-onshape
           key: release-addons-wasm32
-      - name: Build and package WIT Component .mlplugin add-ons
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p target/dist/sdk
-          cargo build --manifest-path sdk/mlaser-plugin-template/Cargo.toml --target wasm32-unknown-unknown --release
-          cargo build --manifest-path plugins/mlaser-onshape/Cargo.toml --target wasm32-unknown-unknown --release
-          cargo build --manifest-path sdk/mlplugin-packer/Cargo.toml --release
-          PACKER="sdk/mlplugin-packer/target/release/mlplugin-packer"
-          "$PACKER" pack \
-            --manifest sdk/mlaser-plugin-template/mlaser-plugin.toml \
-            --wasm sdk/mlaser-plugin-template/target/wasm32-unknown-unknown/release/box_maker.wasm \
-            --wit wit/mlaser-plugin.wit \
-            --icon sdk/mlaser-plugin-template/icon.svg \
-            --output target/dist/sdk/mlaser-box-maker-0.1.0.mlplugin
-          "$PACKER" verify target/dist/sdk/mlaser-box-maker-0.1.0.mlplugin
-          "$PACKER" pack \
-            --manifest plugins/mlaser-onshape/mlaser-plugin.toml \
-            --wasm plugins/mlaser-onshape/target/wasm32-unknown-unknown/release/onshape.wasm \
-            --wit wit/mlaser-plugin.wit \
-            --icon plugins/mlaser-onshape/icon.svg \
-            --output target/dist/sdk/mlaser-onshape-0.1.0.mlplugin
-          "$PACKER" verify target/dist/sdk/mlaser-onshape-0.1.0.mlplugin
+      - name: Build and package WIT Component .rsplugin add-ons
+        run: python packaging/build_addons.py --mode release-wasm
       - uses: actions/upload-artifact@v4
         with:
-          name: mlaser-addons-wasm
-          path: target/dist/sdk/*.mlplugin
+          name: rslaser-addons-wasm
+          path: target/dist/sdk/*.rsplugin
           if-no-files-found: error
           retention-days: 14
 
@@ -218,25 +177,25 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Build mlplugin-packer, generate mlaser-plugin-index.json, and compute SHA256SUMS
+      - name: Build rsplugin-packer, generate rslaser-plugin-index.json, and compute SHA256SUMS
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --manifest-path sdk/mlplugin-packer/Cargo.toml --release
-          PACKER="sdk/mlplugin-packer/target/release/mlplugin-packer"
+          cargo build --manifest-path sdk/rsplugin-packer/Cargo.toml --release
+          PACKER="sdk/rsplugin-packer/target/release/rsplugin-packer"
           mkdir -p dist
-          find release-artifacts -type f \( -name 'mlaser-*.tar.gz' -o -name 'mlaser-*.zip' -o -name '*.mlplugin' \) \
+          find release-artifacts -type f \( -name 'rslaser-*.tar.gz' -o -name 'rslaser-*.zip' -o -name '*.rsplugin' \) \
             -exec cp {} dist/ \;
-          "$PACKER" index dist/*.mlplugin \
-            --output dist/mlaser-plugin-index.json \
-            --name "mlaser Official Add-on Repository" \
+          "$PACKER" index dist/*.rsplugin \
+            --output dist/rslaser-plugin-index.json \
+            --name "rslaser Official Add-on Repository" \
             --homepage "https://github.com/${{ github.repository }}" \
             --source "https://github.com/${{ github.repository }}" \
             --license MIT
           (
             cd dist
             shopt -s nullglob
-            files=(mlaser-*.tar.gz mlaser-*.zip *.mlplugin mlaser-plugin-index.json)
+            files=(rslaser-*.tar.gz rslaser-*.zip *.rsplugin rslaser-plugin-index.json)
             sha256sum "${files[@]}" | sort -k2 > SHA256SUMS
             cat SHA256SUMS
           )
@@ -245,10 +204,10 @@ jobs:
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: |
-            dist/mlaser-*.tar.gz
-            dist/mlaser-*.zip
-            dist/*.mlplugin
-            dist/mlaser-plugin-index.json
+            dist/rslaser-*.tar.gz
+            dist/rslaser-*.zip
+            dist/*.rsplugin
+            dist/rslaser-plugin-index.json
             dist/SHA256SUMS
 
       - uses: actions/upload-artifact@v4
@@ -264,8 +223,8 @@ jobs:
         with:
           generate_release_notes: true
           files: |
-            dist/mlaser-*.tar.gz
-            dist/mlaser-*.zip
-            dist/*.mlplugin
-            dist/mlaser-plugin-index.json
+            dist/rslaser-*.tar.gz
+            dist/rslaser-*.zip
+            dist/*.rsplugin
+            dist/rslaser-plugin-index.json
             dist/SHA256SUMS

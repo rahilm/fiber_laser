@@ -1,6 +1,6 @@
 # Labels, job tickets and part-ID marking
 
-Parts from several orders often share one sheet and must be sorted after cutting. mlaser can
+Parts from several orders often share one sheet and must be sorted after cutting. rslaser can
 print a label for every part, a job ticket for every queued sheet, a label for every remnant,
 and etch each part's id into the part itself. All labels are PDF files: print them on any
 printer, including label printers that print PDF.
@@ -82,9 +82,9 @@ keyboard) reproduces them anywhere:
 
 | Label | QR text |
 |---|---|
-| part | `mlaser:part:<part id>;n=<copy>;o=<order>;q=<queue entry>` (empty fields are left out) |
-| job ticket | `mlaser:queue:<queue entry id>` |
-| remnant | `mlaser:remnant:<remnant id>` |
+| part | `rslaser:part:<part id>;n=<copy>;o=<order>;q=<queue entry>` (empty fields are left out) |
+| job ticket | `rslaser:queue:<queue entry id>` |
+| remnant | `rslaser:remnant:<remnant id>` |
 
 Your own tools (an ERP, a spreadsheet) can read them; they never control the machine.
 
@@ -93,7 +93,7 @@ Your own tools (an ERP, a spreadsheet) can read them; they never control the mac
 *Etch part IDs* writes each part's id (its name, else `P` and its number) as single-line
 text inside the part, so the parts can be sorted without labels:
 
-* the text uses mlaser's own single-stroke font (letters A-Z, digits and `- _ . / # :`;
+* the text uses rslaser's own single-stroke font (letters A-Z, digits and `- _ . / # :`;
   lower case is engraved as upper case, other characters as `?`): the beam traces each stroke
   once;
 * it is placed where it fits best: the largest height between **Smallest** and **Largest
@@ -118,7 +118,7 @@ any marking record). Create one in the Technology workspace by copying a cutting
 setting low power, no pierce stage and the gas you engrave with; add the rule
 `"kind": "marking"` to it.
 
-Without a marking record mlaser uses **example** values: speed 150 mm/s, peak power 20 %, duty
+Without a marking record rslaser uses **example** values: speed 150 mm/s, peak power 20 %, duty
 30 %, 5000 Hz, air at 0.5 bar, cut height 1 mm, no pierce. These are not tested values: the log
 says so every time. **Check them on a scrap sheet first**: too much power cuts through instead
 of marking, and a thin part may then fall out or tip.

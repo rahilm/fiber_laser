@@ -25,13 +25,13 @@ window over sizes, dock widths, a larger font and 2x scale: see [Responsive layo
 random and sample jobs, motion, orders). `tools/make_goldens.py --check` must stay bit
 identical on CPython 3.12 after every change outside a declared new `ParityProfile`; regenerate
 only after a reviewed behaviour change. 3.13 and 3.14 are checked as information
-(`MLASER_GOLDEN_ANY_PYTHON=1`, ubuntu jobs of CI).
+(`RSLASER_GOLDEN_ANY_PYTHON=1`, ubuntu jobs of CI).
 
 The default profile runs the emitter loop on the C kernel when it is built
 ([NATIVE_KERNEL.md](NATIVE_KERNEL.md)); the goldens pin both implementations, so CI runs them
-twice, `MLASER_NATIVE=1 pytest -m golden` and `MLASER_NATIVE=0 pytest -m golden`, on Linux,
+twice, `RSLASER_NATIVE=1 pytest -m golden` and `RSLASER_NATIVE=0 pytest -m golden`, on Linux,
 Windows and macOS, plus `tools/native_parity.py` (kernel vs Python port on all golden jobs,
-exact). The CI test job sets `MLASER_NATIVE=1`, so a platform where the kernel did not build
+exact). The CI test job sets `RSLASER_NATIVE=1`, so a platform where the kernel did not build
 or fails its self-check fails instead of silently testing the Python port.
 
 ## Goldens on Windows and macOS
@@ -90,7 +90,7 @@ prints where a replay first diverges).
 ## Test data and the original's files
 
 The repository contains no file from the original's install (docs/ASSETS.md). The test data is
-our own: `tests/data/chf/*.chf` are written by `tools/make_test_chf.py` from mlaser's model (a v9
+our own: `tests/data/chf/*.chf` are written by `tools/make_test_chf.py` from rslaser's model (a v9
 drawing with a scan graph, groups, crafts, splines, arcs and text, and a v5 drawing; `--check`
 verifies they are current), `tests/data/appdir/` holds hand-written state files in the
 original's formats (same layout as the install folder), `tests/data/lang_fixture/` a synthetic
@@ -98,7 +98,7 @@ language folder.
 
 Tests that check the ORIGINAL program's own files byte for byte (its autosave drawings, state
 files, calibration table, firmware, G-code sample) read them from a local copy of the install:
-`MLASER_VENDOR_SAMPLES=<install folder>` (default: the extracted download used for the
+`RSLASER_VENDOR_SAMPLES=<install folder>` (default: the extracted download used for the
 reconstruction, if it exists; empty disables them). Without it they skip, like the parity
 tests. `tests/vendor_samples.py` has the helpers (`requires("File/autosave.chf")`,
 `vendor_file(rel)`).
@@ -106,8 +106,8 @@ tests. `tests/vendor_samples.py` has the helpers (`requires("File/autosave.chf")
 ## Contract for every commit
 
 * `tools/make_goldens.py --check` bit identical (3.12; with the C kernel, and with
-  `MLASER_NATIVE=0` after a change to the emitter loop or the kernel);
-* after a change to the emitter loop or `mlaser/_native`: `tools/native_parity.py` 0 differences;
+  `RSLASER_NATIVE=0` after a change to the emitter loop or the kernel);
+* after a change to the emitter loop or `rslaser/_native`: `tools/native_parity.py` 0 differences;
 * the default suite green;
 * `pytest -m "safety or parity"` green (a timing test may flake on a loaded host: rerun once);
 * `tools/command_coverage.py`: no unimplemented, raising or duplicate command (also run by
@@ -116,14 +116,14 @@ tests. `tests/vendor_samples.py` has the helpers (`requires("File/autosave.chf")
 * `uvx ruff@0.17.1 check .` reports 0 findings (the CI job *lint* fails otherwise; rule set and
   per-file ignores in `pyproject.toml`);
 * a broad handler (`except Exception`) states its reason: `# noqa: BLE001 - why`; code that only
-  ignores a failure uses `mlaser._swallow.swallow(log, what)`, which logs it
-  (`tests/test_broad_excepts.py`: every reason in `mlaser/services` and the run screens, and the
+  ignores a failure uses `rslaser._swallow.swallow(log, what)`, which logs it
+  (`tests/test_broad_excepts.py`: every reason in `rslaser/services` and the run screens, and the
   reasonless ones elsewhere only become fewer);
 * `tests/test_docs_links.py`: documentation links resolve.
 
 ## Coverage
 
-Branch coverage of `mlaser` is measured on one CI job, `ubuntu-latest / Python 3.12` (the tracer
+Branch coverage of `rslaser` is measured on one CI job, `ubuntu-latest / Python 3.12` (the tracer
 slows the run; the job's time limit is 60 min instead of 40). Its summary has a table of the
 safety-critical modules (`machine/safety.py`, `machine/preflight.py`, `controller/supervisor.py`,
 `interlocks.py`, `cardlock.py`, `stream.py`, `parts/gate.py`, `parts/jobs.py`) and the total;
@@ -169,16 +169,16 @@ are Python threads and are.
 
 ## Hardware reality
 
-The simulator shares the client's codec (`mlaser.protocol.frames`), and its card reactions are
+The simulator shares the client's codec (`rslaser.protocol.frames`), and its card reactions are
 the project's own inferences. A wrong reading of the format or of the card is then wrong on both
 sides and the suite stays green: the first real Frame on the owner's machine failed twice that
 way (alarm 9001, RO[19] read as `== 1`; [protocol.md §15](../re/protocol.md#15-fifo-capacity-underrun-and-streaming-robustness)).
 Four things look past that:
 
 * **An independent wire check.** `tests/wire_reference.py` is a second codec of the frame format
-  written from [protocol.md](../re/protocol.md) alone: it imports nothing of `mlaser` and
+  written from [protocol.md](../re/protocol.md) alone: it imports nothing of `rslaser` and
   restates every constant with its section (keep it that way; a new constant comes from the
-  documentation, never from `mlaser.protocol`). `tests/test_wire_reference.py` checks that the
+  documentation, never from `rslaser.protocol`). `tests/test_wire_reference.py` checks that the
   documented example frames round-trip through the production codec, that the client's bytes for
   each command class (status read, mailbox commands, FIFO frames and step items, job start and
   end, the halt sequence, the heartbeat output) decode to what the documentation says, and that
@@ -208,12 +208,12 @@ The repository holds no capture, parameter file or vendor data, and none is ever
 locally:
 
 ```bash
-MLASER_CAPTURE_DIR=/path/to/captures uv run pytest tests/test_capture_replay.py -q
+RSLASER_CAPTURE_DIR=/path/to/captures uv run pytest tests/test_capture_replay.py -q
 ```
 
 Every `.pcap` / `.pcapng` in the folder (UDP, or TCP for AccessType=0; card port 502; captured as
-in [parity.md §8.2](../re/parity.md#82-capturing), of the original or of mlaser) is read with the
-parity tooling (`mlaser.parity.pcap` / `mlaser.parity.capture`, the reader of
+in [parity.md §8.2](../re/parity.md#82-capturing), of the original or of rslaser) is read with the
+parity tooling (`rslaser.parity.pcap` / `rslaser.parity.capture`, the reader of
 `tools/compare_capture.py`), and every request / reply pair goes through the production decoder
 and the status interpretation (`MCStatus`, the alarm decoder). A capture fails on:
 
@@ -231,7 +231,7 @@ and the status interpretation (`MCStatus`, the alarm decoder). A capture fails o
 
 Registers 59500 and 59503 (licence / authorisation traffic) are out of scope: a request that
 touches them, and its reply, are dropped before anything is decoded, and nothing about them is
-printed or asserted. Without `MLASER_CAPTURE_DIR` the test is skipped with that hint. In CI the
+printed or asserted. Without `RSLASER_CAPTURE_DIR` the test is skipped with that hint. In CI the
 harness runs on tiny synthetic captures recorded from the simulator, and on edited copies that
 must fail (a missing frame, a missing step format, a missing PWM off, a halt out of order,
 undocumented status bits and registers). A failure on a real capture is either a wrong reading
@@ -309,7 +309,7 @@ serial 320 s, `-n auto` 163 s, the timing group alone 155 s.
   runs one per size or theme. Same sizes, same assertions; the window is the module fixture,
   built once per worker. Each case starts its width grid at its own workspace's minimum (before,
   the grid started at whatever minimum the previous test had left). The reports under
-  `MLASER_LAYOUT_SHOTS` are one file per case (`sweep_<ws>_<row>.json`, ...).
+  `RSLASER_LAYOUT_SHOTS` are one file per case (`sweep_<ws>_<row>.json`, ...).
 * **Practice lessons on a smaller sheet** (`tests/test_practice.py`): the lessons that cut the
   sheet in real time (simulator at 1x, see below) cut it scaled by `SHEET_SCALE` (0.3): the same
   parts, contours, order and speed, 14 s instead of 35 s per lesson.
@@ -335,12 +335,12 @@ serial 320 s, `-n auto` 163 s, the timing group alone 155 s.
 `UiController(clock=ManualClock())` and `connect_simulator(link="memory")` run a job without a
 socket and without wall-clock time:
 
-* `mlaser.controller.clock`: `SYSTEM` (`time.monotonic` / `time.sleep`, the default) or
+* `rslaser.controller.clock`: `SYSTEM` (`time.monotonic` / `time.sleep`, the default) or
   `ManualClock` (virtual time). The controller passes its clock to the job runner, the streamer
   (`JobStreamer(clock=...)`), the card client (`last_ok`, `last_sent`, retry pauses) and the
   supervisor's link watch and heartbeat. `ManualClock.sleep(dt)` and `advance(dt)` move the time
   and step the attached simulator (`CardSimulator.advance`, 2 ms slices, no simulator thread).
-* `mlaser.controller.memlink.MemoryLink`: the client's request bytes go to
+* `rslaser.controller.memlink.MemoryLink`: the client's request bytes go to
   `CardSimulator.handle()` and the reply bytes come back (the same frames, tids and CRCs as on
   UDP); a dropped request is a receive timeout that passes on the clock.
 * On a virtual clock the controller starts no poll and no monitor thread: the monitor's link and
@@ -359,7 +359,7 @@ controller's phases, the mode after a link fault, the fault reset) and
 halt latency, the heartbeat rate), the process streamer, GIL and scheduling effects. Those stay
 on the UDP simulator in the timing groups.
 
-With xdist, `MLASER_FAULT_LOG=<file>` writes one file per worker (`<file>.gw0`, ...); CI's
+With xdist, `RSLASER_FAULT_LOG=<file>` writes one file per worker (`<file>.gw0`, ...); CI's
 "Fault logs" step prints them on every platform when the tests fail or the job is cancelled at
 its time limit (a worker that went down, a run that stands still).
 
@@ -380,7 +380,7 @@ Two rules keep those assertions meaningful on busy CI or development hosts:
 - **Simulator speed leaves real-time margin.** A test that streams to the in-process simulator at
   `time_scale` k has 1.2 s / k of real time in the FIFO; at 5-50x a stall of the test process
   (CI runners) let the card run dry. Streaming tests use 1-2x (10x for the synthetic captures of
-  `mlaser.parity.synth`).
+  `rslaser.parity.synth`).
 - **Garbage-collector pauses.** By the middle of the suite the test process holds ~2 million
   objects of earlier tests, and a full collection held the GIL for 0.4-0.6 s (more on the CI
   runners) inside timing tests. `tests/conftest.py` collects and then freezes the heap

@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=rslaser
+GenericName=Laser cutting CAM and machine control
+Comment=Design, nest and cut sheet metal on a fiber-laser cutter
+Exec=rslaser %F
+TryExec=rslaser
+Icon=io.github.rslaser
+Terminal=false
+Categories=Graphics;Engineering;
+Keywords=laser;cutting;CAM;CNC;DXF;nesting;fiber;
+MimeType=image/vnd.dxf;image/svg+xml;application/x-rslaser-chf;application/x-rslaser-rsz;application/x-rslaser-nestproj;
+StartupNotify=true
+StartupWMClass=rslaser
+SingleMainWindow=true

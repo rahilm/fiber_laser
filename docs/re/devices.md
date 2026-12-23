@@ -5,9 +5,9 @@ Reverse engineered from `Module/NCModule.dll` (base 0x10000000), `PHBX.dll` (0x1
 Tags: **[O]** observed in code/data (address given), **[I]** inferred, **[U]** unknown.
 Function addresses are NCModule unless prefixed (PHBX / MainApp).
 
-Code: `mlaser/devices/` (`codecs`, `transport`, `modbus_rtu`, `follower`, `laser`, `autofocus`,
-`ethercat`, `pendant`), compatibility names in `mlaser/controller/devices.py`, UI in
-`mlaser/ui/ext_devices.py` (`register(window)`). Tests: `tests/test_devices_*.py`.
+Code: `rslaser/devices/` (`codecs`, `transport`, `modbus_rtu`, `follower`, `laser`, `autofocus`,
+`ethercat`, `pendant`), compatibility names in `rslaser/controller/devices.py`, UI in
+`rslaser/ui/ext_devices.py` (`register(window)`). Tests: `tests/test_devices_*.py`.
 
 ## 1. Endpoints and transports
 
@@ -44,7 +44,7 @@ raw (6 = 14-byte `AA 55 … 55 AA` frame), 0xb = CExtCardModbus.
 
 ## 2. Codecs (vtables from RTTI) [O]
 
-See the table in `mlaser/devices/codecs.py`. Summary:
+See the table in `rslaser/devices/codecs.py`. Summary:
 
 - **CSerialModbus** (FUN_10028950/FUN_1002a110) and **CExtCardModbus** (FUN_10028c50/FUN_1002a320):
   standard Modbus RTU, slave 1 resp. 2, standard CRC (tables 0x1008a580/0x1008a680, low byte first;
@@ -160,7 +160,7 @@ Only +04/+08 (CNCModule +0x160/+0x164, +0x184/+0x188) and IPG +0c/+10 (CNCModule
 +0x174/+0x178, together with the red-light output) are called. **No status, alarm or
 temperature query exists** (no `STA`/`RCT` etc. in any string or immediate); the original never
 reads anything back except "non-empty reply". `IpgLaser.query()` can send vendor commands
-such as `STA` [I, untested, not in Mlaser].
+such as `STA` [I, untested, not in Rslaser].
 
 Parameters (names from MainApp): `LGP.LaserType` = `sys+0x49a0` (0 Raycus, 1 IPG, 2
 semiconductor, 3 MaxPhotonics, 4 Super, 5 TXStar, 6 nLight, 7 GZ, 8 others) and
@@ -247,7 +247,7 @@ lock, so per the brief it is documented and not implemented.
   MainApp FUN_005b8d10 `LoadLibraryW("PHBX.dll")` → Xinit → XOpen(hwnd), polls XGetInput every
   200 ms (FUN_005cc160) for status only; keys arrive as WM 0x4B1. Types 0/1 "LCR20" (board / PC)
   are handled in FUN_005cdcd0 [U].
-- Rebuild: `mlaser.devices.pendant` with hidapi (lazy import), `PendantJogMapper` maps events to
+- Rebuild: `rslaser.devices.pendant` with hidapi (lazy import), `PendantJogMapper` maps events to
   `ControllerFacade.jog_start/jog_stop` and action callbacks.
 
 ## 8. Intentionally omitted

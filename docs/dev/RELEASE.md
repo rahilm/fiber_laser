@@ -4,47 +4,47 @@
 
 The version is `[project] version` in `pyproject.toml`, a [PEP 440](https://peps.python.org/pep-0440/)
 version: release candidates are `0.1.0rc1`, `0.1.0rc2`, ..., the release `0.1.0` (wheels and
-bundles carry it in their names, e.g. `mlaser-0.1.0rc1-cp312-...whl`). Tag releases on the
+bundles carry it in their names, e.g. `rslaser-0.1.0rc1-cp312-...whl`). Tag releases on the
 main branch after the contract in [Testing](TESTING.md) is green on CI: `vX.Y.Z` for a
 release, `vX.Y.Z-rcN` for a release candidate (version `X.Y.ZrcN`). Bump the version (and
-`__version__` in `mlaser/__init__.py`, which plugins' `mlaser` ranges are checked against; a test
+`__version__` in `rslaser/__init__.py`, which plugins' `rslaser` ranges are checked against; a test
 keeps the two equal) and move
 the "Unreleased" entries of [CHANGELOG.md](../../CHANGELOG.md) under the new version (Keep a
 Changelog) in the same commit; `uv lock` updates the lock's own entry.
 
 ## Packages
 
-* **Wheels:** platform wheels with the C emitter kernel (`mlaser._native._emitter`,
+* **Wheels:** platform wheels with the C emitter kernel (`rslaser._native._emitter`,
   [NATIVE_KERNEL.md](NATIVE_KERNEL.md)), built by cibuildwheel in the `wheels` job of
   `.github/workflows/package.yml` (`[tool.cibuildwheel]` in pyproject.toml): CPython 3.12,
   3.13 and 3.14 on manylinux x86_64 / aarch64, Windows AMD64, macOS arm64 (Apple silicon only; there is
   no Intel macOS build). Each wheel is installed in a clean environment and must report the
-  kernel active after its self-check (`python -m mlaser._native --require`), and its machine
+  kernel active after its self-check (`python -m rslaser._native --require`), and its machine
   code must hold no fused multiply-add (`tools/build_native.py --check --installed`). The
   Linux wheels are built in the manylinux_2_28 container and tested on the Ubuntu 24.04 runner
-  (PySide6 6.12 needs glibc 2.34 / 2.39, which the build container does not have). Locally: `MLASER_BUILD_NATIVE=1 uv build` (one wheel
+  (PySide6 6.12 needs glibc 2.34 / 2.39, which the build container does not have). Locally: `RSLASER_BUILD_NATIVE=1 uv build` (one wheel
   for the running interpreter and platform). The `build_py` hook (`tools/help_build.py`, named
   in `[tool.setuptools.cmdclass]`) copies the help documents into the wheel as
-  `mlaser/help/docs`.
+  `rslaser/help/docs`.
 * **Build identity:** the version is the package metadata; the commit is generated at build
-  time into `mlaser/_build_info.py` (`COMMIT`, `DIRTY`; ignored by git, never committed) by the
+  time into `rslaser/_build_info.py` (`COMMIT`, `DIRTY`; ignored by git, never committed) by the
   `build_py` hook (wheel: `git describe` of the checkout), the `sdist` hook (written into the
   sdist and kept by a wheel built from it) and `packaging/build.py` (the bundle). CI writes it
-  before cibuildwheel (`python tools/help_build.py --build-info mlaser/_build_info.py`), so the
+  before cibuildwheel (`python tools/help_build.py --build-info rslaser/_build_info.py`), so the
   Linux build container needs no working git. A checkout asks git itself at run time; otherwise
-  it is "unknown" (`mlaser._buildid`). It shows in About, in the first line of `mlaser.log` (and
+  it is "unknown" (`rslaser._buildid`). It shows in About, in the first line of `rslaser.log` (and
   the `session` audit event), in the diagnostic bundle and in `build-info.json`.
 * **sdist:** `uv build --sdist`; `MANIFEST.in` puts `docs/`, `setup.py` and the kernel's C
-  source into it. Installed without a C compiler it gives mlaser without the kernel (the Python
+  source into it. Installed without a C compiler it gives rslaser without the kernel (the Python
   port runs; checked by the `sdist` job with `CC=/bin/false`).
 * **One-folder bundles** for Windows, macOS and Linux: PyInstaller, see
   [packaging/README.md](../../packaging/README.md), job `bundle` of package.yml. The bundle
-  carries the C kernel (built with `MLASER_BUILD_NATIVE=1`), the help documents
+  carries the C kernel (built with `RSLASER_BUILD_NATIVE=1`), the help documents
   (`bundle_config.help_datas`), the icons, the catalogue, the parameter registry and the
   bundled fonts; `--bundle-check` verifies them in the frozen program, with
-  `MLASER_NATIVE=1` in the smoke test so a bundle whose kernel is missing or fails its
+  `RSLASER_NATIVE=1` in the smoke test so a bundle whose kernel is missing or fails its
   self-check is refused.
-  In a bundle, the optional backends it ships (listed in `mlaser/bundle_manifest.json`, which
+  In a bundle, the optional backends it ships (listed in `rslaser/bundle_manifest.json`, which
   the spec writes) are required too, and each one must solve a small problem: OR-Tools (sort
   mode 20, through the app's own `shortest_path_ortools`), spyrrow, Ruckig, hidapi and pyserial.
   svgelements and the bundled cutting-text fonts are always checked. A missing `ortools.dll`
@@ -54,7 +54,7 @@ Changelog) in the same commit; `uv lock` updates the lock's own entry.
   artifacts are unsigned. Wheels are not signed.
 
 All of these are uploaded as workflow artifacts (14 days): `wheels-<runner>`, `sdist`,
-`mlaser-<OS>` (archive + `build-info.json`). Publishing to PyPI is not automated.
+`rslaser-<OS>` (archive + `build-info.json`). Publishing to PyPI is not automated.
 
 ## Bundle size
 
@@ -70,15 +70,15 @@ fixes), from the bundle jobs' logs and the uploaded artifact sizes.
 
 What was removed and why (`packaging/bundle_config.py` has the rules and the reasons):
 
-* all OSes: Qt's own translations except the nine `qtbase_*.qm` of the languages mlaser offers
-  (`QT_KEEP_TRANSLATIONS`; `mlaser.ui.i18n.install_qt_translations` loads them for Qt's own
+* all OSes: Qt's own translations except the nine `qtbase_*.qm` of the languages rslaser offers
+  (`QT_KEEP_TRANSLATIONS`; `rslaser.ui.i18n.install_qt_translations` loads them for Qt's own
   buttons and dialogs); the TUIO/VNC plugins (QtNetwork itself is shipped again, for the
   single-instance socket); the QtDBus binding (on Linux `libQt6DBus`
   itself stays, because `libQt6Gui` links it); the Qt image formats nothing reads through Qt
   (TIFF, WebP, TGA, WBMP; raster import goes through Pillow); Pillow's AVIF codec (5-8 MB; not
   an engrave input format).
 * Windows: `opengl32sw.dll` (20.6 MB). This is Qt's Mesa llvmpipe software OpenGL, which Qt
-  loads only when the app creates an OpenGL context and the driver has no OpenGL 2. mlaser
+  loads only when the app creates an OpenGL context and the driver has no OpenGL 2. rslaser
   paints with the raster engine (QPainter on QGraphicsView/QImage, no OpenGL viewport) and the
   QtOpenGL bindings are excluded, so it never creates a context, with or without a GPU driver.
   Also removed: PySide6's `libcrypto-3-x64.dll`/`libssl-3-x64.dll` (8.5 MB, only for the Qt
@@ -86,7 +86,7 @@ What was removed and why (`packaging/bundle_config.py` has the rules and the rea
   ortools.dll links HiGHS, SCIP, protobuf, abseil and re2, all required).
 * Linux: the build host's system libraries (below), the embedded platforms (eglfs, linuxfb,
   Vulkan KHR display, evdev input), `strip --strip-unneeded` outside PySide6/shiboken6
-  (40.7 MB), and the second executable (`mlaser-console` is a symlink).
+  (40.7 MB), and the second executable (`rslaser-console` is a symlink).
 * OR-Tools is the largest optional part (72 MB on Linux and Windows, 59 MB on macOS):
   `python packaging/build.py --slim` leaves it, spyrrow and Ruckig out.
 
@@ -128,14 +128,14 @@ gh run download $run -R rahilm/fiber_laser -D assets/
 mkdir upload
 cp assets/wheels-*/*.whl assets/sdist/*.tar.gz upload/
 # the project's plugins and their index (the app's default plugin repository: the index URL
-# .../releases/latest/download/mlaser-plugin-index.json and the relative wheel URLs in it only
+# .../releases/latest/download/rslaser-plugin-index.json and the relative wheel URLs in it only
 # work when the three are assets of the same release)
-cp assets/plugins/*.whl assets/plugins/SHA256SUMS assets/plugins/mlaser-plugin-index.json upload/
+cp assets/plugins/*.whl assets/plugins/SHA256SUMS assets/plugins/rslaser-plugin-index.json upload/
 for os in Linux Windows macOS; do
-  cp assets/mlaser-$os/mlaser-*.zip assets/mlaser-$os/mlaser-*.tar.gz upload/ 2>/dev/null
-  cp assets/mlaser-$os/build-info.json upload/build-info-$os.json
+  cp assets/rslaser-$os/rslaser-*.zip assets/rslaser-$os/rslaser-*.tar.gz upload/ 2>/dev/null
+  cp assets/rslaser-$os/build-info.json upload/build-info-$os.json
 done
-gh release create vX.Y.Z-rcN --draft --prerelease --target main -t "mlaser X.Y.Z rcN" \
+gh release create vX.Y.Z-rcN --draft --prerelease --target main -t "rslaser X.Y.Z rcN" \
   --notes-file notes.md upload/*
 ```
 
@@ -143,15 +143,15 @@ A draft release creates its tag only when it is published. Assets: 12 wheels (cp
 cp314 x manylinux x86_64, manylinux aarch64, win_amd64, macosx_11_0_arm64), the sdist, the Windows
 (`.zip`), Linux and macOS (`.tar.gz`, the `.app` inside) one-folder bundles and their
 `build-info-<OS>.json` (bundled distributions, sizes, LGPL check, smoke-test output), and the
-project's plugin wheels with `SHA256SUMS` and `mlaser-plugin-index.json` (job `plugins`; the
+project's plugin wheels with `SHA256SUMS` and `rslaser-plugin-index.json` (job `plugins`; the
 application's default plugin repository, docs/dev/PLUGIN_STANDARD.md). Without
 the signing secrets the bundles are unsigned. Say so in the notes, with what the user does:
 
 > The Windows and macOS builds of this release are not signed. **Windows:** SmartScreen says
 > "Windows protected your PC": choose **More info › Run anyway**. **macOS 15 and later:** open
-> `mlaser.app` once, then **Open Anyway** in System Settings › Privacy & Security (macOS 14:
-> Control-click › Open), or run `xattr -dr com.apple.quarantine mlaser.app`. On the first
-> connection to the card allow mlaser to find devices on the local network (System Settings ›
+> `rslaser.app` once, then **Open Anyway** in System Settings › Privacy & Security (macOS 14:
+> Control-click › Open), or run `xattr -dr com.apple.quarantine rslaser.app`. On the first
+> connection to the card allow rslaser to find devices on the local network (System Settings ›
 > Privacy & Security › Local Network); an unsigned build may ask again after an update.
 
 The release stays a draft until the owner publishes it. `gh release download` and
@@ -197,7 +197,7 @@ it. Recommended (details in [CONTRIBUTING.md](../../CONTRIBUTING.md#branch-prote
 * pull requests only, with code-owner review ([.github/CODEOWNERS](../../.github/CODEOWNERS));
 * required status checks: `ubuntu-latest / Python 3.12`, `import contracts, types, i18n, docs`
   and `parity guard (goldens, parity fence)` (`.github/workflows/parity-guard.yml`: a change
-  of `tests/golden/` or `mlaser/parity_ports/` needs the `parity-change` label or a
+  of `tests/golden/` or `rslaser/parity_ports/` needs the `parity-change` label or a
   `Parity-Change:` commit trailer; it also checks direct pushes to `main` that touch those
   paths, after the fact); `windows-latest / Python 3.12` and `macos-latest / Python 3.12`
   once stable. The parity guard runs on every pull request (only its push trigger has a
@@ -213,7 +213,7 @@ it. Recommended (details in [CONTRIBUTING.md](../../CONTRIBUTING.md#branch-prote
 
 ## Checklist
 
-1. Contract green (goldens on 3.12 with `MLASER_NATIVE=1` and `=0`, `tools/native_parity.py`
+1. Contract green (goldens on 3.12 with `RSLASER_NATIVE=1` and `=0`, `tools/native_parity.py`
    on every OS, default suite, safety, command coverage, imports, mypy, docs links).
 2. `docs/ROADMAP.md` ticked, user guide updated, screenshots refreshed.
 3. `python packaging/build.py --smoke` on each OS (CI job "bundle" of package.yml), signed

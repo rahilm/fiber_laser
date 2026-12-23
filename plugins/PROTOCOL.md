@@ -1,13 +1,13 @@
-# mlaser External Add-on Protocol & Packaging Contract (v3)
+# rslaser External Add-on Protocol & Packaging Contract (v3)
 
-Core `mlaser` (`crates/*`) contains **zero** Onshape or Gamepad code and ships **neither** add-on.
-Add-ons live in standalone workspaces under `plugins/*`, package into `.mlplugin` archives via
-`sdk/mlplugin-packer`, publish to `mlaser-plugin-index.json`, and are downloaded, installed,
-enabled, disabled, and uninstalled on demand via `mlaser_services::plugin_manager::PluginManager`.
+Core `rslaser` (`crates/*`) contains **zero** Onshape or Gamepad code and ships **neither** add-on.
+Add-ons live in standalone workspaces under `plugins/*`, package into `.rsplugin` archives via
+`sdk/rsplugin-packer`, publish to `rslaser-plugin-index.json`, and are downloaded, installed,
+enabled, disabled, and uninstalled on demand via `rslaser_services::plugin_manager::PluginManager`.
 
 ---
 
-## 1. `.mlplugin` Manifest (`mlaser-plugin.toml`) & Index Extensions
+## 1. `.rsplugin` Manifest (`rslaser-plugin.toml`) & Index Extensions
 
 Backward-compatible optional fields on `[plugin]` and `[permissions]`:
 
@@ -16,11 +16,11 @@ Backward-compatible optional fields on `[plugin]` and `[permissions]`:
 id = "onshape"               # or "gamepad"
 name = "Onshape CAD Importer"
 version = "0.1.0"
-entry = "onshape.wasm"       # or "mlaser-gamepad-addon" / "mlaser-gamepad-addon.exe"
+entry = "onshape.wasm"       # or "rslaser-gamepad-addon" / "rslaser-gamepad-addon.exe"
 runtime = "wasm"             # "wasm" (default) | "native-ipc"
 platform = "any"             # "any" (default) | "linux-x86_64" | "linux-aarch64" | "windows-x86_64" | "macos-aarch64"
 api = "3"
-mlaser = ">=0.1"
+rslaser = ">=0.1"
 summary = "..."
 min_mode = "engineer"        # "operator" | "engineer" | "service"
 
@@ -35,7 +35,7 @@ secrets = true
 pendant = false              # true for zero-emission MPG pendant motion add-ons
 ```
 
-In `mlaser-plugin-index.json`, each `versions[]` entry carries the same backward-compatible
+In `rslaser-plugin-index.json`, each `versions[]` entry carries the same backward-compatible
 `runtime` (default `"wasm"`) and `platform` (default `"any"`) fields.
 `PluginManager` selects versions where `platform == "any" || platform == current_host_platform()`.
 
@@ -49,11 +49,11 @@ immediately calls `jog_stop(None)` fail-closed).
 ## 2. Dynamic Host UI Extension Slots (`WorkspaceMetadata.slot`)
 
 Both Wasm (`describe()`) and Native-IPC (`describe`) add-ons return `PluginMetadata`:
-- `slot = Some("nest.import")`: When the add-on is **enabled**, `mlaser-ui` dynamically displays a
+- `slot = Some("nest.import")`: When the add-on is **enabled**, `rslaser-ui` dynamically displays a
   button labeled `workspace.title` (e.g. `"Import from Onshape…"`) in the **Nest** workspace
   (`Nest` and `Orders` tabs). Clicking it opens the generic **Plugin Modal** rendering
   `render_workspace(workspace.id, "{}")`. Also renders inline as a dynamic sub-tab in `Nest`!
-- `slot = Some("machine.pendant")`: When the add-on is **enabled**, `mlaser-ui` dynamically
+- `slot = Some("machine.pendant")`: When the add-on is **enabled**, `rslaser-ui` dynamically
   displays the add-on's live `status_pill` badge + configuration button (e.g. `workspace.title`
   `"MPG Pendant…"`) in `Machine -> Homing & jog` and `Design -> Quick Jog`. Clicking it opens the
   generic **Plugin Modal** rendering `render_workspace(workspace.id, "{}")`.
@@ -76,8 +76,8 @@ Returned as JSON string by `render-workspace(workspace_id, state_json)` and `on-
 }
 ```
 
-- When `left_elements` is non-empty, `mlaser-ui` renders a 2-column split pane (`left_elements` on the left ~42%, `elements` on the right ~58%). When empty/omitted, renders single-column `elements`.
-- When `close_modal` is `true` in an `on_ui_event` response (e.g. after `"Add to Nesting"`), `mlaser-ui` closes the active plugin modal cleanly.
+- When `left_elements` is non-empty, `rslaser-ui` renders a 2-column split pane (`left_elements` on the left ~42%, `elements` on the right ~58%). When empty/omitted, renders single-column `elements`.
+- When `close_modal` is `true` in an `on_ui_event` response (e.g. after `"Add to Nesting"`), `rslaser-ui` closes the active plugin modal cleanly.
 
 ### Supported `UiElementJson` objects inside `left_elements` and `elements`
 Each element is a tagged JSON object (backward-compatible with `box_maker`'s `{"heading": ...}`, `{"paragraph": ...}`, `{"form_field": ...}`, `{"action_button": ...}`, `{"table": ...}`, `{"progress": ...}`, `"separator"`):
@@ -109,12 +109,12 @@ Each element is a tagged JSON object (backward-compatible with `box_maker`'s `{"
    - `host-config.get-setting("__host.now_unix_secs")` returns current UTC epoch seconds as JSON number string (e.g. `"1766444700"`).
 2. **Adding Clean Parts directly to Nesting vs Main Document via `host-document.apply-parts-json(label, parts_json)`**:
    - Requires `permissions.document = true` and `!job_active`.
-   - If `parts_json` is a JSON object `{"target": "nest", "name": "Plate", "quantity": 2, "allow_rotations": true, "parts": [PartDto...]}`, `PluginManager` queues a `PluginHostEffect::AddNestPart { name, parts, quantity, allow_rotations }` consumed by `mlaser-ui` (or CLI) into `NestJob` + `run_nesting()`!
+   - If `parts_json` is a JSON object `{"target": "nest", "name": "Plate", "quantity": 2, "allow_rotations": true, "parts": [PartDto...]}`, `PluginManager` queues a `PluginHostEffect::AddNestPart { name, parts, quantity, allow_rotations }` consumed by `rslaser-ui` (or CLI) into `NestJob` + `run_nesting()`!
    - If `parts_json` is `[PartDto...]` or `{"target": "document", "parts": [PartDto...]}`, `PluginManager` queues `PluginHostEffect::ApplyDocumentParts { label, parts }`.
 
 ---
 
-## 5. `native-ipc` Stdio JSONL Protocol (Host <-> `mlaser-gamepad-addon`)
+## 5. `native-ipc` Stdio JSONL Protocol (Host <-> `rslaser-gamepad-addon`)
 
 Line-delimited JSON (`\n`-terminated UTF-8) over child `stdin` (Host -> Addon) and `stdout` (Addon -> Host). Child `stderr` is for diagnostics only.
 

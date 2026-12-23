@@ -1,4 +1,4 @@
-# Mlaser rebuild: architecture, library and UX review (combined)
+# Rslaser rebuild: architecture, library and UX review (combined)
 
 Detailed reports, with evidence, measurements and file/line references:
 - [architecture.md](architecture.md): layering, safety, code quality, performance, target architecture, migration path

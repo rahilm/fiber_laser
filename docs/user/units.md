@@ -1,6 +1,6 @@
 # Units: metric or imperial
 
-mlaser shows and takes every length, speed, acceleration, area, pressure, gas flow and mass in
+rslaser shows and takes every length, speed, acceleration, area, pressure, gas flow and mass in
 the units you choose: **metric** (mm, mm/s, bar) or **imperial** (in, in/min, psi). The choice
 applies to the whole application at once: the canvas rulers, grid and coordinates, the
 Properties panel, the layer and technology parameters, Process, Nest (sheet sizes, spacing,
@@ -90,6 +90,6 @@ A few texts are data, not measurements, and stay as they are:
 
 ## Command line
 
-`mlaser --units imperial <command>` prints human-readable output (sizes, cut length, extents,
+`rslaser --units imperial <command>` prints human-readable output (sizes, cut length, extents,
 estimates) in imperial; without the option the CLI follows `units.system` of the configuration.
 JSON output (`--json`) is always in millimetres and says so with `"units": "mm"`.

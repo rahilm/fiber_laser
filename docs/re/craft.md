@@ -1,8 +1,8 @@
 # Manual craft tools, scan engraving and bitmap import (agent G, phase 3)
 
-**Code:** `mlaser/cam/manual.py` (geometry), `mlaser/cam/flycut.py` (scan engraving types 4/5,
-added), `mlaser/ui/ext_craft.py` (`register(window)`: ribbon re-binding, dialogs and canvas click
-tools), `mlaser/engrave/` (Bitmap.exe port, see [engrave.md](engrave.md)).
+**Code:** `rslaser/cam/manual.py` (geometry), `rslaser/cam/flycut.py` (scan engraving types 4/5,
+added), `rslaser/ui/ext_craft.py` (`register(window)`: ribbon re-binding, dialogs and canvas click
+tools), `rslaser/engrave/` (Bitmap.exe port, see [engrave.md](engrave.md)).
 **Tests:** `tests/test_craft_manual.py`, `tests/test_craft_ui.py`, `tests/test_engrave_*.py`.
 **Scratch:** `<workspace>/work/craft/` (`ribbon_ids.py` key→command-id pairs from the
 ribbon builder, `msgmap.py` MFC message map, `xref.py`, `peread.py`; `forkA/`, `forkB/` notes:
@@ -181,8 +181,8 @@ Rebuild: `manual.explode_joints`.
 - **Bitmap (FUN_004b2f90):** CreateProcess `Bitmap\Bitmap.exe`, make it topmost, disable the main
   window until it exits, check `Bitmap\status.ini` (FUN_004ae380; the companion writes `0` at
   start and `1` after Generate), then the same flow as the G-code import with `Bitmap\newGcode.nc`.
-  `newSVG.svg` is referenced only by MainApp (U). Rebuild (R): the `mlaser.ui.engrave_dialog.BitmapDialog`
-  runs in-process with `out_dir` = `<tmp>/mlaser_bitmap`, then `import_bitmap_result()` checks
+  `newSVG.svg` is referenced only by MainApp (U). Rebuild (R): the `rslaser.ui.engrave_dialog.BitmapDialog`
+  runs in-process with `out_dir` = `<tmp>/rslaser_bitmap`, then `import_bitmap_result()` checks
   status.ini = 1 and imports `newGcode.nc` as a type-5 scan (one row contour per raster row, so a
   picture does not become thousands of parts as it would through `io.gcode.parse_gcode`).
 
@@ -212,7 +212,7 @@ then logs mf209.
 
 ## 9. Requests for lead-owned files
 
-1. `mlaser/cam/toolpath.py`, per-contour craft (the original keeps craft per contour; the rebuild
+1. `rslaser/cam/toolpath.py`, per-contour craft (the original keeps craft per contour; the rebuild
    stores per-contour overrides from the manual tools in `Contour.extra['craft']` for parts with
    several contours). In `build_toolpath`, replace
 
@@ -227,7 +227,7 @@ then logs mf209.
    ```
    and `n.layer = doc.parts[pi].craft.layer` with `n.layer = craft.layer`. Until then manual
    edits on multi-contour parts (e.g. a plate with holes) are stored but not cut.
-2. `mlaser/ui/canvas.py` (agent F / lead): draw the lead of a contour whose craft has
+2. `rslaser/ui/canvas.py` (agent F / lead): draw the lead of a contour whose craft has
    `extra['lead_error']` in red (original 0x100659e0), and mark `doc.extra['dock_point']`.
 
 ## 10. Unknowns

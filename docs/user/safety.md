@@ -1,20 +1,20 @@
 # Safety
 
-mlaser drives a multi-kilowatt fiber laser and heavy, fast axes. Read this page before you
+rslaser drives a multi-kilowatt fiber laser and heavy, fast axes. Read this page before you
 connect it to a machine. The technical design behind it is the
 [safety architecture](../SAFETY.md).
 
 > **The motion-card protocol was reverse-engineered and has never been tested on real
 > hardware.** A wrong guess can move the head at the wrong speed or fire the laser unexpectedly.
-> You use mlaser at your own risk; it is not a certified machine controller.
+> You use rslaser at your own risk; it is not a certified machine controller.
 
 ## Before the first connection
 
-1. Run everything on the simulator first (`mlaser --demo`).
+1. Run everything on the simulator first (`rslaser --demo`).
 2. **Physically disable the laser** (interlock or key switch off) and start with
-   `mlaser --real --laser-off`. In this dry-run mode every step is sent with the laser off.
+   `rslaser --real --laser-off`. In this dry-run mode every step is sent with the laser off.
 3. Keep the e-stop within reach. Use **Frame** and **Dry run** before any real cut.
-4. Load your machine's real parameters ([Importing your Mlaser setup](importing-mlaser-setup.md)).
+4. Load your machine's real parameters ([Importing your Rslaser setup](importing-rslaser-setup.md)).
    They set the step scale (pulses per mm) and the gas and follower wiring. Check the scale and
    the speed with a short jog.
 5. Fit the hardware watchdog relay described in the
@@ -53,11 +53,11 @@ The state banner at the top of the window always shows the state, in words and w
 | violet **SIMULATOR** chip | connected to the built-in simulator, not a machine (shown in every state; the run bar's state reads "Simulator") |
 
 A card reached at a network address is shown as "Card at <address>: not identified": the card
-does not say whether it is a real card or the network simulator (`mlaser-cardsim`).
+does not say whether it is a real card or the network simulator (`rslaser-cardsim`).
 
 ## Pre-flight check
 
-Before Start, Frame, Dry run, Resume and moves, mlaser checks the job: alarms, homing, arming,
+Before Start, Frame, Dry run, Resume and moves, rslaser checks the job: alarms, homing, arming,
 undefined layers, travel limits and broken geometry block the start; open contours and unknown
 limits are warnings you acknowledge.
 

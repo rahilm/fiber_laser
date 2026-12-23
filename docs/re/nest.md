@@ -1,4 +1,4 @@
-# Nesting (排样, Nest tab `mf460`); `mlaser.nest`, `mlaser/ui/ext_nest.py`
+# Nesting (排样, Nest tab `mf460`); `rslaser.nest`, `rslaser/ui/ext_nest.py`
 
 Tags: **O** = observed (address in the decomp dump or file offset), **I** = inferred, **U** = unknown,
 **R** = rebuild design (not taken from the original).
@@ -155,7 +155,7 @@ Tags: **O** = observed (address in the decomp dump or file offset), **I** = infe
 - **File dialogs and messages:** FileTitle_OpenNestProjFile / SaveNestProjFile / ExportNestFile,
   MsgBox_NestDataChange_IsSave, MsgBox_Nest_InvalieFileSuffix.
 
-## 2. Rebuild: `mlaser.nest`
+## 2. Rebuild: `rslaser.nest`
 
 ### 2.1 Data model (`nest/model.py`)
 
@@ -213,7 +213,7 @@ The engine is a true-shape **raster bottom-left fill** with FFT collision search
    single-threaded): 100 mixed parts (L shapes and rings, 4 rotations) on 2500×1250 take about 1.1 s, and
    300 parts on 3000×1500 take about 2.2 s. The test budget is 10 s for 100 parts.
 7. **Common line.** Spacing becomes `kerf` (default 0) and parts are compacted until they touch.
-   `apply_result` then runs `mlaser.cam.commonedge.share_edge` (agent C's CShareEdge port) with
+   `apply_result` then runs `rslaser.cam.commonedge.share_edge` (agent C's CShareEdge port) with
    `share_edge_min_len`, so shared edges are cut once.
 
 ### 2.3 Result application and statistics (`nest/apply.py`)
@@ -258,7 +258,7 @@ eof
   formats of "Export nest result" and "Export to sheets". The rebuild exports one .chf per layout,
   `Result_<n>.chf`.
 
-### 2.5 UI (`mlaser/ui/ext_nest.py`, `register(window)`)
+### 2.5 UI (`rslaser/ui/ext_nest.py`, `register(window)`)
 
 - **Ribbon commands:** wires the existing `nest.*` commands (new/save/save as, import part mf461, import
   sheet mf473, run mf464, add part mf465, to main `nset_UI_Result2MainView`). It adds `nest.open`,

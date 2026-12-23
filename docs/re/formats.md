@@ -1,6 +1,6 @@
-# Mlaser file formats
+# Rslaser file formats
 
-Target: Gweike Mlaser v0.0.1.51_SP1. Evidence is cited as `DLL FUN_<addr>` (Ghidra dumps in
+Target: Gweike Rslaser v0.0.1.51_SP1. Evidence is cited as `DLL FUN_<addr>` (Ghidra dumps in
 `decomp/`) or `MainApp 0x<addr>` (instruction address in MainApp.exe). Labels:
 **observed** means read directly from code or sample bytes. **INFERRED** means a likely meaning
 that the code does not prove. **UNKNOWN** means not determined.
@@ -9,17 +9,17 @@ Implementations:
 
 | module | contents |
 |---|---|
-| `mlaser/formats/scio.py` | CSerialEng line reader/writer shared by every "scFlie" file |
-| `mlaser/formats/chf.py` | `.chf` drawings: `load_chf`, `save_chf`, `loads_chf`, `dumps_chf` |
-| `mlaser/formats/scfile.py` | AutosaveParam, ManuContour, tempIsBreak, PithCompensate, softPara.ini, JumpAddTime.txt, calib.csv |
-| `mlaser/formats/params.py` + `data/mlaser_params.json` | machine and process parameter XML files and descriptor table; `LayerParams` |
-| `mlaser/i18n/langfile.py` | `Translator` for `Lang/*.txt` and `lang.ini` |
+| `rslaser/formats/scio.py` | CSerialEng line reader/writer shared by every "scFlie" file |
+| `rslaser/formats/chf.py` | `.chf` drawings: `load_chf`, `save_chf`, `loads_chf`, `dumps_chf` |
+| `rslaser/formats/scfile.py` | AutosaveParam, ManuContour, tempIsBreak, PithCompensate, softPara.ini, JumpAddTime.txt, calib.csv |
+| `rslaser/formats/params.py` + `data/rslaser_params.json` | machine and process parameter XML files and descriptor table; `LayerParams` |
+| `rslaser/i18n/langfile.py` | `Translator` for `Lang/*.txt` and `lang.ini` |
 
 Tests: `tests/test_formats.py`. The test drawings `tests/data/chf/sample_v9.chf` / `sample_v5.chf`
 (written by `tools/make_test_chf.py`) and the state files in `tests/data/appdir/` round-trip byte
 for byte. The original's own samples quoted below (`autosave.chf`, `tempGraph.chf`, the `File/`
 state files) are not in the repository; the same tests check them byte for byte when a local
-copy of the install is given in `MLASER_VENDOR_SAMPLES` (docs/dev/TESTING.md).
+copy of the install is given in `RSLASER_VENDOR_SAMPLES` (docs/dev/TESTING.md).
 
 ---------------------------------------------------------------------------------------------
 
@@ -351,7 +351,7 @@ are detected.
 > **Correction (phase 3, agent H; see protocol.md §21):** in this build the live parameter XMLs
 > are read from `%LOCALAPPDATA%\NexCut\`, and the `Bk*.xml` backups go to `<exe>\File\`
 > (FUN_00451c30). The shipped `dat\` folder is empty. The rebuild uses
-> `formats.backup.default_param_dir()`, overridable with `MLASER_APP_DIR`.
+> `formats.backup.default_param_dir()`, overridable with `RSLASER_APP_DIR`.
 
 | file | ParaModule slot | message if missing |
 |---|---|---|
@@ -418,8 +418,8 @@ sites (MainApp 0x4d96b8, 0x4d9c4d, 0x4da42b, 0x4dab6e..0x4db24f):
 | 0xb22e28, 0xb258d0, 0xb26430, 0xb27820, 0xb28860, 0xb2a568 | 40, 14, 15, 20, 10, 5 | not loaded through these slots (ZF/AF/EC/serial/laser-test; keys built at run time, UNKNOWN) |
 
 All 1129 records (key, category, type, default, unit, range, label key, enum option label keys,
-struct offset, file) are in `mlaser/formats/data/mlaser_params.json`. They are loaded by
-`param_defs()`, which takes the label text from mlaser's catalogue (`mlaser/i18n/en.json`) and,
+struct offset, file) are in `rslaser/formats/data/rslaser_params.json`. They are loaded by
+`param_defs()`, which takes the label text from rslaser's catalogue (`rslaser/i18n/en.json`) and,
 for Chinese, from translations imported from the user's install. The data file holds no vendor
 label text (docs/ASSETS.md).
 
@@ -514,7 +514,7 @@ convention.
 
 * Licensing, dongle/HID checks (`xhcusb.txt` is an HID error log), "Check code" / admin
   activation (`SP.CheckUserID`, `[Soft] AlarmDay`), cloud phone-home (`File/sources.txt`
-  `https://app.gweikecloud.com/mlaser/PC`, `MonitorIP`/`MonitorPort`), and
+  `https://app.gweikecloud.com/rslaser/PC`, `MonitorIP`/`MonitorPort`), and
   `ProcessesStatistic.txt` (GBK cloud statistics line).
 * The nest project format (`<Begin Parts>/<Begin Sheets>/<Begin NestResults>`, CADModule
   `FUN_100da580`/`FUN_100df500`, saved by `FUN_100ebef0`). It uses the same container; its

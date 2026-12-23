@@ -1,0 +1,28 @@
+[package]
+name = "rslaser-machine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rslaser-model = { workspace = true }
+rslaser-hal = { workspace = true }
+rslaser-protocol = { workspace = true }
+bitflags = { workspace = true }
+parking_lot = { workspace = true }
+arc-swap = { workspace = true }
+crossbeam-channel = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+signal-hook = { workspace = true }
+
+[target.'cfg(not(windows))'.dependencies]
+fs4 = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+tempfile = { workspace = true }
+serde_json = { workspace = true }

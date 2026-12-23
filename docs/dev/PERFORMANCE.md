@@ -17,7 +17,7 @@ review found stale (perf.md finding 13) were measured again on the current code 
 3.12, offscreen Qt (PySide6 6.12), C kernel on, **load average 8-11** (other jobs running, about
 a sixth of the cores busy): close to a quiet workstation, but not an idle one. Single runs vary
 by about 20 %; where a row gives a range it is the spread of three runs. Commands from the
-repository root with throw-away `MLASER_CONFIG_DIR` / `MLASER_DATA_DIR`.
+repository root with throw-away `RSLASER_CONFIG_DIR` / `RSLASER_DATA_DIR`.
 
 | Row | Before (documented below) | Now | How |
 |---|---|---|---|
@@ -111,7 +111,7 @@ canvas item (one image). `expand_document` gives today's Parts for `.chf` save (
 | generation | 1.5–1.9 s + `parse_gcode` | 31–36 ms |
 
 Identity: `compile_job(...).wire`, `.frames()`, markers and cut blocks equal for the
-none / halftone / dither modes (`tests/test_raster_engraving.py`; `MLASER_SLOW=1` for
+none / halftone / dither modes (`tests/test_raster_engraving.py`; `RSLASER_SLOW=1` for
 200×150 px; `bench_raster.py --compile 5000`: 1,533,462 items equal).
 
 Canvas level of detail: above 3,000 contours no per-contour markers, labels, arrows or boxes,
@@ -168,13 +168,13 @@ planned job (`SafetyUI._preflight_async`).
 
 ## 5. Native kernel (P2-2): the default
 
-`mlaser/_native/_emitter.c` (CPython C API, MIT), an optional extension of the mlaser
+`rslaser/_native/_emitter.c` (CPython C API, MIT), an optional extension of the rslaser
 distribution compiled by `uv sync` / `pip install` when a C compiler is present: the whole
 `emit_samples` loop with identical IEEE operations (`-O2 -ffp-contract=off -fno-fast-math`,
 MSVC `/O2 /fp:precise`, no `-march`; an objdump check refuses FMA instructions) and CPython's
 own `math.hypot` called back. **The default profile `"original"` uses it** after a built-in
 self-check against the Python port at first use (about 25 ms); without a compiler, or if the
-check fails, the Python port runs with a logged warning. `MLASER_NATIVE=0` forces the port,
+check fails, the Python port runs with a logged warning. `RSLASER_NATIVE=0` forces the port,
 `=1` requires the kernel. `tools/native_parity.py` (port vs the default on the kernel): 326
 golden jobs (26 samples + 300 random), 3,045,237 steps, 0 differences. Details in
 [NATIVE_KERNEL.md](NATIVE_KERNEL.md).
@@ -189,10 +189,10 @@ compile is the smoother). Both are given below; `tools/bench_native.py` measures
 Re-measured 2026-10-19 on this branch: CPython 3.12.14, gcc 13.3, x86-64 container on a
 shared 64-core host with a load average of about 250 (so absolute times are pessimistic; the
 ratios held over repeated runs), `python tools/bench_native.py [--smooth] --repeat 3`, best of
-3, `MLASER_NATIVE=1`; `identical=True` for every pair (Python port and kernel give the same
+3, `RSLASER_NATIVE=1`; `identical=True` for every pair (Python port and kernel give the same
 wire):
 
-| Job | machine | `compile_job`, Python port (`MLASER_NATIVE=0`) | C kernel (default) | `compile_items` per step, Python / kernel |
+| Job | machine | `compile_job`, Python port (`RSLASER_NATIVE=0`) | C kernel (default) | `compile_items` per step, Python / kernel |
 |---|---|---|---|---|
 | sample_v9.chf (142,155 steps) | **smoothing off** (`smooth=False`) | 0.76 s | 0.40 s (1.9x) | 5.19 / 2.71 µs/step |
 | sample_v9.chf (148,619 steps) | **default profile** (smoothing on) | 1.99 s | 1.64 s (1.2x) | 13.08 / 10.74 µs/step |
@@ -209,7 +209,7 @@ The earlier figures (2026-10-19, CPython 3.13, `smooth=False`, best of 5, load a
 
 | Default emitter, **smoothing off** | `compile_job` (document -> job) | first compile in a fresh process (incl. selection + self-check) |
 |---|---|---|
-| Python port (`MLASER_NATIVE=0`) | 0.64 s | 0.79 s |
+| Python port (`RSLASER_NATIVE=0`) | 0.64 s | 0.79 s |
 | C kernel (default) | 0.35 s (1.8x faster) | 0.55 s |
 
 | Job, **smoothing off** | compile_items, Python | native | emitter alone, Python | native |
@@ -226,7 +226,7 @@ items, not the emitter.
 |---|---|
 | SVG import (svgelements) | 167 icon SVGs: 0.15 s (old parser 0.09 s), true Arcs instead of flattened ones |
 | Kerf pyclipper fallback (opt-in) | 67 golden fallback contours: 2,834 segments (1,836 Arcs) vs 26,411 lines from shapely; jobs_random 18.9 s vs 21.3 s |
-| Text (fontTools + uharfbuzz) | "Mlaser" 0.9 ms, a CJK string 3.1 ms, Arabic 1.3 ms; no QApplication (Qt: 91 ms start + 8.9 ms) |
+| Text (fontTools + uharfbuzz) | "Rslaser" 0.9 ms, a CJK string 3.1 ms, Arabic 1.3 ms; no QApplication (Qt: 91 ms start + 8.9 ms) |
 | Modern DXF import | same or faster than faithful on the 11 samples (spline_ellipse 9 vs 16 ms, text_points 102 vs 190 ms) |
 | OR-Tools mode 20 (opt-in) | 117 contours: rapid 3,067 vs 3,126 mm (−1.9 %); 698 / 2,290 contours: no gain in 2 s (seeded with the built-in order, never worse; about 2× the time) |
 | spyrrow nesting (opt-in) | last sheet 10–14 % shorter; full-sheet utilisation 62 % vs 66 % (raster); uses the whole time limit (30 s) vs 0.3–0.7 s |
@@ -267,7 +267,7 @@ x86-64 host at load average 230-260, so absolute times are pessimistic (3-5x a q
 compare within a column.  "Before" is commit f7a1ea0 (the start of the track) measured in the
 same session.  Every row's output is bit-identical to the others: the same fingerprint of wire,
 frames, markers, cut blocks, steps, carry, laser length and estimate, printed by the bench), the
-goldens `--check --strict` with `MLASER_NATIVE=1` and `=0`, and `tools/native_parity.py`
+goldens `--check --strict` with `RSLASER_NATIVE=1` and `=0`, and `tools/native_parity.py`
 (326 jobs, 0 differences, also with `--workers 4`).
 
 ### Compile time, one step at a time (C kernel, 200 parts, 996 249 steps)
@@ -289,7 +289,7 @@ goldens `--check --strict` with `MLASER_NATIVE=1` and `=0`, and `tools/native_pa
 | C kernel, after, serial | 0.58 s (17x) | 2.93 s (17x) |
 | C kernel, after, 4 workers | 0.18 s wall (56x) | 0.96 s wall (53x) |
 | C kernel, after, auto (8 workers from 600 chains) | 0.58 s (500 chains: serial) | 0.98 s wall |
-| Python port (`MLASER_NATIVE=0`), before | 12.54 s | 62.86 s |
+| Python port (`RSLASER_NATIVE=0`), before | 12.54 s | 62.86 s |
 | Python port, after, serial | 9.40 s | 47.56 s |
 | Python port, after, 8 workers | 3.82 s wall | 18.55 s wall |
 
@@ -338,10 +338,10 @@ direction changes per pick at 2 500 nodes, each depending on the last), so an ex
 reproduction cannot skip it; the C scan only makes each candidate cheap (NATIVE_KERNEL.md,
 "Ring sort").
 
-### Parallel compile (mlaser.nc.parallel)
+### Parallel compile (rslaser.nc.parallel)
 
-`MLASER_COMPILE_WORKERS` = `0` / `off`, `N`, or `auto` (default: `min(8, cpus - 1)` workers for
-jobs of at least 600 cut chains, `MLASER_COMPILE_MIN_CHAINS`); `compile_items(workers=)`,
+`RSLASER_COMPILE_WORKERS` = `0` / `off`, `N`, or `auto` (default: `min(8, cpus - 1)` workers for
+jobs of at least 600 cut chains, `RSLASER_COMPILE_MIN_CHAINS`); `compile_items(workers=)`,
 `compile_job(workers=)`, `parallel.configure()`.  Crossover measured here: a warm pool wins
 from about 250 chains (100 parts: 0.29 s serial, 0.10 s with 8 workers), a cold one, which
 starts the workers, from about 600.  Workers are spawned (like the streamer process), kept for
@@ -375,7 +375,7 @@ compares wire, frames, markers, steps, carry (`float.hex`), laser length, estima
 bounds and key with the in-thread compile on the demo, a `.chf` sample, a placed document, frame,
 dry run and no smoothing, and checks that a plan finishing after a Stop is refused. The plan
 process may own the per-chain pool (§7). If no process can run (no `__main__` guard,
-`MLASER_PLAN_PROCESS=0`, a dead child, a profile registered at run time), the compile runs in
+`RSLASER_PLAN_PROCESS=0`, a dead child, a profile registered at run time), the compile runs in
 the worker thread on a private copy, with the switch interval at 0.5 ms meanwhile.
 
 GUI event-loop latency: a thread posts to the GUI thread every 20–50 ms (the path a Stop
@@ -434,7 +434,7 @@ of the edit time because of the compile in the worker.
 `stream.quiet_gc` now also stops automatic generation-2 collections while a job streams (in the
 in-thread streamer, the streaming child and its parent); the young generations keep theirs. The
 parent bumps the child's heartbeat from a thread of its own while its relay loop is alive. The
-GIL switch interval is 0.5 ms during a job (`mlaser._sched.responsive_gil`). The 0.3 s parent
+GIL switch interval is 0.5 ms during a job (`rslaser._sched.responsive_gil`). The 0.3 s parent
 timeout and every other bound are unchanged (docs/SAFETY.md §6).
 
 | `tools/bench_stream.py --load 2 --seconds 15` | before | after |
@@ -515,7 +515,7 @@ prints it.
 | live-resize step, Design / Process, 300 parts | 92 / 417 ms | 64 / 262 ms |
 | live-resize step, Design / Process, 2,700 parts | 518 / 992 ms | 337 / 551 ms |
 
-How (`mlaser/ui/canvas.py`, "live layer"):
+How (`rslaser/ui/canvas.py`, "live layer"):
 
 * **Static picture.** The background, the drawing, the toolpath and every other item of the
   canvas scene are painted once into a pixmap, by a hidden `QGraphicsView` of the same scene

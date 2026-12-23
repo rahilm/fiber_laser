@@ -1,0 +1,27 @@
+[package]
+name = "rslaser-io"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rslaser-model = { workspace = true }
+rslaser-geom = { workspace = true }
+dxf = { workspace = true }
+encoding_rs = { workspace = true }
+bstr = { workspace = true }
+kurbo = { workspace = true }
+usvg = { workspace = true }
+roxmltree = { workspace = true }
+nalgebra = { workspace = true }
+skrifa = { workspace = true }
+read-fonts = { workspace = true }
+rustybuzz = { workspace = true }
+indexmap = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+tempfile = { workspace = true }
+serde_json = { workspace = true }

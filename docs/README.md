@@ -1,6 +1,6 @@
-# mlaser documentation
+# rslaser documentation
 
-* **[User guide](user/README.md)**: getting started, safety, importing your Mlaser setup, the
+* **[User guide](user/README.md)**: getting started, safety, importing your Rslaser setup, the
   Design / Process / Nest / Run / Report / Machine guides, FAQ.
 * **[Developer documentation](dev/README.md)**: architecture, plugins, performance, testing,
   parity, the native project format, release.

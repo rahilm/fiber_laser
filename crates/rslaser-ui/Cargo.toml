@@ -1,0 +1,46 @@
+[package]
+name = "rslaser-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rslaser"
+path = "src/main.rs"
+
+[dependencies]
+rslaser-model = { workspace = true }
+rslaser-geom = { workspace = true }
+rslaser-toolpath = { workspace = true }
+rslaser-hal = { workspace = true }
+rslaser-i18n = { workspace = true }
+rslaser-formats-cad = { workspace = true }
+rslaser-cam-nc = { workspace = true }
+rslaser-nest = { workspace = true }
+rslaser-machine = { workspace = true }
+rslaser-devices = { workspace = true }
+rslaser-controller = { workspace = true }
+rslaser-notify = { workspace = true }
+rslaser-services = { workspace = true }
+rslaser-canvas = { workspace = true }
+egui = { workspace = true }
+eframe = { workspace = true }
+egui-wgpu = { workspace = true }
+egui_glow = { workspace = true }
+egui_extras = { workspace = true }
+egui_tiles = { workspace = true }
+egui_plot = { workspace = true }
+tiny-skia = { workspace = true }
+clap = { workspace = true }
+parking_lot = { workspace = true }
+arc-swap = { workspace = true }
+crossbeam-channel = { workspace = true }
+indexmap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+tempfile = { workspace = true }
+serde_json = { workspace = true }
+egui_kittest = { workspace = true }

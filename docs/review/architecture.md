@@ -1,6 +1,6 @@
-# Architecture review: mlaser rebuild
+# Architecture review: rslaser rebuild
 
-Scope: `<workspace>/rebuild/` (131 modules, 44,452 lines in `mlaser/`; 9,471 lines of tests; 6,096 lines of docs) and the parity harness in `<workspace>/parity/`. This was a read-only review: no project file was edited.
+Scope: `<workspace>/rebuild/` (131 modules, 44,452 lines in `rslaser/`; 9,471 lines of tests; 6,096 lines of docs) and the parity harness in `<workspace>/parity/`. This was a read-only review: no project file was edited.
 
 Every number below comes from scripts run during this review:
 
@@ -81,9 +81,9 @@ Strongly connected groups: **{controller, nc, ui, devices, diag}** and **{cam, i
 
 Three causes, each with a mechanical fix:
 
-1. **The wire codec (`controller/frames.py`) is pure data, not I/O.** Move it to `mlaser/protocol/`.
+1. **The wire codec (`controller/frames.py`) is pure data, not I/O.** Move it to `rslaser/protocol/`.
 2. **`controller/process.py` belongs to NC.** Move it to `nc/process.py`.
-3. **The toolpath item types (`cam/items.py`) and the geometry helpers (`io/geom.py` plus `cam/geometry.py`) are shared vocabulary.** Move them to neutral `mlaser/toolpath/` and `mlaser/geom/` packages.
+3. **The toolpath item types (`cam/items.py`) and the geometry helpers (`io/geom.py` plus `cam/geometry.py`) are shared vocabulary.** Move them to neutral `rslaser/toolpath/` and `rslaser/geom/` packages.
 
 ### 1.2 Business logic in UI code
 
@@ -196,7 +196,7 @@ Problems:
 
 | # | Store | Notes |
 |---|---|---|
-| 1 | `formats/data/mlaser_params.json` | 1,129 typed entries (type, min, max, unit, options, struct offset), extracted from `FUN_00635f90`. Used by `MachineParams`, `Machine.from_params`, `ProcessConfig` and diag. **This is the good one.** |
+| 1 | `formats/data/rslaser_params.json` | 1,129 typed entries (type, min, max, unit, options, struct offset), extracted from `FUN_00635f90`. Used by `MachineParams`, `Machine.from_params`, `ProcessConfig` and diag. **This is the good one.** |
 | 2 | `ui/resources/params.json` | 862 scraped entries with a separate `ParamDef` class; 859 overlap with #1. No types, ranges or units, `section` sometimes junk (`"%.3f"`), booleans guessed from the name |
 | 3 | `window.settings` | Edited by `ParamGridDialog`: free text, int/float guessed, no validation. **The controller and nc never read it, so Hardware options changed in the GUI do not affect motion.** Persisted only for some key prefixes, by ext_diag |
 | 4 | `nc.Machine` | The app always builds it with defaults. There is no `--dat` CLI option; `from_dat_dir` is reachable only from scripts. Axis scale comes from card read-back or defaults |
@@ -204,7 +204,7 @@ Problems:
 | 6 | Ad-hoc | `mj_params`, `lead_*`, `ext_machine.values` |
 | 7 | `TransportConfig` | From `ipAdd.ini` |
 | 8 | `LayerParams` | A missing layer silently becomes `power_pct=100`, 5000 Hz (`cam/toolpath.py:418, 452`, `compiler.py:702`, which swallows the error). **On a laser this default is unsafe** |
-| 9 | App-data directories | `~/.mlaser` (machine_ops.py:29, ext_diag.py:1638, report/window.py:259); `%LOCALAPPDATA%`/`$XDG_DATA_HOME`/`NexCut` (backup.py:82-84, wrong on macOS); `MLASER_APP_DIR`; two temp-dir schemes. No QSettings or platformdirs, and the language resets to English on each start |
+| 9 | App-data directories | `~/.rslaser` (machine_ops.py:29, ext_diag.py:1638, report/window.py:259); `%LOCALAPPDATA%`/`$XDG_DATA_HOME`/`NexCut` (backup.py:82-84, wrong on macOS); `RSLASER_APP_DIR`; two temp-dir schemes. No QSettings or platformdirs, and the language resets to English on each start |
 
 ### 1.9 Error handling and logging
 
@@ -416,8 +416,8 @@ DISCONNECTED -> CONNECTED_DISARMED -> ARMED -> RUNNING/PAUSED
 - **Versioning and repository hygiene:**
   - No upper version bounds and no lock file. Development runs on PySide6 6.12, but the declared minimum (6.5) is never tested.
   - Static version 0.1.0 with no `__version__`.
-  - `mlaser.egg-info` and `.pytest_cache` sit in the source tree.
-- **`mlaser.parity`** (about 2,300 lines plus matplotlib) ships inside the runtime package.
+  - `rslaser.egg-info` and `.pytest_cache` sit in the source tree.
+- **`rslaser.parity`** (about 2,300 lines plus matplotlib) ships inside the runtime package.
 - **Resources (5.5 MB):** 478 icons extracted from the original's PE resources and the 10 vendor language files. **This is a licensing blocker for distributing the project to others.**
 - **Translation and help:**
   - The i18n system is custom and keyed by opaque ids (`mf459`, `gp83`).
@@ -513,9 +513,9 @@ On `autosave.chf` (839 contours, 237,166 step items, 237 s of machine time, 2,99
 - So any refactor risks breaking parity silently, and every modern improvement is constrained by bit-exactness.
 
 **Recommended isolation:**
-- Put bit-exact ports in `mlaser/parity_ports/<original module>/`: motion planner/interp, smoother, curve table, ordering modes 1-7, the DXF→chf importer quirks, the `.chf` codec, the wire codec, process sequencing. Each function carries a `@port("CADModule", "FUN_1003f010", status="observed")` marker. The parity tests stay pinned to them, and changing them needs a parity re-run.
-- Modern code depends on **interfaces** (`Orderer`, `VelocityPlanner`, `Smoother`, `Flattener`, `Importer`) selected by a `ParityProfile`, with the original's behaviour as the `"mlaser-0.0.1.51"` profile and new algorithms as other profiles. Golden job tests then guarantee that the default profile stays bit-exact while new profiles evolve freely.
-- Move `mlaser.parity` (capture, pcap, report, synth) out of the runtime package into `tools/parity/` or a separate distribution.
+- Put bit-exact ports in `rslaser/parity_ports/<original module>/`: motion planner/interp, smoother, curve table, ordering modes 1-7, the DXF→chf importer quirks, the `.chf` codec, the wire codec, process sequencing. Each function carries a `@port("CADModule", "FUN_1003f010", status="observed")` marker. The parity tests stay pinned to them, and changing them needs a parity re-run.
+- Modern code depends on **interfaces** (`Orderer`, `VelocityPlanner`, `Smoother`, `Flattener`, `Importer`) selected by a `ParityProfile`, with the original's behaviour as the `"rslaser-0.0.1.51"` profile and new algorithms as other profiles. Golden job tests then guarantee that the default profile stays bit-exact while new profiles evolve freely.
+- Move `rslaser.parity` (capture, pcap, report, synth) out of the runtime package into `tools/parity/` or a separate distribution.
 
 **Documentation split:**
 - `docs/user/`: install, safety, first cut, machine setup.
@@ -535,13 +535,13 @@ On `autosave.chf` (839 contours, 237,166 step items, 237 s of machine time, 2,99
 
 ```
                          +-----------------------------------------------+
-  apps                   |  mlaser.app (Qt)      mlaser.cli    plugins/* |
+  apps                   |  rslaser.app (Qt)      rslaser.cli    plugins/* |
                          |  views, dialogs,      batch compile, (3rd     |
                          |  canvas, i18n         sim, export    party)   |
                          +---------------+-------------------+-----------+
                                          | PluginContext / commands / undo
                          +---------------v-------------------------------+
-  application services   |  mlaser.services                              |
+  application services   |  rslaser.services                              |
                          |  DocumentService (commands, QUndoStack-like,  |
                          |   IDs), JobService (plan->compile->cache,     |
                          |   worker pool), MachineService (MachineAPI),  |
@@ -550,7 +550,7 @@ On `autosave.chf` (839 contours, 237,166 step items, 237 s of machine time, 2,99
                          +---+-----------+------------+------------------+
                              |           |            |
          +-------------------v--+  +-----v------+  +--v----------------------------+
- domain  | mlaser.model         |  | mlaser.cam |  | mlaser.machine                |
+ domain  | rslaser.model         |  | rslaser.cam |  | rslaser.machine                |
          |  geometry (Line/Arc, |  | toolpath,  |  |  SafetySupervisor (FSM, arm,  |
          |  cached flatten/bbox)|  | leads,kerf |  |   safe_halt, interlocks,      |
          |  Part/Contour IDs,   |  | ordering   |  |   link deadlines, preflight)  |
@@ -558,27 +558,27 @@ On `autosave.chf` (839 contours, 237,166 step items, 237 s of machine time, 2,99
          |  overrides, Layer    |  +-----+------+  |   proc w/ heartbeat)          |
          +----------+-----------+        |         |  devices: follower, laser,    |
                     |             +------v------+  |   AF, EC, pendant             |
-                    |             | mlaser.motion|  +--+----------------------------+
+                    |             | rslaser.motion|  +--+----------------------------+
                     |             | planner,     |     |
                     |             | smoother     |     |
                     |             +------+-------+     |
                     |             +------v-------+     |
-                    |             | mlaser.nc     |    |
+                    |             | rslaser.nc     |    |
                     |             | process seq,  |    |
                     |             | sampler/      |----+  PlannedJob (immutable:
                     |             | emitter (opt. |       toolpath + packed wire
                     |             | native kernel)|       arrays + bounds + hash)
                     |             +------+--------+
  foundation  +------v----------------------v------------------------------+
-             | mlaser.geom (one flatten/spline/bbox lib)                  |
-             | mlaser.protocol (MCC100 frame codec, item encoders, enums) |
-             | mlaser.formats (chf, nestproj, xml params, lang import,    |
-             |  native .mlz project)  mlaser.io (dxf/svg/gcode)           |
-             | mlaser.parity_ports (bit-exact ports, @port markers,       |
+             | rslaser.geom (one flatten/spline/bbox lib)                  |
+             | rslaser.protocol (MCC100 frame codec, item encoders, enums) |
+             | rslaser.formats (chf, nestproj, xml params, lang import,    |
+             |  native .rsz project)  rslaser.io (dxf/svg/gcode)           |
+             | rslaser.parity_ports (bit-exact ports, @port markers,       |
              |  selected via ParityProfile)                               |
              +------------------------------------------------------------+
  outside the runtime: tools/parity (Wine harness client, capture/pcap compare),
-          mlaser-cardsim (simulator + fault injection), tests/{unit,sim,ui,safety,parity,golden}
+          rslaser-cardsim (simulator + fault injection), tests/{unit,sim,ui,safety,parity,golden}
 ```
 
 Rules, enforced with import-linter in CI:
@@ -618,9 +618,9 @@ Effort: S < 2 days, M < 2 weeks, L > 2 weeks. Risk means the risk of regressing 
 | P1-3 | What you see is not what you cut: the preview uses a different sort origin and no placement; Start, Dry Cut and Sim each recompile on the GUI thread; the streamed frames differ from `Job.frames()` | An immutable `PlannedJob` (toolpath + packed wire + bounds + hash), compiled in a worker with progress and cancel, cached; the canvas renders it, Start streams exactly it; the streamer uses `Job.frames()`, with a test that they are equal | M | Medium (cut order may change; parity flag) |
 | P1-4 | GUI freezes on large documents: 3.6 s per edit at 2,000 parts, 351 s to open a 30,000-part scan; O(n²) ordering (`local_optimal_elems`, `build_tree`, `_cheapest_pos`) | Debounced background toolpath; vectorise the ordering kernels with numpy keeping the same float formulas and tie-breaks; STRtree filter; golden order tests | M | Medium (parity of order) |
 | P1-5 | The extension mechanism rebinds 170 commands, silently overrides 10, monkeypatches `set_controller` three times, copy-pastes helpers 7 and 6 times | `PluginContext` API: `register_command` (with duplicate detection), `edit(fn, label)` transactions, controller/mode hooks, `add_dock`, settings schema; tests load the app's real wiring | M | Low-medium |
-| P1-6 | About 9 configuration stores; GUI hardware options never reach `nc.Machine`; no `--dat`; scraped `params.json` duplicates the 1,129-entry registry | One `ConfigService` generated from `mlaser_params.json` (typed, ranges, units), validated dialogs, platformdirs persistence, the machine profile feeds `Machine`; delete `ui/params` and `ui/resources/params.json` | M | Low-medium |
+| P1-6 | About 9 configuration stores; GUI hardware options never reach `nc.Machine`; no `--dat`; scraped `params.json` duplicates the 1,129-entry registry | One `ConfigService` generated from `rslaser_params.json` (typed, ranges, units), validated dialogs, platformdirs persistence, the machine profile feeds `Machine`; delete `ui/params` and `ui/resources/params.json` | M | Low-medium |
 | P1-7 | Undo deep-copies the whole document: 89.7 ms per edit on the sample (8.9 ms without blobs), 178 ms at 2,000 parts, 50 copies, unbounded memory | Command-based undo (QUndoStack) with stable IDs; round-trip blobs in an immutable side table keyed by ID, never copied | M | Medium (byte-exact .chf tests guard it) |
-| P1-8 | Parity ports and modern code mixed; 4 B-spline evaluators, 7 sorters and 8 flatteners with nothing saying which are bit-exact | `parity_ports/` namespace with `@port(...)` markers; interfaces selected by `ParityProfile`; one modern `geom` library for everything else; move `mlaser.parity` out of the runtime | M | Low (tests pin behaviour) |
+| P1-8 | Parity ports and modern code mixed; 4 B-spline evaluators, 7 sorters and 8 flatteners with nothing saying which are bit-exact | `parity_ports/` namespace with `@port(...)` markers; interfaces selected by `ParityProfile`; one modern `geom` library for everything else; move `rslaser.parity` out of the runtime | M | Low (tests pin behaviour) |
 | P1-9 | Interlocks: follower, gas and laser-source alarms unpolled; jog has no dead-man; Stop blocks the UI for up to 24.5 s offline | Interlock monitor (about 50 ms) feeding the supervisor; incremental hold-to-jog plus stop on focus loss or HID error; asynchronous stop that sends the halt first; global Stop shortcut | M | Low |
 | P1-10 | Tests: 177 s, no markers, parity in the default run, hard-coded paths, timing sleeps, safety failure paths untested | Markers (unit, ui, sim, parity, golden, safety); env-var fixtures; default run without parity (about 54 s, about 30 s with xdist); pessimistic simulator mode and fault-injection API; `tests/safety/` built from the review scripts | S-M | Low |
 | P1-11 | Business logic in UI (`docops`, `microjoint_auto`, ext_cam handlers, the ext_diag interlock and counters); shadowed duplicate sort and array paths | Move into `services`/domain operations with unit tests; delete shadowed paths | L | Low |

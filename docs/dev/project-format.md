@@ -1,18 +1,18 @@
-# Native project format (.mlz)
+# Native project format (.rsz)
 
-`.mlz` is mlaser's own project file (`mlaser/project/`, Qt-free). It stores the typed document
+`.rsz` is rslaser's own project file (`rslaser/project/`, Qt-free). It stores the typed document
 model and everything that belongs to a job: layers, technology assignments, the nest job with its
 last result, the job queue, raster engravings, embedded fonts. It also stores the opaque `.chf`
 records, so that a drawing opened from `.chf` and exported again stays byte-identical.
 
-`.chf` stays the import and export interchange format (`mlaser/formats/chf.py`, the byte-exact
-port in `mlaser/parity_ports/cadmodule/chf.py`). The original program cannot read `.mlz`.
+`.chf` stays the import and export interchange format (`rslaser/formats/chf.py`, the byte-exact
+port in `rslaser/parity_ports/cadmodule/chf.py`). The original program cannot read `.rsz`.
 
 ```python
-from mlaser.project import Project, save_project, load_project, export_chf
+from rslaser.project import Project, save_project, load_project, export_chf
 
-save_project("job.mlz", Project(document=doc, technology={"1": {"material": "S235"}}))
-pr = load_project("job.mlz")          # ProjectError with a readable message when damaged
+save_project("job.rsz", Project(document=doc, technology={"1": {"material": "S235"}}))
+pr = load_project("job.rsz")          # ProjectError with a readable message when damaged
 chf_bytes = export_chf(pr.document)   # raster parts as their burn segments
 ```
 
@@ -20,16 +20,16 @@ chf_bytes = export_chf(pr.document)   # raster parts as their burn segments
 
 | Member | Content |
 |---|---|
-| `mimetype` | `application/vnd.mlaser.project+zip`, stored uncompressed as the first member |
-| `manifest.json` | `format` (`"mlaser-project"`), `version`, `app`, `created`, `saved`, `files` (sha256 and size of every other member), `sections`, `chf`, `dropped` (what could not be saved) |
-| `document.json` | the `Document` (below), schema in `mlaser/project/schema.py` |
+| `mimetype` | `application/vnd.rslaser.project+zip`, stored uncompressed as the first member |
+| `manifest.json` | `format` (`"rslaser-project"`), `version`, `app`, `created`, `saved`, `files` (sha256 and size of every other member), `sections`, `chf`, `dropped` (what could not be saved) |
+| `document.json` | the `Document` (below), schema in `rslaser/project/schema.py` |
 | `sections/<name>.json` | `technology`, `queue` and any section a plugin registers |
 | `nest/job.json` | the `NestJob`: parts, sheets, parameters and the last `NestResult` |
 | `blobs/<n>.npy`, `blobs/<n>.bin` | raster engraving arrays (`np.save`, no pickle), large byte values |
 | `chf/records.chf` | the `.chf` export of the document when it carries `.chf` records (below) |
 | `fonts/<file>` | fonts of text outlines that are not bundled (when embedded) |
 
-`python -m mlaser.project schema` prints the JSON schemas, `python -m mlaser.project info FILE`
+`python -m rslaser.project schema` prints the JSON schemas, `python -m rslaser.project info FILE`
 the manifest and a summary of a file.
 
 ## document.json
@@ -47,7 +47,7 @@ the manifest and a summary of a file.
   the joints that were given without a width.
 * Model objects found inside `extra` (the contour that the alpha-corner tool keeps, fly-cut scan
   paths) and the nest classes are tagged dataclasses (`{"$dc": "ScanPath", "f": {...}}`). Only
-  the classes listed in `mlaser.project.codec.DATACLASSES` are decoded. Nothing is imported by a
+  the classes listed in `rslaser.project.codec.DATACLASSES` are decoded. Nothing is imported by a
   name taken from the file, and there is no pickle.
 * A value that cannot be encoded (a callable, an unknown object) is left out. Its path is listed
   in `manifest.json` `dropped` and in `Project.notes`. Saving does not fail because of it.
@@ -67,7 +67,7 @@ and the records of graph `chf_graph` are grafted back onto that part and its con
 
 As a result:
 
-* `.chf` → `.mlz` → `.chf` is byte-identical for an unedited drawing (`tests/test_project_format.py`,
+* `.chf` → `.rsz` → `.chf` is byte-identical for an unedited drawing (`tests/test_project_format.py`,
   both samples);
 * an edited drawing exports the same bytes before and after a project round trip;
 * data that `.chf` cannot hold (cooling points in mm, `joint_width`, raster parts, sections)
@@ -75,7 +75,7 @@ As a result:
 
 ## Typed model
 
-`mlaser/model.py` has typed, documented fields for the data that used to live in `extra` keys:
+`rslaser/model.py` has typed, documented fields for the data that used to live in `extra` keys:
 
 | Field | Old key | Meaning |
 |---|---|---|
@@ -122,16 +122,16 @@ Costs:
 
 ## Versions and migrations
 
-`manifest.json` `version` is the format version. `mlaser.project.migrations` has one step per
+`manifest.json` `version` is the format version. `rslaser.project.migrations` has one step per
 version (`MIGRATIONS[n]`: the members of version n become the members of version n + 1). A step
 rewrites JSON and never uses the model classes, so an old file keeps loading after the model
 changes.
 
-* Files newer than the program are refused: "made by a newer mlaser (project format N …)".
+* Files newer than the program are refused: "made by a newer rslaser (project format N …)".
 * A migrated file loads with the note "migrated from project format N". It is written in the
   current version the next time it is saved.
 * Version 0 was the Wave 3 draft: one `project.json` with the pre-typed model. The fixture is
-  `tests/data/project/v0_sample.mlz`.
+  `tests/data/project/v0_sample.rsz`.
 
 When you change the layout of a member, do all of the following:
 
@@ -156,15 +156,15 @@ Loading checks the following, in order:
 8. the decoding.
 
 Every failure is a `ProjectError` whose message names the file and the problem, for example
-`job.mlz: document.json is damaged (checksum mismatch)` or
-`job.mlz: not an mlaser project (.mlz) file`. That includes JSON nested too deeply, integers
+`job.rsz: document.json is damaged (checksum mismatch)` or
+`job.rsz: not an rslaser project (.rsz) file`. That includes JSON nested too deeply, integers
 longer than Python's 4300-digit limit and running out of memory: a crafted file never reaches
 the crash handler (which would latch a FAULT).
 
 ### Limits
 
 A project file is untrusted input, like a customer drawing. These limits (constants in
-`mlaser/project/format.py`) bound what a small file can cost:
+`rslaser/project/format.py`) bound what a small file can cost:
 
 | limit | value | |
 |---|---|---|
@@ -181,9 +181,9 @@ Measured with the Review 2 probe files: the 3.6 MB zip bomb (an unlisted 3.5 GB 
 opens in 0.01 s at 27 MB peak memory instead of 14 s and 7.2 GB.
 
 The application opens projects in a worker thread with a progress dialog and Cancel
-(`mlaser.ui.import_worker`); `load_project(path, progress=...)` reports the bytes read and
-checks the Cancel flag of `mlaser.io.limits.context`. The drawing importers' limits (DXF
-block expansion, SVG `<use>`) are in `mlaser/io/limits.py`.
+(`rslaser.ui.import_worker`); `load_project(path, progress=...)` reports the bytes read and
+checks the Cancel flag of `rslaser.io.limits.context`. The drawing importers' limits (DXF
+block expansion, SVG `<use>`) are in `rslaser/io/limits.py`.
 
 ## Atomic save, autosave and recovery
 
@@ -191,13 +191,13 @@ block expansion, SVG `<use>`) are in `mlaser/io/limits.py`.
 then `os.replace`, then fsyncs the folder. A crash during the save leaves either the old file or
 the new one.
 
-`mlaser.project.Autosave(dir)` writes two files:
+`rslaser.project.Autosave(dir)` writes two files:
 
-* `autosave.mlz`, the whole project;
+* `autosave.rsz`, the whole project;
 * `autosave.chf`, which the original writes when a job is prepared. The breakpoint and resume
   path (`AutosaveParam*.ini`, `nc/resume.py`) indexes the graphs of this file.
 
-`recover()` prefers `autosave.mlz`. It falls back to `autosave.chf` when the project is missing,
+`recover()` prefers `autosave.rsz`. It falls back to `autosave.chf` when the project is missing,
 damaged, or older than the `.chf` (for example a `.chf` written by the original program).
 
 In the application:
@@ -223,5 +223,5 @@ project is opened or recovered. `technology` (an object) and `queue` (a list of 
 schemas; any other name holds free data.
 
 The providers `project.open(path)`, `project.save(path)` and `project.current()` are what the
-Shell's File > Open / Save use for `.mlz`. The commands are `file.open_project`,
+Shell's File > Open / Save use for `.rsz`. The commands are `file.open_project`,
 `file.save_project` and `file.export_chf`.

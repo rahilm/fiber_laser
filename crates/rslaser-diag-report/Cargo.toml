@@ -1,0 +1,25 @@
+[package]
+name = "rslaser-diag-report"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rslaser-model = { workspace = true }
+rslaser-protocol = { workspace = true }
+rslaser-formats-cad = { workspace = true }
+rslaser-machine = { workspace = true }
+zip = { workspace = true }
+flate2 = { workspace = true }
+csv = { workspace = true }
+tempfile = { workspace = true }
+parking_lot = { workspace = true }
+crossbeam-channel = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+tempfile = { workspace = true }
+serde_json = { workspace = true }

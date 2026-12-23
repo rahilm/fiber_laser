@@ -10,7 +10,7 @@
 | [Testing](TESTING.md) | test suites and markers, goldens, the contract checked on every commit |
 | [Parity](PARITY.md) | how behaviour is kept identical to the original, profiles, the Wine harness |
 | [Bench checks](BENCH_CHECKS.md) | card behaviour the simulator assumes, and how to settle it on the machine with the laser disabled |
-| [Native project format](project-format.md) | the `.mlz` project file |
+| [Native project format](project-format.md) | the `.rsz` project file |
 | [Display units audit](units-audit.md) | every site that shows or takes a length, speed, area or pressure, its status in imperial, the allowlist |
 | [Translations and fonts](i18n.md) | the string catalogue, Qt Linguist, the i18n check, the cutting-text font |
 | [Release](RELEASE.md) | versioning, packaging, the release checklist |
@@ -32,7 +32,7 @@ The reverse-engineering notes are in [docs/re](../re/README.md); the user guide 
 
 `tests/test_docs_links.py` checks every relative link and anchor, and every `docs/...md` path
 named in the code. The help browser ships `docs/user`, `docs/dev`, `docs/re` and the top-level
-files (`mlaser/diag/helpdocs.py` `SHIPPED`).
+files (`rslaser/diag/helpdocs.py` `SHIPPED`).
 
 Notation in the RE notes: **O** observed (an address or a file offset is cited), **I** inferred
 (deduced, not confirmed in code), **U** unknown, **R** a rebuild choice.

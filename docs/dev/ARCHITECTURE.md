@@ -1,6 +1,6 @@
 # Architecture: package layout and rules
 
-This is the developer map of `mlaser/` after the Wave 1 structure moves (docs/ROADMAP.md). The
+This is the developer map of `rslaser/` after the Wave 1 structure moves (docs/ROADMAP.md). The
 target it moves towards is docs/review/architecture.md §6; the reasons are in §1 and §5 there.
 
 The rules below are checked, not just written down:
@@ -28,7 +28,7 @@ other. Lazy (function-level) imports count like top-level ones.
                devices       machine (api.py: ControllerFacade, MachineState)
  operations    ops           (document operations: transforms, craft, ribbon CAM ops)
  NC            nc            (job compiler, process sequences, machine config, resume)
-               project       (.mlz project files, autosave; sibling of nc)
+               project       (.rsz project files, autosave; sibling of nc)
  import        io            nest
  CAM           cam           (toolpath, leads, kerf, micro-joints, ordering, cleanup)
  motion        motion        (path planning over MotionItems, simulation, time estimate)
@@ -51,7 +51,7 @@ other. Lazy (function-level) imports count like top-level ones.
 | `cam` | toolpath building, leads, kerf, micro-joints, cleanup, the rebuild's own ordering modes and the containment tree |
 | `io`, `nest` | DXF/SVG/G-code import and export; nesting |
 | `nc` | `compiler` (document -> FIFO job), `process` (ProcessConfig, ProcessSequencer), `machine`, `offline`, `resume` |
-| `project` | the native `.mlz` project format: codec, schema, migrations, atomic save, `Autosave` ([project-format.md](project-format.md)) |
+| `project` | the native `.rsz` project format: codec, schema, migrations, atomic save, `Autosave` ([project-format.md](project-format.md)) |
 | `machine`, `devices` | `machine.api` (`MachineAPI`, `ControllerFacade`), `events` (event bus), `safety` (FSM, command policy), `jobphase` (the job lifecycle's phase: one lock, one transition table, `MachineState.mode` derived from it; `ctl.job_phase()`, read by the UI only through `ui/run_rules.JobView`: a job owns the card, is held, the machine moves, is idle), `preflight`, `demo`, `audit`/`logsetup`/`lifecycle`; peripheral device clients |
 | `controller` | card client, simulator (+ `follower_sim`), `supervisor` (SafetySupervisor), `stream` (JobStreamer / ProcessStreamer), `interlocks`, alarms, startup, UI adapter (`ui_adapter` + `parts/`), `clock` and `memlink` (the test seam under the job runner: virtual time, the simulator without a socket, [TESTING.md](TESTING.md)) |
 | `diag`, `report`, `engrave` | diagnostics tools, production report window, bitmap engraving (they may use Qt) |
@@ -85,7 +85,7 @@ defaults exactly, so the goldens are bit-identical (`tests/test_layer_defaults_i
 ## 2. Moved modules and compatibility shims
 
 Every old import path still works for one release. A whole-module move leaves a two-line alias
-(`mlaser/_compat.py`, `alias_module`): the old name is *the same module object* as the new one,
+(`rslaser/_compat.py`, `alias_module`): the old name is *the same module object* as the new one,
 so private names, module globals and monkeypatching behave as before, and the first import emits
 a `DeprecationWarning` naming the new path (silenced in the test suite, see `filterwarnings` in
 pyproject.toml; `python -W error::DeprecationWarning` finds remaining users). Partial moves
@@ -111,9 +111,9 @@ ported parts of `motion.interp`, `cam.ordering`, `cam.cleanup`, `cam.geometry`, 
 re-export the port (private names too) and their entry points dispatch through the active
 `ParityProfile`.
 
-## 3. The parity fence (`mlaser/parity_ports/`)
+## 3. The parity fence (`rslaser/parity_ports/`)
 
-A *port* reproduces a function of Mlaser v0.0.1.51_SP1 operation by operation. Its output is
+A *port* reproduces a function of Rslaser v0.0.1.51_SP1 operation by operation. Its output is
 pinned by the Wine parity run (docs/re/parity.md) and the goldens (tests/golden/). Rules:
 
 * a port changes only together with a Wine parity re-run;
@@ -174,7 +174,7 @@ the active profile, so existing callers go through it too.
 Adding a modern algorithm:
 
 ```python
-from mlaser.parity_ports import ORIGINAL, register_profile, use_profile
+from rslaser.parity_ports import ORIGINAL, register_profile, use_profile
 
 fast = ORIGINAL.derive(
     "fast-order", "numpy ordering kernels",
@@ -189,19 +189,19 @@ Optional profiles live in `parity_ports/profiles/` (one module each, registered 
 ordering references the default runs as fast drop-ins), `modern-dxf`, `modern-ruckig`
 (`warning=`: logged when activated, not hardware-validated), `modern-ortools` (an extension
 *option*, `ParityProfile.options` / `option()`, for sort mode 20 which has no original),
-`native-sampling` (always the C kernel `mlaser._native`, no fallback). They are not ports, so
+`native-sampling` (always the C kernel `rslaser._native`, no fallback). They are not ports, so
 tests/test_parity_ports.py does not ask them for `__port__` records. `profiles/native.py` also
 holds the default profile's emitter selection: `ORIGINAL.sampling` builds a `DefaultEmitter`,
 which is the C kernel's `NativeEmitter` when the extension is built and passes its self-check
-at first use, else the port's `Emitter` (`MLASER_NATIVE=0/1` forces one; `kernel_status()`
+at first use, else the port's `Emitter` (`RSLASER_NATIVE=0/1` forces one; `kernel_status()`
 reports it); `"original-python"` (`ORIGINAL_PYTHON`, in `profile.py`) always runs the port.
-The compiled module `mlaser._native._emitter` imports nothing from mlaser
+The compiled module `rslaser._native._emitter` imports nothing from rslaser
 ([NATIVE_KERNEL.md](NATIVE_KERNEL.md)).
 `profiles/native_smooth.py` does the same for `ORIGINAL.smoother.smooth_path_points` and
 `ORIGINAL.ordering.ring_sort`: native drop-ins (crtmath, CurveTable, path sampling, the ring
 scan in `_geom.c`) under the same kernel selection, falling back to the ports for anything they
 do not cover; `ORIGINAL_PYTHON` and `original-reference` keep the ports.  Cut chains can be
-planned in worker processes (`mlaser/nc/parallel.py`, `MLASER_COMPILE_WORKERS`), bit for bit
+planned in worker processes (`rslaser/nc/parallel.py`, `RSLASER_COMPILE_WORKERS`), bit for bit
 the serial result.
 
 The active profile is a process-wide global (worker threads see it); `use_profile` switches it
@@ -249,13 +249,13 @@ summation since 3.12; 3.11's plain `sum()` made a random job plan differently). 
 1. `QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q` (includes the import contracts)
 2. `.venv/bin/mypy` and `.venv/bin/lint-imports`
 3. `python tools/make_goldens.py --check` on Python 3.12 (bit-identical, or a reviewed new profile)
-4. a change under `mlaser/parity_ports/`: `pytest -m parity` and `../parity/run_parity.sh`
+4. a change under `rslaser/parity_ports/`: `pytest -m parity` and `../parity/run_parity.sh`
 5. `python tools/command_coverage.py`: every ribbon command bound, none raising, no duplicate
    registration (0 / 0 / 0)
 
 ## 7. Services layer (Wave 2)
 
-`mlaser.services` sits between the Qt application and the domain.  It imports no Qt (import
+`rslaser.services` sits between the Qt application and the domain.  It imports no Qt (import
 contract), so every service has unit tests without a display; the application injects the two
 Qt-specific pieces (a "post to the GUI thread" callable and a timer).
 
@@ -278,7 +278,7 @@ Qt-specific pieces (a "post to the GUI thread" callable and a timer).
 | workspaces (`workspaces.py`, Wave 3) | the six workspace slots, `WorkspaceSpec`, the slot rule, command -> workspace | – |
 | command search (`command_search.py`, Wave 3) | fuzzy ranking and recent commands of the Ctrl+K palette | – |
 
-The Qt side of the Wave 3 shell is `mlaser/ui/shell/` (workspace host and rail, top bar,
+The Qt side of the Wave 3 shell is `rslaser/ui/shell/` (workspace host and rail, top bar,
 palette, themes with contrast-checked canvas colours, key tables, dialogs); docs/user/shell.md,
 docs/dev/PLUGINS.md §5.
 
@@ -287,7 +287,7 @@ docs/dev/PLUGINS.md §5.
 An edit is a `PartsEdit` command: copies of the parts in its scope taken before `fn` runs, the
 part order (by uid) before and after, and the document's `layers` / `extra`.  Undo and redo swap
 the stored objects with the live ones (no copy).  Parts and contours carry a stable `uid`
-(`mlaser.model`, no part in equality).  The `.chf` round-trip records (`Part.extra['chf']`,
+(`rslaser.model`, no part in equality).  The `.chf` round-trip records (`Part.extra['chf']`,
 `['_chf_snapshot']`, `Contour.extra['chf']`, source glyphs, `Document.extra['chf']`) are
 registered in the `RoundTripTable` side table and shared by every copy (a deepcopy memo), never
 copied per edit; the codec copies before it writes, so they are immutable.  The stack is bounded

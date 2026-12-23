@@ -1,6 +1,6 @@
 # Reverse-engineering notes
 
-How the original Gweike Mlaser v0.0.1.51_SP1 works, as far as it was observed in its binaries
+How the original Gweike Rslaser v0.0.1.51_SP1 works, as far as it was observed in its binaries
 and files, and how the rebuild maps it. Tags used throughout: **O** observed (address or file
 offset cited), **I** inferred, **U** unknown, **R** rebuild choice.
 

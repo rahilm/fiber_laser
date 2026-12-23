@@ -43,7 +43,7 @@
   {
    "checkable": false,
    "id": "app.about",
-   "label": "About mlaser",
+   "label": "About rslaser",
    "menu_locations": [
     "File",
     "help"
@@ -54,7 +54,7 @@
    "raw_min_mode": "",
    "ribbon_tabs": [
     {
-     "button": "About mlaser",
+     "button": "About rslaser",
      "in_dropdown": false,
      "tab_index": 0,
      "tab_key": "mf6",
@@ -111,7 +111,7 @@
   {
    "checkable": false,
    "id": "app.exit",
-   "label": "Quit mlaser",
+   "label": "Quit rslaser",
    "menu_locations": [
     "File",
     "file"
@@ -3890,7 +3890,7 @@
   {
    "checkable": false,
    "id": "machine.import_install",
-   "label": "Import from my Mlaser installation",
+   "label": "Import from my Rslaser installation",
    "menu_locations": [
     "machine"
    ],
@@ -5501,7 +5501,7 @@
   {
    "checkable": false,
    "id": "shell.import_params",
-   "label": "Import parameters from an Mlaser installation…",
+   "label": "Import parameters from an Rslaser installation…",
    "menu_locations": [
     "file"
    ],
@@ -26363,8 +26363,8 @@
   {
    "default": [
     {
-     "name": "mlaser",
-     "url": "https://github.com/rahilm/fiber_laser/releases/latest/download/mlaser-plugin-index.json"
+     "name": "rslaser",
+     "url": "https://github.com/rahilm/fiber_laser/releases/latest/download/rslaser-plugin-index.json"
     }
    ],
    "file": null,
@@ -29230,7 +29230,7 @@
      {
       "cmd": "app.about",
       "menu": [],
-      "text": "About mlaser"
+      "text": "About rslaser"
      }
     ],
     "index": 0,

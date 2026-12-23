@@ -1,6 +1,6 @@
 # Safety architecture
 
-mlaser drives a multi-kW fiber laser and heavy axes. This document says what the software
+rslaser drives a multi-kW fiber laser and heavy axes. This document says what the software
 guarantees, how, and where the limits are. The rationale is docs/review/architecture.md §2.
 The behaviour is checked by `tests/safety/` (marker `safety`, part of the default run).
 
@@ -19,7 +19,7 @@ hardware watchdog relay (§11) and the machine's own e-stop chain are required.
 | interlock monitor | `controller/interlocks.py` | follower, gas, laser source, door (50 ms) |
 | streamer | `controller/stream.py` | buffered-motion cap, no auto-restart, child supervision |
 | exit paths | `machine/lifecycle.py` | atexit, SIGINT/SIGTERM, `sys.excepthook`, `threading.excepthook` |
-| audit and logs | `machine/audit.py`, `machine/logsetup.py` | rotating `mlaser.log`, JSON-lines `audit.log`, `crash.log` |
+| audit and logs | `machine/audit.py`, `machine/logsetup.py` | rotating `rslaser.log`, JSON-lines `audit.log`, `crash.log` |
 | UI | `ui/safety_ui.py`, `ui/run_rules.py`, `ui/qtbridge.py`, `ui/safety_texts.py` | banners, run bar, global keys, dialogs; the run controls' rules without Qt (`run_rules`; what the job is doing comes from `ctl.job_phase()` through `run_rules.JobView`, restrictive when the phase cannot be read) |
 | typed interface | `machine/api.py` (`MachineAPI`), `machine/events.py` (`EventBus`) | what the UI may call / receive |
 
@@ -201,7 +201,7 @@ using them, docs/dev/PLUGINS.md §6):
 route it used is closed and nothing emits while disarmed.
 
 
-Plugin API 2 adds declared permissions (`mlaser-plugin.toml`, docs/dev/PLUGIN_STANDARD.md §5):
+Plugin API 2 adds declared permissions (`rslaser-plugin.toml`, docs/dev/PLUGIN_STANDARD.md §5):
 `ctx.controller` of a plugin that is not built in needs the service engineer's machine-authority
 grant (and, with a manifest, `permissions.machine`), otherwise `PermissionError`; the plugin's
 `ctx.config` writes only `plugin.<name>.*`, so it cannot grant itself authority, network hosts or
@@ -242,9 +242,9 @@ every FAULT, Stop, Pause (without the FIFO part), the jog dead-man fallback.
 
 The halt channel's guard writes an audit record (`command`, `channel="halt"`) for each halt
 command before it is sent, and `safe_halt` writes the `halt` summary after the sequence. None of
-this touches a file on the calling thread: `machine/logsetup.py` puts `mlaser.log` and
+this touches a file on the calling thread: `machine/logsetup.py` puts `rslaser.log` and
 `audit.log` behind a `logging.handlers.QueueHandler`; the caller formats the record (its time
-stamp is the time of the call) and enqueues it, and one writer thread (`mlaser-log`) writes the
+stamp is the time of the call) and enqueues it, and one writer thread (`rslaser-log`) writes the
 files in order. A stalled disk (an antivirus-held write, a rollover on a slow disk) therefore
 never delays a halt command or the GUI thread (`tests/safety/test_halt_not_behind_log_io.py`:
 with every `audit.log` write stalled 250 ms, `safe_halt` takes ~1 ms instead of ~1.75 s, and the
@@ -394,11 +394,11 @@ which the UI shows like a pre-flight refusal (`tests/safety/test_start_gate.py`)
   (`gc.freeze` plus a generation-2 threshold of 2^30, `stream.quiet_gc`); the young generations
   keep their automatic collections. (CPython 3.14.0-3.14.4's incremental collector crashes the
   process when it scans a thread's stack while a PySide6 deallocator has released the GIL, so on
-  those versions mlaser turns its automatic collections off and a thread runs young and full
-  collections instead, `mlaser._gcsafe`; that thread's full collections wait while `quiet_gc` is
+  those versions rslaser turns its automatic collections off and a thread runs young and full
+  collections instead, `rslaser._gcsafe`; that thread's full collections wait while `quiet_gc` is
   open; `stream.full_gc_held_off`.) A full collection of a large drawing's objects stopped every
   thread of the process for up to 1.3 s (review 2 §3.1). The GIL switch interval is 0.5 ms
-  instead of 5 ms meanwhile (`mlaser._sched.responsive_gil`): with two CPU-bound threads in the parent
+  instead of 5 ms meanwhile (`rslaser._sched.responsive_gil`): with two CPU-bound threads in the parent
   (`tools/bench_stream.py --load 2`) the heartbeat had gaps up to 544 ms at 5 ms and the process
   streamer faulted `parent_lost` in 10 of 10 runs; at 0.5 ms the largest gap was 58 ms and 0 of
   20 runs faulted.
@@ -419,7 +419,7 @@ long jobs on slow hosts.
 A lost datagram is not a lost link. A register read whose reply has not come is sent again
 after a third of the link deadline (50 ms at 150 ms), and again every 50 ms until it is
 answered, on the streaming child's channel and on the main one (`read_retry_ms` in
-`mlaser/controller/client.py`; on the main channel never more than a fifth of the idle deadline).
+`rslaser/controller/client.py`; on the main channel never more than a fifth of the idle deadline).
 Under the vendor's retry policy a read waits 500 ms for its first send and then 3 x 500 ms for
 its second without sending again, so on the real card (bring-up, 2026-12-05, a link that lost
 about one datagram in 250) a single lost status reply latched "link lost" in a job, and two in
@@ -463,7 +463,7 @@ link that loses datagrams shows there before it is bad enough to fault.
   Frame, Shift+F6 Dry run) act only while the Run workspace is showing and no text field has the
   focus; elsewhere they switch to the Run workspace and focus the button without starting
   anything; they never auto-repeat, and Space / Enter never press a focused Start, Frame, Dry run
-  or Resume button (`mlaser/ui/shell/motion_keys.py`).  Stop is not gated: F12 and Esc stop from
+  or Resume button (`rslaser/ui/shell/motion_keys.py`).  Stop is not gated: F12 and Esc stop from
   every workspace and from text fields.
 * Esc = Stop applies in every window, dialogs included (decision of the UI evaluation, F10: the
   platform guides say Esc only cancels a dialog, but an operator reaching for Esc in a hurry must
@@ -515,7 +515,7 @@ dialog asked on every connect ("Home now" / "Not now", "Not now" the default and
 answer, the axes that move named, never "don't ask again": reconnecting never moves the axes
 unprompted; "Go to origin" asks the same way), crash recovery as a dialog.  Recovery (deep review 2026-11, UX 6): the clean-exit marker is
 written from the first session on; the dialog says exactly what Recover restores; the resume
-point of a held job (`File/resume_point.json`, `mlaser/services/resume_point.py`) comes back only
+point of a held job (`File/resume_point.json`, `rslaser/services/resume_point.py`) comes back only
 when its document fingerprint matches the recovered document and the recompiled job reaches the
 same position, and only as a *kept* point (no motion); on a real card it cannot be brought back
 before a homing in this session (`ControllerFacade.restore_kept_breakpoint`, `home_first`), and
@@ -565,7 +565,7 @@ machine (architecture review P0-3 risk: underrun tuning).
 
 ## 14. Guided procedures (Wave 3)
 
-The wizards of the Machine workspace (`mlaser.services.procedures`, docs/user/machine.md) keep
+The wizards of the Machine workspace (`rslaser.services.procedures`, docs/user/machine.md) keep
 these rules:
 
 * **Abort** is enabled in every step and always calls `safe_halt` (also when nothing moves),
@@ -587,26 +587,26 @@ these rules:
 
 Nothing outside the machine can start it.
 
-* **The automation API** (`mlaser.api`, [dev/API.md](dev/API.md)) is off by default, on
+* **The automation API** (`rslaser.api`, [dev/API.md](dev/API.md)) is off by default, on
   `127.0.0.1` by default, token-protected and limited like the LAN monitor. It serves a status
   dict and events the application publishes and has exactly one write: queue intake. It holds no
-  controller, window or queue object, and an import-linter contract forbids `mlaser.api` (and
-  `mlaser.notify`) to import the controller, the devices, the card protocol, the streamer,
+  controller, window or queue object, and an import-linter contract forbids `rslaser.api` (and
+  `rslaser.notify`) to import the controller, the devices, the card protocol, the streamer,
   `machine.api` and `machine.safety`. There is no remote start, stop, hold, resume, arm, move,
   home or approval; control-sounding paths answer `403 no_remote_control`. A remote Stop is
   deliberately not offered: stopping belongs to the e-stop chain (§11) and the operator at the
   machine ([dev/API.md](dev/API.md#why-no-remote-stop)).
-* **Intake needs the operator.** A job from the API or the CLI (`mlaser queue add`,
-  `mlaser.services.intake`) waits in `pending.json`, never in `queue.json`, until the operator
+* **Intake needs the operator.** A job from the API or the CLI (`rslaser queue add`,
+  `rslaser.services.intake`) waits in `pending.json`, never in `queue.json`, until the operator
   approves it on the Run screen; approval only adds a queue entry, which runs after **Sheet
   loaded: start** through the normal Start (arming, pre-flight, start gate). A submission carries
   no cutting parameters. Submissions, approvals and rejections are audited (`intake_*`).
-* **The CLI** (`mlaser.cli`) has no controller: it compiles, estimates, nests, validates and
+* **The CLI** (`rslaser.cli`) has no controller: it compiles, estimates, nests, validates and
   converts files and never opens a card connection.
-* **Notifications** (`mlaser.notify`) are send-only; nothing received can control the machine.
+* **Notifications** (`rslaser.notify`) are send-only; nothing received can control the machine.
   Sending runs on its own thread with a bounded queue, so a slow server never blocks the GUI or
   the streamer.
-* **Practice lessons** (`mlaser.services.practice`) refuse any controller that is not the
+* **Practice lessons** (`rslaser.services.practice`) refuse any controller that is not the
   simulator, inject their alarm through the simulator's e-stop input, and halt on abort; their
   jobs are recorded as `practice` and never count as production.
 

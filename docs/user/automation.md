@@ -1,9 +1,9 @@
 # Automation: command line and automation API
 
-mlaser can be used from scripts and from the shop's own tools, without anyone clicking through
+rslaser can be used from scripts and from the shop's own tools, without anyone clicking through
 the program:
 
-* the **command line** (`mlaser compile`, `estimate`, `nest`, `validate`, `convert`,
+* the **command line** (`rslaser compile`, `estimate`, `nest`, `validate`, `convert`,
   `queue add`) works on files: no window, no machine connection;
 * the **automation API** is an optional local web service of the running program: status and
   events for an ERP, a website, Home Assistant or a stack light, and an intake for new jobs.
@@ -21,24 +21,24 @@ database and **Apply**, the same compiler (the job Start would stream), the same
 same pre-flight checks. The CLI never opens a connection to a card.
 
 ```
-mlaser compile  DRAWING [--tech MAT/THICK[/GAS[/NOZZLE]]] [--frames OUT.jsonl] [--start X,Y] [--dry-run] [--mode frame]
-mlaser estimate DRAWING [--tech ...] [--rates RATES.json]
-mlaser nest     FILE[:QTY] ... | PARTS.csv  --sheet WxH [--sheets N] [--spacing 3] [--margin 5]
-                [--rotation 90] [--time-limit 30] [--tech ...] [--out DIR] [--format mlz|chf|dxf|svg]
-mlaser validate DRAWING [--tech ...] [--travel WxH] [--sheet WxH] [--dry-run]
-mlaser convert  IN OUT                      (.dxf .svg .chf .mlz, by extension)
-mlaser queue add  DRAWING [-n SHEETS] [--name] [--material] [--thickness] [--sheet] [--note] [--reference]
-mlaser queue list
+rslaser compile  DRAWING [--tech MAT/THICK[/GAS[/NOZZLE]]] [--frames OUT.jsonl] [--start X,Y] [--dry-run] [--mode frame]
+rslaser estimate DRAWING [--tech ...] [--rates RATES.json]
+rslaser nest     FILE[:QTY] ... | PARTS.csv  --sheet WxH [--sheets N] [--spacing 3] [--margin 5]
+                [--rotation 90] [--time-limit 30] [--tech ...] [--out DIR] [--format rsz|chf|dxf|svg]
+rslaser validate DRAWING [--tech ...] [--travel WxH] [--sheet WxH] [--dry-run]
+rslaser convert  IN OUT                      (.dxf .svg .chf .rsz, by extension)
+rslaser queue add  DRAWING [-n SHEETS] [--name] [--material] [--thickness] [--sheet] [--note] [--reference]
+rslaser queue list
 ```
 
-`mlaser` is the program itself: these words in the first position run the command instead of
-the window (`python -m mlaser ...` and `mlaser-cli ...` do the same). Add `--json` to any
+`rslaser` is the program itself: these words in the first position run the command instead of
+the window (`python -m rslaser ...` and `rslaser-cli ...` do the same). Add `--json` to any
 command for one JSON object on standard output, for scripts. Options common to all commands:
 `--config PATH` (another `config.json`), `--tech-db PATH` (another technology database),
 `--units metric|imperial` (the units of the text output; default: the configuration's unit
 system, [Units](units.md)), `--dxf-unit auto|mm|in|cm|m|ft` (the drawing unit of the DXF files
 read; default: the configuration's `import.dxf_unit`, else `auto` = what the file says, see
-[Import](import.md#drawing-units-of-a-dxf-file)); `MLASER_DATA_DIR` / `MLASER_CONFIG_DIR` select
+[Import](import.md#drawing-units-of-a-dxf-file)); `RSLASER_DATA_DIR` / `RSLASER_CONFIG_DIR` select
 the data and configuration directories.
 
 **Units.** The JSON output is always in millimetres (mm/s, mm², ...) whatever `--units` says,
@@ -48,18 +48,18 @@ Only the text output converts. Lengths given on the command line (`--sheet`, `--
 as before, and may carry a unit: `--sheet 120inx60in`, `--spacing 0.125in`, `--thickness 1/8in`.
 A DXF drawn in inches (or centimetres, metres, feet) is converted to mm when it is read, as in
 the program; `--dxf-unit in` reads a file with a wrong or missing unit as inches:
-`mlaser validate plate.dxf --dxf-unit in`.
+`rslaser validate plate.dxf --dxf-unit in`.
 
 ### What the commands do
 
 | Command | Result |
 |---|---|
-| `compile` | the planned job: mode, time (card time and the planner's estimate), pierces, cut and rapid length, extent, wire items and frames; with `--frames` the card frames, one JSON array per line after a header line `{"format": "mlaser-frames/1", ...}` |
+| `compile` | the planned job: mode, time (card time and the planner's estimate), pierces, cut and rapid length, extent, wire items and frames; with `--frames` the card frames, one JSON array per line after a header line `{"format": "rslaser-frames/1", ...}` |
 | `estimate` | time per kind (cut, travel, pierce / process), lengths, pierces and the cost card of the Process workspace. Rates: `--rates` (a JSON file with the fields of *Rates and assumptions*: `machine_per_h`, `power_per_kwh`, `gas_per_m3` `{"O2", "N2", "Air"}`, `material_per_kg`, `machine_kw`, `currency` ...) or the rates saved in the program. A rate that is not set shows as *input needed*; the total is then `null`, never a misleading 0 |
-| `nest` | parts onto sheets with the program's nester: placed and unplaced per part, utilisation per sheet; `--out DIR` writes one file per used sheet and `<name>.json`. `.mlz` (default) keeps the layer parameters of `--tech`; `.chf` (the queue's format) has no layer table, the machine's layer table supplies it |
+| `nest` | parts onto sheets with the program's nester: placed and unplaced per part, utilisation per sheet; `--out DIR` writes one file per used sheet and `<name>.json`. `.rsz` (default) keeps the layer parameters of `--tech`; `.chf` (the queue's format) has no layer table, the machine's layer table supplies it |
 | `validate` | the checks of the pre-flight that do not need a machine: layers without cutting parameters, geometry (NaN, zero length, open contours), the job's exact extent against the travel (`--travel`, else the machine parameters), and with `--sheet` whether the cut fits on that sheet. Homing, arming, alarms, interlocks and the head position are listed as *not checked*: the program checks them at Start |
-| `convert` | `.dxf` / `.svg` / `.chf` / `.mlz` into each other. DXF and SVG get the geometry only (one DXF layer per process layer); `.chf` and `.mlz` keep leads, kerf and joints, `.mlz` also the layer parameters |
-| `queue add` | submits a job for approval (see below); a `.mlz` is converted to a `.chf` for the queue |
+| `convert` | `.dxf` / `.svg` / `.chf` / `.rsz` into each other. DXF and SVG get the geometry only (one DXF layer per process layer); `.chf` and `.rsz` keep leads, kerf and joints, `.rsz` also the layer parameters |
+| `queue add` | submits a job for approval (see below); a `.rsz` is converted to a `.chf` for the queue |
 | `queue list` | the queue and the jobs waiting for approval (read-only) |
 | `plugin ...` | the Plugin manager: `list`, `search`, `info`, `install`, `uninstall`, `update`, `enable`, `disable`, `hosts`, `repo add/remove/list` ([Plugins](plugins.md#command-line)) |
 | `diag-bundle OUT.zip` | a diagnostic bundle for a bug report, as Help › Save diagnostic bundle… but without the window and its controller state: version and commit, the settings (redacted), the machine parameters, the alarm history and the logs. `--drawing FILE` adds a drawing (only when given); `--data-dir`, `--log-dir`, `--config` pick other folders. Nothing is sent ([FAQ](faq.md#how-do-i-report-a-problem)) |
@@ -90,15 +90,15 @@ With `--json` an error is `{"ok": false, "exit_code": N, "units": "mm", "error":
 ### Examples
 
 ```
-mlaser estimate bracket.dxf --tech "S235/3/O2" --json | jq .time.total_s
-mlaser nest order.csv --sheet 3000x1500 --tech "1.4301/2" --out sheets/ --json
-mlaser validate sheets/nest_sheet1.mlz --travel 3000x1500 || echo "not ready to cut"
-mlaser queue add sheets/nest_sheet1.mlz -n 2 --material "S235" --thickness 3 --reference "SO-4711"
+rslaser estimate bracket.dxf --tech "S235/3/O2" --json | jq .time.total_s
+rslaser nest order.csv --sheet 3000x1500 --tech "1.4301/2" --out sheets/ --json
+rslaser validate sheets/nest_sheet1.rsz --travel 3000x1500 || echo "not ready to cut"
+rslaser queue add sheets/nest_sheet1.rsz -n 2 --material "S235" --thickness 3 --reference "SO-4711"
 ```
 
 ## Jobs from outside wait for approval
 
-`mlaser queue add` and the API's queue intake drop the job into an **inbox**
+`rslaser queue add` and the API's queue intake drop the job into an **inbox**
 (`<data>/production/inbox`). The running program picks it up within a second; a job submitted
 while the program is closed appears at its next start. On the **Run** screen the **Queue** tab
 then shows a list *submitted from outside* above the queue, with where it came from (command

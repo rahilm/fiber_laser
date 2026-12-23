@@ -5,15 +5,15 @@
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleDisplayName</key>
-    <string>mlaser</string>
+    <string>rslaser</string>
     <key>CFBundleExecutable</key>
-    <string>mlaser</string>
+    <string>rslaser</string>
     <key>CFBundleIdentifier</key>
-    <string>io.github.mlaser</string>
+    <string>io.github.rslaser</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>mlaser</string>
+    <string>rslaser</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
@@ -21,7 +21,7 @@
     <key>CFBundleVersion</key>
     <string>@VERSION@</string>
     <key>CFBundleIconFile</key>
-    <string>mlaser</string>
+    <string>rslaser</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.productivity</string>
     <key>LSBackgroundOnly</key>
@@ -41,12 +41,12 @@
     <!-- Required on macOS 15+ (Sequoia) so the OS permits UDP/TCP traffic to the
          MCC100 laser motion controller (default 10.1.1.168:502) on the LAN. -->
     <key>NSLocalNetworkUsageDescription</key>
-    <string>mlaser communicates with the MCC100 laser motion controller (default 10.1.1.168:502) over UDP and TCP on the local network.</string>
+    <string>rslaser communicates with the MCC100 laser motion controller (default 10.1.1.168:502) over UDP and TCP on the local network.</string>
     <key>CFBundleDocumentTypes</key>
     <array>
         <dict>
             <key>CFBundleTypeName</key>
-            <string>mlaser drawing</string>
+            <string>rslaser drawing</string>
             <key>CFBundleTypeRole</key>
             <string>Editor</string>
             <key>LSHandlerRank</key>
@@ -54,12 +54,12 @@
             <key>CFBundleTypeExtensions</key>
             <array>
                 <string>chf</string>
-                <string>mlz</string>
+                <string>rsz</string>
             </array>
         </dict>
         <dict>
             <key>CFBundleTypeName</key>
-            <string>mlaser nesting project</string>
+            <string>rslaser nesting project</string>
             <key>CFBundleTypeRole</key>
             <string>Editor</string>
             <key>LSHandlerRank</key>

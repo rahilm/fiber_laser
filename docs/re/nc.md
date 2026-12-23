@@ -1,7 +1,7 @@
 # NC compiler and controller integration
 
-Code: `mlaser/nc/` (`machine.py`, `compiler.py`, `stream.py`), `mlaser/controller/ui_adapter.py`,
-`mlaser/nc/process.py`.
+Code: `rslaser/nc/` (`machine.py`, `compiler.py`, `stream.py`), `rslaser/controller/ui_adapter.py`,
+`rslaser/nc/process.py`.
 Tests: `tests/test_nc.py`, `tests/test_integration.py`, `tests/test_process_*.py`.
 Tags: **O** observed (address given in the cited doc), **I** inferred, **U** unknown.
 
@@ -82,7 +82,7 @@ earlier conflict with docs/re/cam.md §10 in cam.md's favour. Job time = steps �
 | home | `[2, mask, 0]`, mask from the homing mode; done when the homed mask (status bit 15) covers it; Z only with a follower; start-up: red light off, prompt, `[2, 3, 0]`, read 1050×3 | O (protocol.md §12) |
 | alarms / reset | decoded RO[6]/RO[7] + axis status bits; reset `[9999, 5, 0, 0]`; any alarm pauses the job | O (protocol.md §13) |
 | backward / forward | replay the path's own step deltas with the laser off | I |
-| follower | on-card follower through `mlaser.devices.follower` | O ([devices.md](devices.md)) |
+| follower | on-card follower through `rslaser.devices.follower` | O ([devices.md](devices.md)) |
 
 Progress = executed bytes = sent − (capacity − RO[16]), capacity = RO[16] after clear (I).
 The streamer prefills until the FIFO is full. A 40 ms watchdog stops the FIFO and turns the PWM
@@ -94,7 +94,7 @@ separate process (`ProcessStreamer`) so UI work can't starve it (protocol.md §1
 - `Machine.process` (`nc.process.ProcessConfig`) holds the follower, gas, laser-DA and
   delay parameters. `Machine()` uses `ProcessConfig.bench()` (I). `Machine.from_dat_dir(dat_dir,
   ini_path=None, jump_add_time=None)` loads HardPara.xml/ManuPara.xml through
-  `mlaser.formats.params.MachineParams`. The servo period comes from `AX.InterpolationCycle` (µs, O) and the process
+  `rslaser.formats.params.MachineParams`. The servo period comes from `AX.InterpolationCycle` (µs, O) and the process
   parameters from `ProcessConfig.from_params`. The ipAdd.ini timeouts are FollowOvertime/SectionDrillOvertime/
   GradualDrillAddOvertime and DAMinVal.
 - Layer process values come from `nc.process.LayerView`. Precedence: model fields (speed, duty, freq, peak, gas,

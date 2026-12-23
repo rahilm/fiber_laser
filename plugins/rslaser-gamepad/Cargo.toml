@@ -1,0 +1,36 @@
+[workspace]
+
+[package]
+name = "rslaser-plugin-gamepad"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[lib]
+name = "rslaser_plugin_gamepad"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rslaser-gamepad-addon"
+path = "src/main.rs"
+
+[dependencies]
+gilrs = { version = "0.11.2", default-features = false, features = ["xinput", "serde-serialize"] }
+arc-swap = "1.9"
+parking_lot = "0.13"
+crossbeam-channel = "0.5"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+
+[dev-dependencies]
+proptest = "1.12"
+tempfile = "3.27"
+
+[profile.dev]
+panic = "unwind"
+
+[profile.release]
+panic = "unwind"
+lto = "thin"
+strip = "symbols"
