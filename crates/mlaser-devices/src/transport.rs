@@ -16,6 +16,8 @@ pub const SERIAL_BAUDS: [u32; 5] = [9600, 19200, 38400, 57600, 115200];
 pub enum TransportError {
     #[error("transport IO error: {0}")]
     Io(#[from] io::Error),
+    #[error("transport operation preempted")]
+    Preempted,
     #[error("transport error: {0}")]
     Message(String),
 }
@@ -374,6 +376,46 @@ impl SerialTransport {
             no_reply,
             port: Mutex::new(None),
         }
+    }
+
+    /// Write `data` in chunks of at most `max_chunk` bytes, aborting immediately with
+    /// [`TransportError::Preempted`] whenever `preempt` triggers or advances epoch.
+    pub fn write_preemptible(
+        &self,
+        data: &[u8],
+        max_chunk: usize,
+        preempt: &mlaser_hal::PreemptSignal,
+    ) -> Result<usize, TransportError> {
+        use std::io::Write;
+        self.open()?;
+        let start_epoch = preempt.epoch();
+        let chunk_sz = max_chunk.max(1);
+        let mut written = 0usize;
+        for chunk in data.chunks(chunk_sz) {
+            if preempt.is_preempted(start_epoch) {
+                return Err(TransportError::Preempted);
+            }
+            let mut guard = self.port.lock();
+            let port = guard
+                .as_mut()
+                .ok_or_else(|| TransportError::Message("serial port closed".into()))?;
+            port.write_all(chunk)?;
+            written += chunk.len();
+        }
+        Ok(written)
+    }
+
+    /// Write urgent halt bytes without checking any preemption signal.
+    pub fn write_priority_halt(&self, data: &[u8]) -> Result<(), TransportError> {
+        use std::io::Write;
+        self.open()?;
+        let mut guard = self.port.lock();
+        let port = guard
+            .as_mut()
+            .ok_or_else(|| TransportError::Message("serial port closed".into()))?;
+        port.write_all(data)?;
+        port.flush()?;
+        Ok(())
     }
 }
 

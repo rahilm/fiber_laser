@@ -1653,3 +1653,35 @@ impl SafetySupervisor {
         }
     }
 }
+
+impl mlaser_hal::AuxRegisterBridge for CardHandle {
+    fn read_regs(&mut self, addr: u32, count: u16) -> Result<Vec<u32>, mlaser_hal::HalError> {
+        CardHandle::read_regs(self, addr, count)
+            .map_err(|e| mlaser_hal::HalError::Device(e.to_string()))
+    }
+
+    fn write_regs(&mut self, addr: u32, values: &[u32]) -> Result<(), mlaser_hal::HalError> {
+        CardHandle::write_regs(self, addr, values)
+            .map_err(|e| mlaser_hal::HalError::Device(e.to_string()))
+    }
+
+    fn send_aux_op(&mut self, op: u32, params: &[u32]) -> Result<Vec<u32>, mlaser_hal::HalError> {
+        if op == 0x26 {
+            let Some(&addr) = params.first() else {
+                return Err(mlaser_hal::HalError::Protocol(
+                    "aux op 0x26 missing target address".into(),
+                ));
+            };
+            let data: Vec<u8> = params[1..].iter().map(|&v| (v & 0xFF) as u8).collect();
+            CardHandle::write_bytes_at(self, addr, &data)
+                .map_err(|e| mlaser_hal::HalError::Device(e.to_string()))?;
+            return Ok(Vec::new());
+        }
+        let mut words = Vec::with_capacity(1 + params.len());
+        words.push(op);
+        words.extend_from_slice(params);
+        CardHandle::command(self, &words)
+            .map_err(|e| mlaser_hal::HalError::Device(e.to_string()))?;
+        Ok(Vec::new())
+    }
+}

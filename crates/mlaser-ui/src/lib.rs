@@ -47,6 +47,6 @@ pub use widgets::{
     PartRow, QuantityInput, RunCanvas, SheetView, TechForm, TechParamEntry, ValueSourceTag,
 };
 pub use workspaces::{
-    DesignWorkspace, MachineWorkspace, NestWorkspace, ProcessWorkspace, ReportWorkspace,
-    RunWorkspace, WorkspaceId, WorkspacesState,
+    DesignWorkspace, MachineConnectionView, MachineWorkspace, NestWorkspace, ProcessWorkspace,
+    ReportWorkspace, RunWorkspace, WorkspaceId, WorkspacesState,
 };

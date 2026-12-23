@@ -15,8 +15,8 @@ pub mod safety;
 pub mod sleep_inhibit;
 
 pub use api::{
-    AlarmEntry, ControllerShared, JobSpec, MachineApi, MachineState, OUTPUTS, PLUGIN_PRIVILEGED,
-    PluginPolicy, START_POSITION_TOL_MM,
+    AlarmEntry, ControllerShared, EndpointUri, JobSpec, MachineApi, MachineCapabilities,
+    MachineProfile, MachineState, OUTPUTS, PLUGIN_PRIVILEGED, PluginPolicy, START_POSITION_TOL_MM,
 };
 pub use audit::{AuditLevel, AuditLogger, AuditRecord, WriteHook, audit_global, set_audit_global};
 pub use demo::DemoController;
@@ -26,6 +26,7 @@ pub use fault_text::{
 };
 pub use jobphase::{JobLifecycle, JobPhase, PhaseState, allowed_transition, derive_mode};
 pub use lifecycle::{HaltTarget, LifecycleCall, LifecycleRegistry};
+pub use mlaser_model::Document;
 pub use oslock::{LockError, OsFileLock, OwnerInfo, read_owner, runtime_dir};
 pub use preflight::{
     Action as PreflightAction, Issue, IssueCode, MAX_CUT_ISSUES, PreflightError, PreflightInput,

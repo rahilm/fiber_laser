@@ -33,16 +33,7 @@ pub const PLUGIN_PRIVILEGED: [&str; 5] = [
 /// Callback deciding whether a plugin source (`"plugin:<name>"`) may run a privileged action.
 pub type PluginPolicy = Arc<dyn Fn(&str, &str, &str) -> Option<String> + Send + Sync>;
 
-/// Active alarm item in snapshots and alarm lists.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct AlarmEntry {
-    pub code: u32,
-    pub key: String,
-    pub text: String,
-    pub axis: Option<usize>,
-    pub kind: String,
-    pub timestamp_s: f64,
-}
+pub use mlaser_hal::{AlarmEntry, EndpointUri, MachineCapabilities, MachineProfile};
 
 /// `ArcSwap`-friendly machine state snapshot.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -131,6 +122,14 @@ pub trait MachineApi: Send + Sync {
 
     // Connection & state
     fn connect(&self, host: Option<&str>, port: Option<u16>) -> bool;
+    fn connect_profile(&self, profile: &MachineProfile) -> bool {
+        match &profile.endpoint {
+            EndpointUri::Udp { host, port, .. } | EndpointUri::Tcp { host, port } => {
+                self.connect(Some(host.as_str()), Some(*port))
+            }
+            _ => false,
+        }
+    }
     fn disconnect(&self);
     fn state(&self) -> MachineState;
     fn snapshot(&self) -> Arc<MachineState> {
@@ -139,6 +138,19 @@ pub trait MachineApi: Send + Sync {
     fn is_simulator(&self) -> bool;
     fn is_demo(&self) -> bool;
     fn endpoint(&self) -> Option<(String, u16)>;
+    fn endpoint_uri(&self) -> Option<EndpointUri> {
+        self.endpoint().map(|(host, port)| EndpointUri::Udp {
+            host,
+            port,
+            local_port: None,
+        })
+    }
+    fn active_profile(&self) -> Option<MachineProfile> {
+        None
+    }
+    fn capabilities(&self) -> Option<MachineCapabilities> {
+        None
+    }
 
     // Safety
     fn safety(&self) -> SafetyStatus;

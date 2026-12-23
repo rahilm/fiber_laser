@@ -12,6 +12,7 @@ path = "src/main.rs"
 mlaser-model = { workspace = true }
 mlaser-geom = { workspace = true }
 mlaser-toolpath = { workspace = true }
+mlaser-hal = { workspace = true }
 mlaser-i18n = { workspace = true }
 mlaser-formats-cad = { workspace = true }
 mlaser-cam-nc = { workspace = true }

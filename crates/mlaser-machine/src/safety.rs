@@ -3,7 +3,7 @@
 //! data-carrying [`SafetyState`] enum so illegal `Fault + armed` and `Offline + armed`
 //! states are unrepresentable at compile time.
 
-use bitflags::bitflags;
+pub use mlaser_hal::Cmd;
 use mlaser_protocol::frames::{self as F, Request};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -105,49 +105,6 @@ impl SafetyState {
 
     pub fn fault_reason(&self) -> Option<&str> {
         self.fault_record().map(|r| r.reason.as_str())
-    }
-}
-
-bitflags! {
-    /// Outgoing command classes enforced by the safety supervisor guard.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-    pub struct Cmd: u32 {
-        const NONE     = 0;
-        const READ     = 1;
-        const HALT     = 2;
-        const IO       = 4;
-        const MOTION   = 8;
-        const EMISSION = 16;
-        const CONFIG   = 32;
-    }
-}
-
-impl Cmd {
-    pub fn label(self) -> String {
-        let mut parts = Vec::new();
-        if self.contains(Self::READ) {
-            parts.push("READ");
-        }
-        if self.contains(Self::HALT) {
-            parts.push("HALT");
-        }
-        if self.contains(Self::IO) {
-            parts.push("IO");
-        }
-        if self.contains(Self::MOTION) {
-            parts.push("MOTION");
-        }
-        if self.contains(Self::EMISSION) {
-            parts.push("EMISSION");
-        }
-        if self.contains(Self::CONFIG) {
-            parts.push("CONFIG");
-        }
-        if parts.is_empty() {
-            "NONE".to_string()
-        } else {
-            parts.join("|")
-        }
     }
 }
 

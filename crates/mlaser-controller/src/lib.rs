@@ -17,17 +17,31 @@ pub mod stream;
 pub mod ui_adapter;
 pub mod upgrade;
 
-// Re-export clock & supervisor handle types for convenience
+// Re-export clock, supervisor handle, HAL host/registry, and multi-machine drivers
+pub use mlaser_driver_fscut::FscutDriver;
+pub use mlaser_driver_grblhal::GrblHalDriver;
 pub use mlaser_supervisor::{
-    CardHandle, Clock, ManualClock, SimStepper, SystemClock, TransportConfig, TransportKind,
+    CardHandle, Clock, HalGuardedLink, HalInterlockMonitor, HalStartGate, HalSupervisor,
+    MachineHost, MachineRegistry, ManualClock, SimStepper, SystemClock, TransportConfig,
+    TransportKind,
 };
+
+/// Construct a [`MachineRegistry`] pre-populated with all built-in HAL drivers
+/// (`fscut` UDP/TCP Step-FIFO and `grblhal` Serial/TCP Stream G-Code).
+pub fn default_machine_registry(clock: std::sync::Arc<dyn Clock>) -> MachineRegistry {
+    let mut reg = MachineRegistry::new(clock);
+    reg.register_driver(std::sync::Arc::new(FscutDriver::new()));
+    reg.register_driver(std::sync::Arc::new(GrblHalDriver::new()));
+    reg
+}
 
 pub use alarms::{
     Alarm, CODE_AXIS, CODE_WORD1, CODE_WORD2, DEFAULT_AXIS_NAMES, DISARM_KINDS, blocks_arming,
     decode as decode_alarms, diff as diff_alarms, from_status as alarms_from_status,
 };
 pub use cardlock::{
-    CardBusy, acquire as acquire_card_lock, card_key, enabled as card_lock_enabled, lock_path,
+    CardBusy, acquire as acquire_card_lock, acquire_endpoint as acquire_endpoint_lock, card_key,
+    enabled as card_lock_enabled, lock_path,
 };
 pub use commands::{CommandExecutor, CommandTicket};
 pub use coords::{

@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 mlaser-model = { workspace = true }
+mlaser-hal = { workspace = true }
 mlaser-protocol = { workspace = true }
 bitflags = { workspace = true }
 parking_lot = { workspace = true }

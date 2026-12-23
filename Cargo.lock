@@ -3860,6 +3860,9 @@ dependencies = [
  "encoding_rs",
  "fs4",
  "mlaser-devices",
+ "mlaser-driver-fscut",
+ "mlaser-driver-grblhal",
+ "mlaser-hal",
  "mlaser-machine",
  "mlaser-model",
  "mlaser-protocol",
@@ -3878,7 +3881,9 @@ version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
  "hidapi",
+ "mlaser-hal",
  "mlaser-machine",
+ "mlaser-modbus-codecs",
  "mlaser-protocol",
  "mlaser-supervisor",
  "parking_lot 0.13.0",
@@ -3908,6 +3913,44 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "zip",
+]
+
+[[package]]
+name = "mlaser-driver-fscut"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "crossbeam-channel",
+ "mlaser-cam-nc",
+ "mlaser-hal",
+ "mlaser-machine",
+ "mlaser-model",
+ "mlaser-protocol",
+ "mlaser-supervisor",
+ "mlaser-toolpath",
+ "parking_lot 0.13.0",
+ "proptest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "mlaser-driver-grblhal"
+version = "0.1.0"
+dependencies = [
+ "mlaser-hal",
+ "mlaser-model",
+ "mlaser-toolpath",
+ "parking_lot 0.13.0",
+ "proptest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "toml 0.8.23",
 ]
 
 [[package]]
@@ -3955,6 +3998,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "mlaser-hal"
+version = "0.1.0"
+dependencies = [
+ "bitflags 2.13.2",
+ "fs4",
+ "hidapi",
+ "mlaser-model",
+ "mlaser-toolpath",
+ "parking_lot 0.13.0",
+ "proptest",
+ "serde",
+ "serde_json",
+ "serialport",
+ "sha2 0.11.3",
+ "tempfile",
+ "thiserror 2.0.21",
+ "toml 0.8.23",
+]
+
+[[package]]
 name = "mlaser-i18n"
 version = "0.1.0"
 dependencies = [
@@ -3999,6 +4062,7 @@ dependencies = [
  "bitflags 2.13.2",
  "crossbeam-channel",
  "fs4",
+ "mlaser-hal",
  "mlaser-model",
  "mlaser-protocol",
  "parking_lot 0.13.0",
@@ -4007,6 +4071,14 @@ dependencies = [
  "serde_json",
  "signal-hook",
  "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "mlaser-modbus-codecs"
+version = "0.1.0"
+dependencies = [
+ "proptest",
  "thiserror 2.0.21",
 ]
 
@@ -4130,6 +4202,7 @@ name = "mlaser-protocol"
 version = "0.1.0"
 dependencies = [
  "bitflags 2.13.2",
+ "mlaser-modbus-codecs",
  "proptest",
  "serde",
  "serde_json",
@@ -4184,10 +4257,12 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "crossbeam-channel",
+ "mlaser-hal",
  "mlaser-machine",
  "mlaser-protocol",
  "parking_lot 0.13.0",
  "proptest",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
@@ -4227,6 +4302,7 @@ dependencies = [
  "mlaser-diag-report",
  "mlaser-formats-cad",
  "mlaser-geom",
+ "mlaser-hal",
  "mlaser-i18n",
  "mlaser-io",
  "mlaser-machine",

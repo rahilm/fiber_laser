@@ -107,36 +107,9 @@ impl FrameError {
     }
 }
 
-const fn make_crc_table() -> [u16; 256] {
-    let mut tab = [0u16; 256];
-    let mut i = 0;
-    while i < 256 {
-        let mut c = i as u16;
-        let mut b = 0;
-        while b < 8 {
-            if (c & 1) != 0 {
-                c = (c >> 1) ^ 0xA001;
-            } else {
-                c >>= 1;
-            }
-            b += 1;
-        }
-        tab[i] = c;
-        i += 1;
-    }
-    tab
-}
-
-static CRC_TABLE: [u16; 256] = make_crc_table();
-
 /// CRC-16/MODBUS (reflected polynomial `0xA001`, init `0xFFFF`).
 pub fn crc16_modbus(data: &[u8]) -> u16 {
-    let mut c: u16 = 0xFFFF;
-    for &b in data {
-        let idx = ((c ^ b as u16) & 0xFF) as usize;
-        c = (c >> 8) ^ CRC_TABLE[idx];
-    }
-    c
+    mlaser_modbus_codecs::crc16_modbus(data)
 }
 
 /// True if `frame[2..4]` matches `crc16_modbus(&frame[4..])` in either big or little endian.

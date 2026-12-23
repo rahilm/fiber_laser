@@ -73,3 +73,35 @@ pub fn acquire(host: &str, port: u16, transport: &str) -> Result<Option<OsFileLo
         }),
     }
 }
+
+/// Acquire an exclusive OS endpoint lock for any physical [`mlaser_hal::EndpointUri`]
+/// (`Udp`, `Tcp`, `Serial`, `UsbBulk`, `UsbHid`, `EtherCat`, `Ipc`). Virtual `Sim` endpoints
+/// return `Ok(None)`.
+pub fn acquire_endpoint(
+    endpoint: &mlaser_hal::EndpointUri,
+) -> Result<Option<mlaser_hal::EndpointLockGuard>, CardBusy> {
+    if !enabled() || matches!(endpoint, mlaser_hal::EndpointUri::Sim { .. }) {
+        return Ok(None);
+    }
+    let (host, port) = match endpoint {
+        mlaser_hal::EndpointUri::Udp { host, port, .. }
+        | mlaser_hal::EndpointUri::Tcp { host, port } => (host.clone(), *port),
+        other => (other.canonical_lock_key(), 0),
+    };
+    match mlaser_hal::EndpointLockGuard::acquire(endpoint, &mlaser_machine::runtime_dir()) {
+        Ok(guard) => Ok(Some(guard)),
+        Err(mlaser_hal::HalError::EndpointLocked { owner, .. }) => {
+            let parsed_owner = owner.and_then(|s| serde_json::from_str::<OwnerInfo>(&s).ok());
+            Err(CardBusy {
+                host,
+                port,
+                owner: parsed_owner,
+            })
+        }
+        Err(_) => Err(CardBusy {
+            host,
+            port,
+            owner: None,
+        }),
+    }
+}

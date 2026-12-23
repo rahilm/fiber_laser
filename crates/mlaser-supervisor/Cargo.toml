@@ -5,8 +5,11 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+mlaser-hal = { workspace = true }
 mlaser-protocol = { workspace = true }
 mlaser-machine = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 parking_lot = { workspace = true }
 arc-swap = { workspace = true }
 crossbeam-channel = { workspace = true }

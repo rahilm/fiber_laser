@@ -119,6 +119,98 @@ impl CardRegAccess for CardHandle {
     }
 }
 
+fn hal_err_to_ctrl(err: mlaser_hal::HalError) -> ControllerError {
+    ControllerError::new(err.to_string(), -1)
+}
+
+/// Adapter implementing [`CardRegAccess`] over any `Arc<Mutex<dyn AuxRegisterBridge>>`,
+/// allowing height followers and autofocus modules to operate generically over `mlaser-hal`.
+pub struct AuxBridgeRegAccess {
+    bridge: std::sync::Arc<parking_lot::Mutex<dyn mlaser_hal::AuxRegisterBridge>>,
+}
+
+impl AuxBridgeRegAccess {
+    pub fn new(
+        bridge: std::sync::Arc<parking_lot::Mutex<dyn mlaser_hal::AuxRegisterBridge>>,
+    ) -> Self {
+        Self { bridge }
+    }
+
+    pub fn from_bridge<B: mlaser_hal::AuxRegisterBridge + 'static>(bridge: B) -> Self {
+        Self {
+            bridge: std::sync::Arc::new(parking_lot::Mutex::new(bridge)),
+        }
+    }
+
+    pub fn inner(&self) -> &std::sync::Arc<parking_lot::Mutex<dyn mlaser_hal::AuxRegisterBridge>> {
+        &self.bridge
+    }
+}
+
+impl Clone for AuxBridgeRegAccess {
+    fn clone(&self) -> Self {
+        Self {
+            bridge: std::sync::Arc::clone(&self.bridge),
+        }
+    }
+}
+
+impl CardRegAccess for AuxBridgeRegAccess {
+    fn read_reg(&self, addr: u32) -> Result<u32, ControllerError> {
+        let vals = self
+            .bridge
+            .lock()
+            .read_regs(addr, 1)
+            .map_err(hal_err_to_ctrl)?;
+        vals.first()
+            .copied()
+            .ok_or_else(|| ControllerError::new("short register read", -1))
+    }
+
+    fn read_regs(&self, addr: u32, count: u16) -> Result<Vec<u32>, ControllerError> {
+        self.bridge
+            .lock()
+            .read_regs(addr, count)
+            .map_err(hal_err_to_ctrl)
+    }
+
+    fn write_reg(&self, addr: u32, value: u32) -> Result<(), ControllerError> {
+        self.bridge
+            .lock()
+            .write_regs(addr, &[value])
+            .map_err(hal_err_to_ctrl)
+    }
+
+    fn write_regs(&self, addr: u32, values: &[u32]) -> Result<(), ControllerError> {
+        self.bridge
+            .lock()
+            .write_regs(addr, values)
+            .map_err(hal_err_to_ctrl)
+    }
+
+    fn command(&self, words: &[u32]) -> Result<(), ControllerError> {
+        let Some(&op) = words.first() else {
+            return Ok(());
+        };
+        self.bridge
+            .lock()
+            .send_aux_op(op, &words[1..])
+            .map(|_| ())
+            .map_err(hal_err_to_ctrl)
+    }
+
+    fn write_bytes_at(&self, addr: u32, data: &[u8]) -> Result<(), ControllerError> {
+        let mut params = Vec::with_capacity(1 + data.len());
+        params.push(addr);
+        params.extend(data.iter().map(|&b| b as u32));
+        self.bridge
+            .lock()
+            .send_aux_op(0x26, &params)
+            .map(|_| ())
+            .map_err(hal_err_to_ctrl)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FollowerStatus {
     pub raw: Vec<u32>,

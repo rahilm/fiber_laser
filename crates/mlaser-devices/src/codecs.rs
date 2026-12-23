@@ -59,7 +59,7 @@ pub fn join_u32(words: &[u16], signed: bool) -> Vec<i64> {
 
 /// Standard CRC-16/MODBUS, low byte first on the wire.
 pub fn rtu_crc(data: &[u8]) -> [u8; 2] {
-    let c = mlaser_protocol::frames::crc16_modbus(data);
+    let c = mlaser_modbus_codecs::crc16_modbus(data);
     [(c & 0xFF) as u8, (c >> 8) as u8]
 }
 

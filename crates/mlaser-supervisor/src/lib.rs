@@ -7,7 +7,10 @@
 
 pub mod client;
 pub mod clock;
+pub mod hal_supervisor;
 pub mod link;
+pub mod machine_host;
+pub mod registry;
 pub mod startup;
 pub mod supervisor;
 
@@ -22,7 +25,13 @@ pub use client::{
     sys_param_addr,
 };
 pub use clock::{Clock, ManualClock, SimStepper, SystemClock};
+pub use hal_supervisor::{
+    HalGuardedLink, HalInterlockMonitor, HalInterlockTrip, HalStartGate, HalStartGateRefusal,
+    HalStartGateRequest, HalSupervisor, HalSupervisorConfig,
+};
 pub use link::{DatagramLink, LinkError, LinkFactory};
+pub use machine_host::MachineHost;
+pub use registry::MachineRegistry;
 pub use startup::{
     AxisDownload, CardParameters, FAST_LEN_MAX, FAST_MAP_REG, FIFO_CAPACITY_DEFAULT,
     FIFO_CAPACITY_REG, SERVO_INFO_COUNT, default_fast_map, download_requests, pack_fast_map,

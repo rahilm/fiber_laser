@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+mlaser-modbus-codecs = { workspace = true }
 bitflags = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }

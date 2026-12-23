@@ -13,6 +13,7 @@ use crate::widgets::{
 };
 use egui::{Color32, RichText, Role, WidgetInfo, vec2};
 use mlaser_canvas::{CadCanvasState, CraftPickKind, DrawToolKind};
+use mlaser_hal::{BufferBoundModel, ExecutionParadigm, MachineCapabilities, MachineProfile};
 use mlaser_nest::NestJob;
 use mlaser_services::plugin_manager::{ActiveSlotContribution, PluginManager};
 use mlaser_services::usermodes::UserMode;
@@ -105,10 +106,84 @@ pub struct ReportWorkspace {
     pub period_days: usize,
 }
 
+/// Read-only view model rendered in `Machine -> Connection` and used to adapt tabs/monitors
+/// to the active machine's [`MachineCapabilities`].
+#[derive(Debug, Clone)]
+pub struct MachineConnectionView {
+    pub active_profile_id: String,
+    pub active_profile_name: String,
+    pub driver_kind: String,
+    pub endpoint_display: String,
+    pub paradigm: ExecutionParadigm,
+    pub buffer_bound: BufferBoundModel,
+    pub supports_height_follower: bool,
+    pub supports_autofocus: bool,
+    pub supports_edge_seek: bool,
+    pub supports_homing: bool,
+    pub supports_jog: bool,
+    pub supports_firmware_upgrade: bool,
+    pub profiles: Vec<(String, String, String)>, // (id, name, driver_kind)
+}
+
+impl Default for MachineConnectionView {
+    fn default() -> Self {
+        Self {
+            active_profile_id: "fscut-main".to_string(),
+            active_profile_name: "Fiber Laser (FSCUT)".to_string(),
+            driver_kind: "fscut".to_string(),
+            endpoint_display: "udp://10.1.1.168:502".to_string(),
+            paradigm: ExecutionParadigm::HostPlannedStepFifo,
+            buffer_bound: BufferBoundModel::BoundedFifoMs {
+                default_ms: 1200,
+                min_ms: 50,
+                max_ms: 5000,
+            },
+            supports_height_follower: true,
+            supports_autofocus: true,
+            supports_edge_seek: true,
+            supports_homing: true,
+            supports_jog: true,
+            supports_firmware_upgrade: true,
+            profiles: vec![(
+                "fscut-main".to_string(),
+                "Fiber Laser (FSCUT)".to_string(),
+                "fscut".to_string(),
+            )],
+        }
+    }
+}
+
+impl MachineConnectionView {
+    pub fn sync_from(
+        &mut self,
+        active: &MachineProfile,
+        caps: &MachineCapabilities,
+        all_profiles: &[MachineProfile],
+    ) {
+        self.active_profile_id = active.id.clone();
+        self.active_profile_name = active.name.clone();
+        self.driver_kind = active.driver_kind.clone();
+        self.endpoint_display = active.endpoint.display_uri();
+        self.paradigm = caps.paradigm;
+        self.buffer_bound = caps.buffer_bound.clone();
+        self.supports_height_follower = caps.supports_height_follower;
+        self.supports_autofocus = caps.supports_autofocus;
+        self.supports_edge_seek = caps.supports_edge_seek;
+        self.supports_homing = caps.supports_homing;
+        self.supports_jog = caps.supports_jog;
+        self.supports_firmware_upgrade = caps.supports_firmware_upgrade;
+        self.profiles = all_profiles
+            .iter()
+            .map(|p| (p.id.clone(), p.name.clone(), p.driver_kind.clone()))
+            .collect();
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct MachineWorkspace {
     pub selected_tab: usize,
     pub selected_hw_section: usize,
+    pub connection: MachineConnectionView,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -134,6 +209,7 @@ pub enum WorkspaceAction {
     },
     RunNest,
     OpenSettings,
+    SwitchMachineProfile(String),
     RunCommand(String),
     ExportCsv,
     ExportPdf,
@@ -959,17 +1035,34 @@ pub fn show_machine_workspace(
     dt_s: f64,
 ) -> Option<WorkspaceAction> {
     let mut action = None;
-    let tabs = [
-        ("Connection", UserMode::Operator),
-        ("Homing & jog", UserMode::Operator),
-        ("Guided procedures", UserMode::Operator),
-        ("Monitors", UserMode::Engineer),
-        ("Hardware settings (21)", UserMode::Service),
-        ("Alarms", UserMode::Operator),
+    let tabs: Vec<(&str, UserMode, bool)> = vec![
+        ("Connection", UserMode::Operator, true),
+        (
+            "Homing & jog",
+            UserMode::Operator,
+            ws.connection.supports_homing || ws.connection.supports_jog,
+        ),
+        (
+            "Guided procedures",
+            UserMode::Operator,
+            ws.connection.supports_height_follower
+                || ws.connection.supports_autofocus
+                || ws.connection.supports_edge_seek,
+        ),
+        ("Monitors", UserMode::Engineer, true),
+        (
+            "Hardware settings (21)",
+            UserMode::Service,
+            ws.connection.driver_kind == "fscut",
+        ),
+        ("Alarms", UserMode::Operator, true),
     ];
 
     ui.horizontal_wrapped(|ui| {
-        for (idx, (label, min_mode)) in tabs.iter().enumerate() {
+        for (idx, (label, min_mode, visible)) in tabs.iter().enumerate() {
+            if !*visible {
+                continue;
+            }
             let allowed = mode.allows(*min_mode);
             let resp = ui.add_enabled(
                 allowed,
@@ -987,7 +1080,79 @@ pub fn show_machine_workspace(
     match ws.selected_tab {
         0 => {
             ui.heading("Controller Connection");
-            ui.label("Transport: Simulator (UDP port 0 / in-process cardsim)");
+            let conn = &ws.connection;
+            egui::Grid::new("machine_conn_summary")
+                .num_columns(2)
+                .striped(true)
+                .show(ui, |ui| {
+                    ui.strong("Active profile");
+                    ui.label(&conn.active_profile_name);
+                    ui.end_row();
+                    ui.strong("Driver");
+                    ui.label(RichText::new(&conn.driver_kind).monospace());
+                    ui.end_row();
+                    ui.strong("Endpoint");
+                    ui.label(RichText::new(&conn.endpoint_display).monospace());
+                    ui.end_row();
+                    ui.strong("Execution paradigm");
+                    ui.label(format!("{:?}", conn.paradigm));
+                    ui.end_row();
+                    ui.strong("Buffer bound");
+                    let bound_label = match &conn.buffer_bound {
+                        BufferBoundModel::BoundedFifoMs {
+                            default_ms,
+                            min_ms,
+                            max_ms,
+                        } => {
+                            format!("BoundedFifoMs ({default_ms} ms, range {min_ms}..{max_ms} ms)")
+                        }
+                        BufferBoundModel::PlannerLookaheadCap {
+                            default_ms,
+                            rx_bytes,
+                        } => format!("PlannerLookaheadCap ({default_ms} ms, {rx_bytes} B RX)"),
+                        BufferBoundModel::AutonomousSpool { .. } => "AutonomousSpool".to_string(),
+                        BufferBoundModel::ScanListChunk {
+                            max_vectors_per_chunk,
+                            max_chunk_ms,
+                        } => format!(
+                            "ScanListChunk ({max_vectors_per_chunk} vectors, {max_chunk_ms} ms)"
+                        ),
+                    };
+                    ui.label(bound_label);
+                    ui.end_row();
+                });
+
+            if let BufferBoundModel::AutonomousSpool { warning } = &conn.buffer_bound {
+                ui.add_space(6.0);
+                egui::Frame::group(ui.style())
+                    .fill(Color32::from_rgb(0x4A, 0x35, 0x05))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!("WARNING (AutonomousSpool): {warning}"))
+                                .strong()
+                                .color(Color32::from_rgb(0xFF, 0xB7, 0x4D)),
+                        );
+                    });
+            }
+
+            if conn.profiles.len() > 1 {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong("Switch machine profile:");
+                    for (pid, pname, pkind) in &conn.profiles {
+                        let selected = pid == &conn.active_profile_id;
+                        if ui
+                            .selectable_label(selected, format!("{pname} ({pkind})"))
+                            .clicked()
+                            && !selected
+                        {
+                            action = Some(WorkspaceAction::SwitchMachineProfile(pid.clone()));
+                        }
+                    }
+                });
+            }
+
+            ui.add_space(6.0);
             if ui.button("Open full settings…").clicked() {
                 action = Some(WorkspaceAction::OpenSettings);
             }
@@ -1044,7 +1209,13 @@ pub fn show_machine_workspace(
             });
         }
         3 => {
-            ui.heading("Controller / FTC / AF / EtherCAT Monitors");
+            let title =
+                if ws.connection.supports_height_follower || ws.connection.supports_autofocus {
+                    "Controller / FTC / AF / EtherCAT Monitors"
+                } else {
+                    "Controller Monitors"
+                };
+            ui.heading(title);
             egui::Grid::new("monitors_grid")
                 .num_columns(3)
                 .striped(true)
@@ -1053,15 +1224,26 @@ pub fn show_machine_workspace(
                     ui.strong("Value");
                     ui.strong("Status");
                     ui.end_row();
-                    for (reg, val, st) in [
-                        ("AX_MILEAGE_X", "14,280 mm", "OK"),
-                        ("FTC_CAP_RAW", "1,182 pF", "OK"),
-                        ("AF_FOCUS_MM", "-1.50 mm", "Locked"),
-                        ("ECAT_CYCLE_US", "1000 µs", "OP"),
-                    ] {
-                        ui.label(RichText::new(reg).monospace());
-                        ui.label(RichText::new(val).monospace());
-                        ui.label(st);
+                    ui.label(RichText::new("AX_MILEAGE_X").monospace());
+                    ui.label(RichText::new("14,280 mm").monospace());
+                    ui.label("OK");
+                    ui.end_row();
+                    if ws.connection.supports_height_follower {
+                        ui.label(RichText::new("FTC_CAP_RAW").monospace());
+                        ui.label(RichText::new("1,182 pF").monospace());
+                        ui.label("OK");
+                        ui.end_row();
+                    }
+                    if ws.connection.supports_autofocus {
+                        ui.label(RichText::new("AF_FOCUS_MM").monospace());
+                        ui.label(RichText::new("-1.50 mm").monospace());
+                        ui.label("Locked");
+                        ui.end_row();
+                    }
+                    if ws.connection.driver_kind == "fscut" {
+                        ui.label(RichText::new("ECAT_CYCLE_US").monospace());
+                        ui.label(RichText::new("1000 µs").monospace());
+                        ui.label("OP");
                         ui.end_row();
                     }
                 });

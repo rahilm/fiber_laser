@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+mlaser-modbus-codecs = { workspace = true }
+mlaser-hal = { workspace = true }
 mlaser-protocol = { workspace = true }
 mlaser-machine = { workspace = true }
 mlaser-supervisor = { workspace = true }

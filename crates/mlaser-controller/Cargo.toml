@@ -6,10 +6,13 @@ license.workspace = true
 
 [dependencies]
 mlaser-model = { workspace = true }
+mlaser-hal = { workspace = true }
 mlaser-protocol = { workspace = true }
 mlaser-machine = { workspace = true }
 mlaser-supervisor = { workspace = true }
 mlaser-devices = { workspace = true }
+mlaser-driver-fscut = { workspace = true }
+mlaser-driver-grblhal = { workspace = true }
 parking_lot = { workspace = true }
 arc-swap = { workspace = true }
 crossbeam-channel = { workspace = true }

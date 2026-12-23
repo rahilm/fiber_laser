@@ -23,9 +23,9 @@ pub use codecs::{
 };
 pub use ethercat::{EcSimulator, EtherCatBridge, HIGH_OFFSET, REG_PWM_DUTY, REG_PWM_FREQ};
 pub use follower::{
-    CMD_CALIBRATE, CMD_CANCEL, CURVE_CHUNK, CalibrationTable, CardRegAccess, FollowerModel,
-    FollowerStatus, NetworkFollower, OnBoardFollower, PROP_FIELDS, REG_COMMIT, REG_CURVE,
-    REG_CURVE_COUNT, REG_FLAG, STATUS_FIELDS, SUB_CALIBRATE, SUB_FOLLOW,
+    AuxBridgeRegAccess, CMD_CALIBRATE, CMD_CANCEL, CURVE_CHUNK, CalibrationTable, CardRegAccess,
+    FollowerModel, FollowerStatus, NetworkFollower, OnBoardFollower, PROP_FIELDS, REG_COMMIT,
+    REG_CURVE, REG_CURVE_COUNT, REG_FLAG, STATUS_FIELDS, SUB_CALIBRATE, SUB_FOLLOW,
 };
 pub use laser::{
     CONTROL_IO, CONTROL_MCC_SERIAL, CONTROL_NET, CONTROL_NONE, CONTROL_PC_SERIAL, EmissionGuardFn,

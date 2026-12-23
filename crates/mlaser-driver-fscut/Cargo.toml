@@ -1,0 +1,26 @@
+[package]
+name = "mlaser-driver-fscut"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mlaser-model = { workspace = true }
+mlaser-toolpath = { workspace = true }
+mlaser-protocol = { workspace = true }
+mlaser-hal = { workspace = true }
+mlaser-machine = { workspace = true }
+mlaser-supervisor = { workspace = true }
+mlaser-cam-nc = { workspace = true }
+parking_lot = { workspace = true }
+arc-swap = { workspace = true }
+crossbeam-channel = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+tempfile = { workspace = true }
+serde_json = { workspace = true }

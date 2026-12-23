@@ -277,6 +277,7 @@ fn addon_repo_dir() -> PathBuf {
 
             assert!(
                 std::process::Command::new(&cargo)
+                    .env_remove("CARGO_TARGET_DIR")
                     .args([
                         "build",
                         "--manifest-path",
@@ -291,6 +292,7 @@ fn addon_repo_dir() -> PathBuf {
             );
             assert!(
                 std::process::Command::new(&cargo)
+                    .env_remove("CARGO_TARGET_DIR")
                     .args([
                         "build",
                         "--manifest-path",
@@ -303,6 +305,7 @@ fn addon_repo_dir() -> PathBuf {
             );
             assert!(
                 std::process::Command::new(&cargo)
+                    .env_remove("CARGO_TARGET_DIR")
                     .args([
                         "build",
                         "--manifest-path",

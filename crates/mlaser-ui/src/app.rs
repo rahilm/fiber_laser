@@ -24,6 +24,8 @@ use egui::{Key, Margin, Panel};
 use mlaser_canvas::{
     CadCanvasState, CanvasContour, CanvasPart, CanvasScene, CanvasSegment, ThemeMode,
 };
+use mlaser_controller::FscutDriver;
+use mlaser_hal::{EndpointUri, MachineCapabilities, MachineDriver, MachineProfile};
 use mlaser_i18n::{Translator, is_rtl_language};
 use mlaser_machine::{DemoController, MachineApi, SafetyState};
 use mlaser_model::{Document, Segment};
@@ -119,6 +121,9 @@ pub struct MlaserApp {
     nest_job: NestJob,
     run_canvas: RunCanvas,
     inherited_fields: Vec<InheritedField>,
+    machine_profiles: Vec<MachineProfile>,
+    active_profile_id: String,
+    active_capabilities: MachineCapabilities,
     machine_controller: Arc<dyn MachineApi>,
     pendant_bridge: Arc<AppPendantBridge>,
     plugin_manager: PluginManager,
@@ -296,6 +301,22 @@ impl MlaserApp {
         let init_status = build_pendant_machine_status(&safety.safety_state, &machine_controller);
         plugin_manager.push_machine_status(init_status.clone());
 
+        let default_fscut_profile =
+            MachineProfile::fscut_default("fscut-main", "Fiber Laser (FSCUT)", "10.1.1.168", 502);
+        let secondary_grbl_profile = MachineProfile::grblhal_default(
+            "grbl-bench",
+            "Bench G-Code Laser",
+            EndpointUri::serial_8n1("/dev/ttyUSB0", 115_200),
+        );
+        let machine_profiles = vec![default_fscut_profile.clone(), secondary_grbl_profile];
+        let active_profile_id = default_fscut_profile.id.clone();
+        let active_capabilities = FscutDriver::new().static_capabilities();
+        workspaces.machine.connection.sync_from(
+            &default_fscut_profile,
+            &active_capabilities,
+            &machine_profiles,
+        );
+
         let initial_user_mode = config.user_mode;
         Self {
             config,
@@ -330,6 +351,9 @@ impl MlaserApp {
                 laser_firing: false,
             },
             inherited_fields,
+            machine_profiles,
+            active_profile_id,
+            active_capabilities,
             machine_controller,
             pendant_bridge,
             plugin_manager,
@@ -929,6 +953,94 @@ impl MlaserApp {
         }
     }
 
+    pub fn active_profile_id(&self) -> &str {
+        &self.active_profile_id
+    }
+
+    pub fn active_capabilities(&self) -> &MachineCapabilities {
+        &self.active_capabilities
+    }
+
+    pub fn machine_profiles(&self) -> &[MachineProfile] {
+        &self.machine_profiles
+    }
+
+    /// Switch the active UI machine profile. Strictly refused while `SafetyState` is
+    /// `Armed`, `Running`, or `Paused`.
+    pub fn switch_machine_profile(&mut self, profile_id: &str) -> bool {
+        if matches!(
+            self.safety.safety_state,
+            SafetyState::Armed { .. } | SafetyState::Running { .. } | SafetyState::Paused { .. }
+        ) {
+            self.push_log("Profile switch refused while machine is armed or running");
+            return false;
+        }
+        let Some(profile) = self
+            .machine_profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .cloned()
+        else {
+            self.push_log(format!("Unknown machine profile '{profile_id}'"));
+            return false;
+        };
+        let caps = match profile.driver_kind.as_str() {
+            "fscut" => FscutDriver::new().static_capabilities(),
+            "grblhal" => {
+                let mut c = FscutDriver::new().static_capabilities();
+                c.driver_kind = "grblhal".to_string();
+                c.display_name = profile.name.clone();
+                c.paradigm = mlaser_hal::ExecutionParadigm::ControllerPlannedGcode;
+                c.buffer_bound = mlaser_hal::BufferBoundModel::PlannerLookaheadCap {
+                    default_ms: 250,
+                    rx_bytes: 128,
+                };
+                c.duplex = mlaser_hal::DuplexKind::HalfDuplexSinglePort;
+                c.supports_height_follower = false;
+                c.supports_autofocus = false;
+                c.supports_edge_seek = false;
+                c.supports_firmware_upgrade = false;
+                c.heartbeat = mlaser_hal::HeartbeatCapability::ProtocolKeepalive {
+                    interval_ms: 100,
+                    timeout_ms: 500,
+                };
+                c
+            }
+            "ruida" => {
+                let mut c = FscutDriver::new().static_capabilities();
+                c.driver_kind = "ruida".to_string();
+                c.display_name = profile.name.clone();
+                c.paradigm = mlaser_hal::ExecutionParadigm::FramedJobSpool;
+                c.buffer_bound = mlaser_hal::BufferBoundModel::AutonomousSpool {
+                    warning: std::borrow::Cow::Borrowed(
+                        "Autonomous spool continues running on link loss; external hardware interlock relay required.",
+                    ),
+                };
+                c.requires_external_interlock_for_spool = true;
+                c.supports_height_follower = false;
+                c.supports_autofocus = false;
+                c.supports_edge_seek = false;
+                c.supports_firmware_upgrade = false;
+                c
+            }
+            _ => FscutDriver::new().static_capabilities(),
+        };
+        self.active_profile_id = profile.id.clone();
+        self.active_capabilities = caps;
+        self.workspaces.machine.selected_tab = 0;
+        self.workspaces.machine.connection.sync_from(
+            &profile,
+            &self.active_capabilities,
+            &self.machine_profiles,
+        );
+        self.push_log(format!(
+            "Switched active machine profile to '{}' ({})",
+            profile.name,
+            profile.endpoint.display_uri()
+        ));
+        true
+    }
+
     pub fn render_frame(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         if self.theme_dirty {
@@ -1297,6 +1409,9 @@ impl MlaserApp {
                 }
                 WorkspaceAction::RunNest => self.run_nesting(),
                 WorkspaceAction::OpenSettings => self.open_modal(ActiveModal::Settings),
+                WorkspaceAction::SwitchMachineProfile(profile_id) => {
+                    self.switch_machine_profile(&profile_id);
+                }
                 WorkspaceAction::RunCommand(id) => pending_cmd = Some(id),
                 WorkspaceAction::ExportCsv => self.push_log("Exported UTF-8-BOM CSV report."),
                 WorkspaceAction::ExportPdf => self.push_log("Exported pure-Rust A4 PDF report."),

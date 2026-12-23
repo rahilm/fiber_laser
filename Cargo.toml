@@ -3,8 +3,10 @@ resolver = "2"
 members = [
     "crates/mlaser-model",
     "crates/mlaser-geom",
+    "crates/mlaser-modbus-codecs",
     "crates/mlaser-protocol",
     "crates/mlaser-toolpath",
+    "crates/mlaser-hal",
     "crates/mlaser-i18n",
     "crates/mlaser-parity-ports",
     "crates/mlaser-formats-cad",
@@ -15,6 +17,8 @@ members = [
     "crates/mlaser-machine",
     "crates/mlaser-supervisor",
     "crates/mlaser-devices",
+    "crates/mlaser-driver-fscut",
+    "crates/mlaser-driver-grblhal",
     "crates/mlaser-controller",
     "crates/mlaser-web-api",
     "crates/mlaser-notify",
@@ -50,8 +54,10 @@ strip = "symbols"
 # Internal workspace crates (strictly layered downward-only DAG)
 mlaser-model = { version = "0.1.0", path = "crates/mlaser-model" }
 mlaser-geom = { version = "0.1.0", path = "crates/mlaser-geom" }
+mlaser-modbus-codecs = { version = "0.1.0", path = "crates/mlaser-modbus-codecs" }
 mlaser-protocol = { version = "0.1.0", path = "crates/mlaser-protocol" }
 mlaser-toolpath = { version = "0.1.0", path = "crates/mlaser-toolpath" }
+mlaser-hal = { version = "0.1.0", path = "crates/mlaser-hal" }
 mlaser-i18n = { version = "0.1.0", path = "crates/mlaser-i18n" }
 mlaser-parity-ports = { version = "0.1.0", path = "crates/mlaser-parity-ports" }
 mlaser-formats-cad = { version = "0.1.0", path = "crates/mlaser-formats-cad" }
@@ -62,6 +68,8 @@ mlaser-ops = { version = "0.1.0", path = "crates/mlaser-ops" }
 mlaser-machine = { version = "0.1.0", path = "crates/mlaser-machine" }
 mlaser-supervisor = { version = "0.1.0", path = "crates/mlaser-supervisor" }
 mlaser-devices = { version = "0.1.0", path = "crates/mlaser-devices" }
+mlaser-driver-fscut = { version = "0.1.0", path = "crates/mlaser-driver-fscut" }
+mlaser-driver-grblhal = { version = "0.1.0", path = "crates/mlaser-driver-grblhal" }
 mlaser-controller = { version = "0.1.0", path = "crates/mlaser-controller" }
 mlaser-web-api = { version = "0.1.0", path = "crates/mlaser-web-api" }
 mlaser-notify = { version = "0.1.0", path = "crates/mlaser-notify" }
