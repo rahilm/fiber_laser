@@ -260,6 +260,7 @@ impl FileBrowserModal {
                             self.current_dir.parent().is_some(),
                             egui::Button::new("Up .."),
                         )
+                        .on_disabled_hover_text("Already at filesystem root")
                         .clicked()
                         && let Some(parent) = self.current_dir.parent()
                     {
@@ -453,6 +454,11 @@ impl FileBrowserModal {
                         };
                         if ui
                             .add_enabled(can_confirm, egui::Button::new(confirm_lbl))
+                            .on_disabled_hover_text(if is_save {
+                                "Enter a file name first"
+                            } else {
+                                "Select a file or folder first"
+                            })
                             .clicked()
                         {
                             if is_save {

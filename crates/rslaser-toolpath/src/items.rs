@@ -303,8 +303,27 @@ impl CutBlock {
                     pts.push(a.start);
                     pts.push(a.end);
                     let arc = a.as_arc();
-                    for k in 1..4 {
-                        pts.push(arc.point_at(k as f64 / 4.0));
+                    let r = arc.radius();
+                    let a0 = arc.start_angle();
+                    let sw = arc.sweep();
+                    let tau = 2.0 * std::f64::consts::PI;
+                    for card in [
+                        0.0,
+                        std::f64::consts::FRAC_PI_2,
+                        std::f64::consts::PI,
+                        1.5 * std::f64::consts::PI,
+                    ] {
+                        let d = if sw >= 0.0 {
+                            (card - a0).rem_euclid(tau)
+                        } else {
+                            (a0 - card).rem_euclid(tau)
+                        };
+                        if d <= sw.abs() + 1e-12 {
+                            pts.push(Point::new(
+                                arc.center.x + r * card.cos(),
+                                arc.center.y + r * card.sin(),
+                            ));
+                        }
                     }
                 }
                 MotionItem::CutSpline(s) => {

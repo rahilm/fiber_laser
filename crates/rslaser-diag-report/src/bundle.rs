@@ -39,6 +39,8 @@ pub const SECRET_KEY_WORDS: &[&str] = &[
 /// Personal data and notification channel keys replaced by [`REDACTED`].
 pub const PERSONAL_KEYS: &[&str] = &[
     "smtp_user",
+    "smtp_from",
+    "smtp_to",
     "email_from",
     "email_to",
     "ntfy_topic",

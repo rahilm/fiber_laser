@@ -129,7 +129,7 @@ impl Guest for OnshapeGuest {
         PluginMetadata {
             id: PLUGIN_ID.to_string(),
             name: "Onshape CAD Importer".to_string(),
-            version: "0.1.0".to_string(),
+            version: "0.2.0".to_string(),
             api_version: "3.0.0".to_string(),
             summary: "One-time Onshape login, CAD file browser with 2D preview, and clean largest-face DXF import for Nesting".to_string(),
             commands: vec![

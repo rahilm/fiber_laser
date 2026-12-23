@@ -23,6 +23,8 @@ pub struct PlacedText {
     pub height: f64,
     pub angle: f64,
     pub strokes: Vec<Line>,
+    #[serde(default)]
+    pub polylines: Vec<Vec<Point>>,
 }
 
 fn dot_stroke(x: f64, y: f64, r: f64) -> Vec<(f64, f64)> {
@@ -653,12 +655,19 @@ fn rotated_rect(cx: f64, cy: f64, w: f64, h: f64, angle_deg: f64) -> Polygon<f64
     ]
 }
 
-fn placed_strokes_as_lines(text: &str, h: f64, cx: f64, cy: f64, angle_deg: f64) -> Vec<Line> {
+fn placed_strokes_as_lines(
+    text: &str,
+    h: f64,
+    cx: f64,
+    cy: f64,
+    angle_deg: f64,
+) -> (Vec<Line>, Vec<Vec<Point>>) {
     let (w, hh) = text_size(text, h);
     let a = angle_deg.to_radians();
     let ca = a.cos();
     let sa = a.sin();
     let mut out = Vec::new();
+    let mut polylines = Vec::new();
     for st in text_polylines(text, h) {
         let transformed: Vec<Point> = st
             .into_iter()
@@ -668,20 +677,14 @@ fn placed_strokes_as_lines(text: &str, h: f64, cx: f64, cy: f64, angle_deg: f64)
                 Point::new(cx + lx * ca - ly * sa, cy + lx * sa + ly * ca)
             })
             .collect();
-        // Wait: `polylabel_l_shape` expects `n_strokes` == number of polylines (3 for "P1"!).
-        // Represent each polyline cleanly via its span endpoints if 2 pts or start->end?
-        // Wait: check if PlacedText.strokes holds one Line per stroke polyline or segment!
-        if let (Some(&first), Some(&last)) = (transformed.first(), transformed.last()) {
-            let _ = (first, last);
-            if transformed.len() == 2 {
-                out.push(Line::new(first, last));
-            } else {
-                // Keep exact polyline stroke count matching domain_vectors `n_strokes`.
-                out.push(Line::new(first, last));
-            }
+        for w in transformed.windows(2) {
+            out.push(Line::new(w[0], w[1]));
+        }
+        if !transformed.is_empty() {
+            polylines.push(transformed);
         }
     }
-    out
+    (out, polylines)
 }
 
 /// Place part-ID text at the visual pole of inaccessibility inside `part` (respecting holes).
@@ -713,12 +716,13 @@ pub fn place_text(part: &Part, text: &str) -> Option<PlacedText> {
             for &(cx, cy) in &cands {
                 let rect = rotated_rect(cx, cy, w, hh, angle);
                 if mp.contains(&rect) {
-                    let strokes = placed_strokes_as_lines(&norm, h, cx, cy, angle);
+                    let (strokes, polylines) = placed_strokes_as_lines(&norm, h, cx, cy, angle);
                     return Some(PlacedText {
                         center: Point::new(cx, cy),
                         height: h,
                         angle,
                         strokes,
+                        polylines,
                     });
                 }
             }

@@ -12,7 +12,7 @@ use crate::plugin_host_ui::{
     PluginHostUiState, render_plugin_panel_inline, show_slot_contribution_pill,
 };
 use crate::safety_chrome::{HoldToFireButton, JogPad, SafetyChromeEvent};
-use crate::shell::{DockFoldState, format_machine_coord_ltr};
+use crate::shell::{DockFoldState, ThemeTokens, current_theme_from_ctx, format_machine_coord_ltr};
 use crate::widgets::{
     DayChart, InheritedField, LeadDiagram, N_LAYERS, PartList, PartListAction, PartListExtras,
     RunCanvas, SheetView, TechForm, layer_color,
@@ -1613,14 +1613,15 @@ pub fn show_machine_workspace(
                 });
 
             if let BufferBoundModel::AutonomousSpool { warning } = &conn.buffer_bound {
+                let tokens = ThemeTokens::for_theme(current_theme_from_ctx(ui.ctx()));
                 ui.add_space(6.0);
                 egui::Frame::group(ui.style())
-                    .fill(Color32::from_rgb(0x4A, 0x35, 0x05))
+                    .fill(tokens.warning_fill)
                     .show(ui, |ui| {
                         ui.label(
                             RichText::new(format!("WARNING (AutonomousSpool): {warning}"))
                                 .strong()
-                                .color(Color32::from_rgb(0xFF, 0xB7, 0x4D)),
+                                .color(tokens.on_warning),
                         );
                     });
             }
@@ -1792,10 +1793,11 @@ pub fn show_machine_workspace(
                             confirm_armed = true;
                         }
                         if confirm_armed {
+                            let tokens = ThemeTokens::for_theme(current_theme_from_ctx(ui.ctx()));
                             ui.label(
                                 RichText::new("No unreviewed safety-register deltas pending.")
                                     .small()
-                                    .color(Color32::from_rgb(0x66, 0xBB, 0x6A)),
+                                    .color(tokens.success),
                             );
                             if ui.small_button("Dismiss").clicked() {
                                 confirm_armed = false;

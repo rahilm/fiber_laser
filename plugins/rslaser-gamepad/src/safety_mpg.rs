@@ -527,7 +527,11 @@ impl MpgSafetyEngine {
             self.prev_estop_held = false;
             self.curved_output = 0.0;
             self.reset_home_chord();
-            self.last_interlock = MpgInterlockState::NoController;
+            self.last_interlock = if self.estop_latched {
+                MpgInterlockState::EStopLatched
+            } else {
+                MpgInterlockState::NoController
+            };
             return self.make_output(commands, None, false, false);
         };
         if !poll.connected {
@@ -545,7 +549,11 @@ impl MpgSafetyEngine {
             self.prev_estop_held = false;
             self.curved_output = 0.0;
             self.reset_home_chord();
-            self.last_interlock = MpgInterlockState::NoController;
+            self.last_interlock = if self.estop_latched {
+                MpgInterlockState::EStopLatched
+            } else {
+                MpgInterlockState::NoController
+            };
             return self.make_output(commands, None, false, false);
         }
 

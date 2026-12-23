@@ -25,9 +25,10 @@ pub enum QueueError {
     Json(#[from] serde_json::Error),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QueueStatus {
+    #[default]
     Pending,
     Running,
     Done,
@@ -36,7 +37,8 @@ pub enum QueueStatus {
     Interrupted,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct QueueEntry {
     pub id: String,
     pub name: String,
@@ -145,7 +147,7 @@ impl JobQueue {
     /// `.json` path), quarantining corrupt files to `.bad` and recovering any `Running` entries
     /// as `Interrupted`.
     pub fn open(data_dir: &Path) -> Result<Self, QueueError> {
-        let path = if data_dir.extension().is_some_and(|e| e == "json") {
+        let path = if data_dir.extension().is_some_and(|e| e == "json") && !data_dir.is_dir() {
             data_dir.to_path_buf()
         } else {
             data_dir.join("production").join("queue.json")
@@ -158,33 +160,47 @@ impl JobQueue {
             auto_chain_armed: false,
             load_error: None,
         };
-        if path.exists() {
+        if path.exists() && !path.is_dir() {
             let bytes = std::fs::read(&path)?;
-            match serde_json::from_slice::<QueueFile>(&bytes) {
-                Ok(file) => {
-                    for mut fe in file.entries {
-                        if fe.entry.status == QueueStatus::Running {
-                            fe.entry.status = QueueStatus::Interrupted;
-                            fe.note = "the program ended while this sheet was running".to_string();
+            if !bytes.is_empty() && !std::str::from_utf8(&bytes).is_ok_and(|s| s.trim().is_empty())
+            {
+                match serde_json::from_slice::<QueueFile>(&bytes) {
+                    Ok(file) => {
+                        for mut fe in file.entries {
+                            if fe.entry.status == QueueStatus::Running {
+                                fe.entry.status = QueueStatus::Interrupted;
+                                fe.note =
+                                    "the program ended while this sheet was running".to_string();
+                            }
+                            let id = fe.entry.id.clone();
+                            q.meta.insert(
+                                id,
+                                QueueEntryMeta {
+                                    layout_signature: fe.layout_signature,
+                                    remnant_id: fe.remnant_id,
+                                    note: fe.note,
+                                    extra: fe.extra,
+                                },
+                            );
+                            q.entries.push(fe.entry);
                         }
-                        let id = fe.entry.id.clone();
-                        q.meta.insert(
-                            id,
-                            QueueEntryMeta {
-                                layout_signature: fe.layout_signature,
-                                remnant_id: fe.remnant_id,
-                                note: fe.note,
-                                extra: fe.extra,
-                            },
-                        );
-                        q.entries.push(fe.entry);
                     }
-                }
-                Err(err) => {
-                    q.load_error = Some(err.to_string());
-                    let mut bad = path.as_os_str().to_os_string();
-                    bad.push(".bad");
-                    let _ = std::fs::rename(&path, PathBuf::from(bad));
+                    Err(err) => {
+                        q.load_error = Some(err.to_string());
+                        let mut bad = path.as_os_str().to_os_string();
+                        bad.push(".bad");
+                        let mut dest = PathBuf::from(bad);
+                        if dest.exists() {
+                            let ts = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_millis();
+                            let mut alt = path.as_os_str().to_os_string();
+                            alt.push(format!(".bad.{ts}"));
+                            dest = PathBuf::from(alt);
+                        }
+                        let _ = std::fs::rename(&path, dest);
+                    }
                 }
             }
         }

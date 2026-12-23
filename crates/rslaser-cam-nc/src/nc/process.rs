@@ -205,7 +205,7 @@ impl LayerSpeedCurve {
 
     /// Evaluate using Python/x87 truncation order: `trunc((v - a) * slope + (y0 + 0.5))`.
     pub fn eval(&self, v: f64) -> i32 {
-        if !self.enabled || v > self.threshold {
+        if !self.enabled || self.segs.is_empty() || v > self.threshold {
             return self.base;
         }
         let mut seg = self.segs[0];

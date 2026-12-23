@@ -123,8 +123,28 @@ impl Pts {
         for k in (a + 1)..b {
             let lk = ln[k - a];
             let lprev = ln[k - 1 - a];
-            let sx = (self.x[k + 1] - self.x[k]) / lk + (self.x[k] - self.x[k - 1]) / lprev;
-            let sy = (self.y[k + 1] - self.y[k]) / lk + (self.y[k] - self.y[k - 1]) / lprev;
+            let tx_cur = if lk > 0.0 {
+                (self.x[k + 1] - self.x[k]) / lk
+            } else {
+                0.0
+            };
+            let ty_cur = if lk > 0.0 {
+                (self.y[k + 1] - self.y[k]) / lk
+            } else {
+                0.0
+            };
+            let tx_prev = if lprev > 0.0 {
+                (self.x[k] - self.x[k - 1]) / lprev
+            } else {
+                0.0
+            };
+            let ty_prev = if lprev > 0.0 {
+                (self.y[k] - self.y[k - 1]) / lprev
+            } else {
+                0.0
+            };
+            let sx = tx_cur + tx_prev;
+            let sy = ty_cur + ty_prev;
             self.t[k] = sy.atan2(sx);
         }
         for (k, mut v) in [
@@ -330,69 +350,72 @@ enum RawFit {
     Arc(usize, usize, Biarc),
 }
 
-fn fit_ccw(p: &Pts, i: usize, j: usize, fp: &FitParams, out: &mut Vec<RawFit>) {
+fn fit_ccw(p: &Pts, i0: usize, j0: usize, fp: &FitParams, out: &mut Vec<RawFit>) {
     let err = fp.err;
-    let mut k = i + 1;
-    if k <= j {
-        if p.dev(i, j) < err {
-            out.push(RawFit::Line(i, j));
-            return;
-        }
-        while k <= j {
-            let ba = biarc_dll(p, i, k);
-            if !arc_err(p, &ba, i, k, true, err) {
-                break;
-            }
-            k += 1;
-        }
-    }
-    k -= 1;
-    if k > i + 3 {
-        let mut found_ba = None;
-        loop {
-            let ba = biarc_dll(p, i, k);
-            if arc_err(p, &ba, i, k, false, err)
-                && ba.r1 <= fp.rmax
-                && ba.r2 <= fp.rmax
-                && ba.r2 <= ba.r1 * fp.ratio
-                && ba.r1 <= ba.r2 * fp.ratio
-                && dist_p(ba.c1, ba.c2) - (ba.r2 - ba.r1).abs() <= err
-            {
-                found_ba = Some(ba);
-                break;
-            }
-            k -= 1;
-            if !(k > i + 3) {
-                break;
-            }
-        }
-        if k > i + 3 {
-            if let Some(ba) = found_ba {
-                out.push(RawFit::Arc(i, k, ba));
-                if k < j {
-                    fit_ccw(p, k, j, fp, out);
-                }
-                return;
-            }
-        }
-    }
-    k = i + 1;
-    if k <= j && p.dev(i, k) < err {
-        while p.dev(i, k) < err {
-            k += 1;
-            if j < k || p.corner(k, fp.ang) {
-                break;
-            }
-        }
-        if j < k || p.dev(i, k) > err || p.turn(k - 1) > fp.ang {
-            k -= 1;
-        }
+    let mut stack = vec![(i0, j0)];
+    while let Some((i, j)) = stack.pop() {
+        let mut k = i + 1;
         if k <= j {
-            out.push(RawFit::Line(i, k));
+            if p.dev(i, j) < err {
+                out.push(RawFit::Line(i, j));
+                continue;
+            }
+            while k <= j {
+                let ba = biarc_dll(p, i, k);
+                if !arc_err(p, &ba, i, k, true, err) {
+                    break;
+                }
+                k += 1;
+            }
         }
-    }
-    if k < j {
-        fit_ccw(p, k, j, fp, out);
+        k -= 1;
+        if k > i + 3 {
+            let mut found_ba = None;
+            loop {
+                let ba = biarc_dll(p, i, k);
+                if arc_err(p, &ba, i, k, false, err)
+                    && ba.r1 <= fp.rmax
+                    && ba.r2 <= fp.rmax
+                    && ba.r2 <= ba.r1 * fp.ratio
+                    && ba.r1 <= ba.r2 * fp.ratio
+                    && dist_p(ba.c1, ba.c2) - (ba.r2 - ba.r1).abs() <= err
+                {
+                    found_ba = Some(ba);
+                    break;
+                }
+                k -= 1;
+                if !(k > i + 3) {
+                    break;
+                }
+            }
+            if k > i + 3
+                && let Some(ba) = found_ba
+            {
+                out.push(RawFit::Arc(i, k, ba));
+                if k > i && k < j {
+                    stack.push((k, j));
+                }
+                continue;
+            }
+        }
+        k = i + 1;
+        if k <= j && p.dev(i, k) < err {
+            while p.dev(i, k) < err {
+                k += 1;
+                if j < k || p.corner(k, fp.ang) {
+                    break;
+                }
+            }
+            if j < k || p.dev(i, k) > err || p.turn(k - 1) > fp.ang {
+                k -= 1;
+            }
+            if k <= j {
+                out.push(RawFit::Line(i, k));
+            }
+        }
+        if k > i && k < j {
+            stack.push((k, j));
+        }
     }
 }
 

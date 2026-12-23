@@ -381,6 +381,15 @@ impl MaterialGate {
     }
 
     pub fn check(&self, loaded: &SheetInfo, recipe: &TechnologyKey) -> MaterialCheckResult {
+        self.check_at(loaded, recipe, now_s())
+    }
+
+    pub fn check_at(
+        &self,
+        loaded: &SheetInfo,
+        recipe: &TechnologyKey,
+        timestamp_s: f64,
+    ) -> MaterialCheckResult {
         let mut reasons = Vec::new();
         let mat_ok = normalize_material(&loaded.material) == normalize_material(&recipe.material);
         if !mat_ok {
@@ -390,11 +399,10 @@ impl MaterialGate {
                 recipe.material.trim()
             ));
         }
-        let dt = (loaded.thickness_mm - recipe.thickness_mm).abs();
-        if !dt.is_finite() || dt > self.thickness_tol_mm {
+        if !thickness::same_thickness(loaded.thickness_mm, recipe.thickness_mm, None) {
             reasons.push(format!(
-                "thickness mismatch: loaded {:.3} mm != recipe {:.3} mm (tol {:.3} mm)",
-                loaded.thickness_mm, recipe.thickness_mm, self.thickness_tol_mm
+                "thickness mismatch: loaded {:.3} mm != recipe {:.3} mm",
+                loaded.thickness_mm, recipe.thickness_mm
             ));
         }
 
@@ -402,11 +410,15 @@ impl MaterialGate {
             return MaterialCheckResult::Matched;
         }
 
-        // Check if an audited override already covers this exact sheet & recipe pair.
+        // Check if a non-expired audited override already covers this sheet & recipe pair.
         if let Some(ov) = self.overrides.iter().rev().find(|ov| {
-            ov.loaded == *loaded
+            let age = timestamp_s - ov.timestamp_s;
+            age >= 0.0
+                && age <= self.ttl_s
+                && normalize_material(&ov.loaded.material) == normalize_material(&loaded.material)
+                && thickness::same_thickness(ov.loaded.thickness_mm, loaded.thickness_mm, None)
                 && normalize_material(&ov.recipe_material) == normalize_material(&recipe.material)
-                && (ov.recipe_thickness_mm - recipe.thickness_mm).abs() <= 1e-6
+                && thickness::same_thickness(ov.recipe_thickness_mm, recipe.thickness_mm, None)
         }) {
             return MaterialCheckResult::Overridden(ov.clone());
         }

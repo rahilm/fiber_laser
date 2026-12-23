@@ -287,6 +287,9 @@ impl IntakeStore {
                 return;
             }
         };
+        if raw.is_empty() || std::str::from_utf8(&raw).is_ok_and(|s| s.trim().is_empty()) {
+            return;
+        }
         match serde_json::from_slice::<PendingFile>(&raw) {
             Ok(file) => {
                 for rec in file.pending {
@@ -299,7 +302,17 @@ impl IntakeStore {
                 self.load_error = Some(err.to_string());
                 let mut bad = path.as_os_str().to_os_string();
                 bad.push(".bad");
-                let _ = std::fs::rename(&path, PathBuf::from(bad));
+                let mut dest = PathBuf::from(bad);
+                if dest.exists() {
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis();
+                    let mut alt = path.as_os_str().to_os_string();
+                    alt.push(format!(".bad.{ts}"));
+                    dest = PathBuf::from(alt);
+                }
+                let _ = std::fs::rename(&path, dest);
             }
         }
     }
@@ -350,6 +363,9 @@ impl IntakeStore {
             let Ok(raw) = std::fs::read(&p) else {
                 continue;
             };
+            if raw.is_empty() || std::str::from_utf8(&raw).is_ok_and(|s| s.trim().is_empty()) {
+                continue;
+            }
             let fallback_id = p
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -361,7 +377,17 @@ impl IntakeStore {
             let Some((entry, meta)) = parsed else {
                 let mut bad = p.as_os_str().to_os_string();
                 bad.push(".bad");
-                let _ = std::fs::rename(&p, PathBuf::from(bad));
+                let mut dest = PathBuf::from(bad);
+                if dest.exists() {
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis();
+                    let mut alt = p.as_os_str().to_os_string();
+                    alt.push(format!(".bad.{ts}"));
+                    dest = PathBuf::from(alt);
+                }
+                let _ = std::fs::rename(&p, dest);
                 continue;
             };
             if self.entries.iter().any(|e| e.id == entry.id) {

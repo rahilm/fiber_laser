@@ -65,13 +65,15 @@ pub struct MachineHost {
     generation: AtomicU64,
     plugin_policy: Mutex<Option<PluginPolicy>>,
     active_cursor: Mutex<Option<JobCursor>>,
+    active_run_mode: Mutex<JobRunMode>,
+    last_progress: Mutex<f64>,
     is_sim: AtomicBool,
     jog_active: AtomicBool,
     homing: AtomicBool,
     follower_configured: AtomicBool,
     laser_power_pct: Mutex<f64>,
     gas_type: Mutex<i32>,
-    pending_halt: Mutex<Option<String>>,
+    pending_halt: Mutex<Option<(String, bool)>>,
 }
 
 impl MachineHost {
@@ -146,6 +148,8 @@ impl MachineHost {
             generation: AtomicU64::new(0),
             plugin_policy: Mutex::new(None),
             active_cursor: Mutex::new(None),
+            active_run_mode: Mutex::new(JobRunMode::DryRun),
+            last_progress: Mutex::new(0.0),
             is_sim: AtomicBool::new(is_sim),
             jog_active: AtomicBool::new(false),
             homing: AtomicBool::new(false),
@@ -283,13 +287,22 @@ impl MachineHost {
         ir: &CanonicalJobIr,
         expected_generation: Option<u64>,
     ) -> Result<StreamOutcome, String> {
+        self.run_ir_internal(ir, expected_generation, ir.resume_from.is_some())
+    }
+
+    fn run_ir_internal(
+        &self,
+        ir: &CanonicalJobIr,
+        expected_generation: Option<u64>,
+        is_resume: bool,
+    ) -> Result<StreamOutcome, String> {
         let profile = self.profile();
         let compiler = self.driver.compiler();
         let artifact = compiler
             .compile(ir, &profile)
             .map_err(|e| format!("compile failed: {e}"))?;
 
-        self.run_compiled_artifact(&artifact, ir, expected_generation)
+        self.run_compiled_artifact_internal(&artifact, ir, expected_generation, is_resume)
     }
 
     /// Execute an already-compiled artifact with full fail-closed audit, preflight, and StartGate.
@@ -298,6 +311,21 @@ impl MachineHost {
         artifact: &CompiledArtifact,
         ir: &CanonicalJobIr,
         expected_generation: Option<u64>,
+    ) -> Result<StreamOutcome, String> {
+        self.run_compiled_artifact_internal(
+            artifact,
+            ir,
+            expected_generation,
+            ir.resume_from.is_some(),
+        )
+    }
+
+    fn run_compiled_artifact_internal(
+        &self,
+        artifact: &CompiledArtifact,
+        ir: &CanonicalJobIr,
+        expected_generation: Option<u64>,
+        is_resume: bool,
     ) -> Result<StreamOutcome, String> {
         let profile = self.profile();
         let compiler = self.driver.compiler();
@@ -361,6 +389,8 @@ impl MachineHost {
 
         let aux_health = self.aux_health.lock().clone();
         let safety_state = self.supervisor.fsm().state();
+        let is_paused = matches!(safety_state, SafetyState::Paused { .. });
+        let allow_paused_resume = is_resume && is_paused;
         let current_gen = self.generation.load(Ordering::Acquire);
         let token = {
             let bus = self.aux_bus.lock();
@@ -371,11 +401,12 @@ impl MachineHost {
                 current_generation: current_gen,
                 safety_state: &safety_state,
                 connected: self.session.lock().is_some(),
-                job_busy: self.job_active(),
+                job_busy: self.lifecycle.phase().is_live()
+                    || (!allow_paused_resume && safety_state.is_job_state()),
                 jog_active: self.jog_active.load(Ordering::Acquire),
                 homing: self.homing.load(Ordering::Acquire),
                 has_breakpoint: self.active_cursor.lock().is_some(),
-                resume: ir.resume_from.is_some(),
+                resume: is_resume,
                 job_like: matches!(ir.run_mode, JobRunMode::Cut | JobRunMode::DryRun),
                 emits,
                 armed: self.supervisor.fsm().armed(),
@@ -392,22 +423,39 @@ impl MachineHost {
             .map_err(|e| e.reason)?
         };
 
+        // Operator-approved start/resume clears any latched halt/preempt from prior stop/pause.
+        self.supervisor.clear_halt_latch();
+        if self.generation.load(Ordering::Acquire) == current_gen {
+            *self.pending_halt.lock() = None;
+        }
+
         if !self
             .lifecycle
             .begin_start(ir.run_mode.as_str(), "hal start")
         {
             return Err("another job is already starting or running".to_string());
         }
-        if let Err(err) = self.supervisor.fsm().job_started(emits) {
+        if allow_paused_resume {
+            if emits && !self.supervisor.fsm().armed() {
+                self.lifecycle.end_start(false);
+                return Err(
+                    "start refused: the job fires the laser and the machine is not armed"
+                        .to_string(),
+                );
+            }
+            self.supervisor.fsm().job_resumed();
+        } else if let Err(err) = self.supervisor.fsm().job_started(emits) {
             self.lifecycle.end_start(false);
             return Err(err);
         }
         self.lifecycle.end_start(true);
+        *self.active_run_mode.lock() = ir.run_mode;
+        *self.last_progress.lock() = 0.0;
         let keep_armed = self.supervisor.fsm().take_keep_armed_next();
         self.events.publish(MachineEvent::JobStarted {
             mode: ir.run_mode.as_str().to_string(),
             info: ir.job_id.clone(),
-            resume: ir.resume_from.is_some(),
+            resume: is_resume,
             tracked: true,
         });
 
@@ -431,6 +479,7 @@ impl MachineHost {
             poll_interval_ms: profile.safety_deadlines.poll_interval_ms as u64,
         };
 
+        let mut pending_pause_only: Option<bool> = None;
         let outcome = {
             let mut sguard = self.session.lock();
             let Some(active) = sguard.as_mut() else {
@@ -444,6 +493,10 @@ impl MachineHost {
                     if let Some(cur) = upd.cursor {
                         *self.active_cursor.lock() = Some(cur);
                     }
+                    *self.last_progress.lock() = upd.progress;
+                    let mut st = (**self.state_cache.load()).clone();
+                    st.progress = upd.progress;
+                    self.state_cache.store(Arc::new(st));
                     self.events.publish(MachineEvent::JobProgress {
                         mode: ir.run_mode.as_str().to_string(),
                         fraction: upd.progress,
@@ -451,30 +504,50 @@ impl MachineHost {
                     });
                 });
             // If a halt was requested while streaming, execute it immediately now.
-            if let Some(pending_reason) = self.pending_halt.lock().take()
-                && let Ok(rep) = active
+            if let Some((pending_reason, pause_only)) = self.pending_halt.lock().take() {
+                pending_pause_only = Some(pause_only);
+                if let Ok(rep) = active
                     .session
-                    .execute_halt(&mut link, &pending_reason, false)
-            {
-                self.supervisor.mark_halt_result(rep);
+                    .execute_halt(&mut link, &pending_reason, pause_only)
+                {
+                    self.supervisor.mark_halt_result(rep);
+                }
             }
             res
         };
 
         match outcome {
             Ok(out) => {
+                let mut finish_reason = match &out {
+                    StreamOutcome::Completed => "completed".to_string(),
+                    StreamOutcome::Paused { .. } => "paused".to_string(),
+                    StreamOutcome::Cancelled { .. } => "cancelled".to_string(),
+                    StreamOutcome::Faulted(f) => f.reason.clone(),
+                };
                 match &out {
                     StreamOutcome::Completed => {
                         guard.reason = "completed".to_string();
                         *self.active_cursor.lock() = None;
+                        *self.last_progress.lock() = 1.0;
                     }
                     StreamOutcome::Paused { cursor } => {
-                        guard.reason = "paused".to_string();
                         *self.active_cursor.lock() = Some(cursor.clone());
+                        guard.active = false;
+                        self.lifecycle.worker_ended("paused");
+                        self.supervisor.fsm().job_paused(true);
                     }
                     StreamOutcome::Cancelled { cursor } => {
-                        guard.reason = "cancelled".to_string();
-                        *self.active_cursor.lock() = cursor.clone();
+                        if pending_pause_only == Some(true) {
+                            *self.active_cursor.lock() = cursor.clone();
+                            guard.active = false;
+                            self.lifecycle.worker_ended("paused");
+                            self.supervisor.fsm().job_paused(cursor.is_some());
+                            finish_reason = "paused".to_string();
+                        } else {
+                            guard.reason = "cancelled".to_string();
+                            *self.active_cursor.lock() = None;
+                            *self.last_progress.lock() = 0.0;
+                        }
                     }
                     StreamOutcome::Faulted(f) => {
                         guard.reason = format!("faulted: {}", f.reason);
@@ -486,13 +559,8 @@ impl MachineHost {
                 self.events.publish(MachineEvent::JobFinished {
                     mode: ir.run_mode.as_str().to_string(),
                     ok: matches!(out, StreamOutcome::Completed),
-                    reason: match &out {
-                        StreamOutcome::Completed => "completed".to_string(),
-                        StreamOutcome::Paused { .. } => "paused".to_string(),
-                        StreamOutcome::Cancelled { .. } => "cancelled".to_string(),
-                        StreamOutcome::Faulted(f) => f.reason.clone(),
-                    },
-                    resume: ir.resume_from.is_some(),
+                    reason: finish_reason,
+                    resume: is_resume,
                     tracked: true,
                     duration_s: artifact.metadata().estimated_duration_s,
                 });
@@ -540,11 +608,22 @@ impl MachineHost {
             }
         } else {
             // Worker currently holds session lock; PreemptSignal is already triggered.
-            *self.pending_halt.lock() = Some(reason.to_string());
+            // Hard stop (pause_only == false) always wins over a pending pause (true).
+            let mut ph = self.pending_halt.lock();
+            let overwrite = match &*ph {
+                None => true,
+                Some((_, existing_pause)) => !pause_only || *existing_pause,
+            };
+            if overwrite {
+                *ph = Some((reason.to_string(), pause_only));
+            }
             None
         };
 
         if !pause_only {
+            *self.active_cursor.lock() = None;
+            *self.last_progress.lock() = 0.0;
+            self.supervisor.fsm().job_ended(reason, true);
             self.supervisor.fsm().disarm(reason);
         }
         self.refresh_state_cache();
@@ -584,7 +663,11 @@ impl MachineHost {
                 st.outputs.insert(k, v);
             }
             st.alarms = tel.alarms;
-            st.progress = tel.progress;
+            st.progress = if tel.progress > 0.0 {
+                tel.progress
+            } else {
+                *self.last_progress.lock()
+            };
             st.link_ok = tel.link_ok;
         }
         self.state_cache.store(Arc::new(st));
@@ -898,6 +981,9 @@ impl MachineApi for MachineHost {
     }
 
     fn home(&self, axes: &str) {
+        if self.job_active() {
+            return;
+        }
         let mut guard = self.session.lock();
         if let Some(active) = guard.as_mut() {
             self.homing.store(true, Ordering::Release);
@@ -1107,26 +1193,37 @@ impl MachineApi for MachineHost {
         self.supervisor
             .fsm()
             .job_paused(self.active_cursor.lock().is_some());
+        self.refresh_state_cache();
     }
 
     fn resume(&self, mode: &str, document: Option<&Document>) {
-        let cursor = self.active_cursor.lock().clone();
+        let cursor = self.active_cursor.lock().take();
+        let prev_mode = *self.active_run_mode.lock();
+        let run_mode = if mode == "dry_run" || prev_mode == JobRunMode::DryRun {
+            JobRunMode::DryRun
+        } else if mode == "frame" || prev_mode == JobRunMode::Frame {
+            JobRunMode::Frame
+        } else {
+            JobRunMode::Cut
+        };
         let ir = CanonicalJobIr {
             job_id: mode.to_string(),
-            run_mode: if mode == "dry_run" {
-                JobRunMode::DryRun
-            } else {
-                JobRunMode::Cut
-            },
+            run_mode,
             document: document.cloned(),
-            resume_from: cursor,
+            resume_from: cursor.clone(),
             start_mm: {
                 let (x, y) = self.head_position(false);
                 [x, y, 0.0]
             },
             ..CanonicalJobIr::default()
         };
-        let _ = self.run_ir(&ir, None);
+        if self.run_ir_internal(&ir, None, true).is_err()
+            && let Some(c) = cursor
+            && self.active_cursor.lock().is_none()
+            && !self.job_active()
+        {
+            *self.active_cursor.lock() = Some(c);
+        }
     }
 
     fn stop(&self, _wait: bool) {

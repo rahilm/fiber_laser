@@ -314,9 +314,18 @@ fn shapes_state(
         (bb.min.y, bb.max.y)
     };
 
+    const MAX_SLAT_ITERS: i64 = 10_000;
     for off in bed.offsets() {
-        let k0 = ((lo - off - bed.width) / pitch).floor() as i64;
-        let k1 = ((hi - off + bed.width) / pitch).ceil() as i64;
+        let f0 = ((lo - off - bed.width) / pitch).floor();
+        let f1 = ((hi - off + bed.width) / pitch).ceil();
+        if !f0.is_finite() || !f1.is_finite() || f1 < f0 {
+            continue;
+        }
+        let k0 = f0.clamp(-1e12, 1e12) as i64;
+        let k1 = f1.clamp(-1e12, 1e12) as i64;
+        if k1.saturating_sub(k0) > MAX_SLAT_ITERS {
+            continue;
+        }
         let mut support_pts = Vec::new();
         for k in k0..=k1 {
             let c = off + (k as f64) * pitch;
@@ -446,8 +455,20 @@ pub fn assess_tipping(contour: &Contour, bed: &SlatBed) -> TippingRisk {
     let pitch = bed.pitch_mm.max(1.0);
     let half_w = bed.thickness_mm.max(0.1) / 2.0;
 
-    let k0 = ((bb.min.x - bed.offset_mm - bed.thickness_mm) / pitch).floor() as i64;
-    let k1 = ((bb.max.x - bed.offset_mm + bed.thickness_mm) / pitch).ceil() as i64;
+    const MAX_SLAT_ITERS: i64 = 10_000;
+    let f0 = ((bb.min.x - bed.offset_mm - bed.thickness_mm) / pitch).floor();
+    let f1 = ((bb.max.x - bed.offset_mm + bed.thickness_mm) / pitch).ceil();
+    let (k0, k1) = if f0.is_finite() && f1.is_finite() && f1 >= f0 {
+        let lo = f0.clamp(-1e12, 1e12) as i64;
+        let hi = f1.clamp(-1e12, 1e12) as i64;
+        if hi.saturating_sub(lo) <= MAX_SLAT_ITERS {
+            (lo, hi)
+        } else {
+            (0, -1)
+        }
+    } else {
+        (0, -1)
+    };
 
     let subj: Vec<[f64; 2]> = rot_pts.iter().map(|p| [p.x, p.y]).collect();
     let mut contacts = 0usize;

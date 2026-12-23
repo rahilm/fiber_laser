@@ -16,6 +16,8 @@ use thiserror::Error;
 
 /// Total expected catalog descriptor count (`ui_services_catalog.json`).
 pub const EXPECTED_CATALOG_COUNT: usize = 1_219;
+pub const DEFAULT_API_PORT: u16 = 8766;
+pub const DEFAULT_MONITOR_PORT: u16 = 8765;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -117,6 +119,58 @@ pub struct UsersConfig {
     pub service_pin_hash: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WebApiSettingsConfig {
+    pub enabled: bool,
+    pub bind_host: String,
+    pub port: u16,
+    pub monitor_port: u16,
+    pub require_token: bool,
+}
+
+impl Default for WebApiSettingsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind_host: "127.0.0.1".to_string(),
+            port: DEFAULT_API_PORT,
+            monitor_port: DEFAULT_MONITOR_PORT,
+            require_token: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotifySettingsConfig {
+    pub enabled: bool,
+    pub webhook_url: String,
+    pub smtp_host: String,
+    pub smtp_port: u16,
+    pub smtp_user: String,
+    pub smtp_from: String,
+    pub smtp_to: String,
+    pub on_job_done: bool,
+    pub on_fault: bool,
+}
+
+impl Default for NotifySettingsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            webhook_url: String::new(),
+            smtp_host: String::new(),
+            smtp_port: 587,
+            smtp_user: String::new(),
+            smtp_from: String::new(),
+            smtp_to: String::new(),
+            on_job_done: true,
+            on_fault: true,
+        }
+    }
+}
+
 /// Typed application settings stored in `<data_dir>/config.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
@@ -132,20 +186,30 @@ pub struct AppSettings {
     pub cost: CostRates,
     #[serde(default)]
     pub users: UsersConfig,
+    #[serde(default)]
+    pub api: WebApiSettingsConfig,
+    #[serde(default)]
+    pub notify: NotifySettingsConfig,
 }
 
 impl AppSettings {
     pub fn load_from_data_dir(data_dir: &Path) -> Result<(Self, PathBuf), ConfigError> {
         let toml_path = data_dir.join("config.toml");
-        if toml_path.exists() {
+        if toml_path.exists() && !toml_path.is_dir() {
             let text = std::fs::read_to_string(&toml_path)?;
+            if text.trim().is_empty() {
+                return Ok((Self::default(), toml_path));
+            }
             let parsed: Self =
                 toml::from_str(&text).map_err(|e| ConfigError::Toml(e.to_string()))?;
             return Ok((parsed, toml_path));
         }
         let json_path = data_dir.join("config.json");
-        if json_path.exists() {
+        if json_path.exists() && !json_path.is_dir() {
             let bytes = std::fs::read(&json_path)?;
+            if bytes.is_empty() || std::str::from_utf8(&bytes).is_ok_and(|s| s.trim().is_empty()) {
+                return Ok((Self::default(), json_path));
+            }
             let parsed: Self = serde_json::from_slice(&bytes)?;
             return Ok((parsed, json_path));
         }
@@ -561,6 +625,9 @@ impl ConfigService {
 
     pub fn load_json(&mut self, path: &Path) -> Result<(), ConfigError> {
         let bytes = std::fs::read(path)?;
+        if bytes.is_empty() || std::str::from_utf8(&bytes).is_ok_and(|s| s.trim().is_empty()) {
+            return Ok(());
+        }
         let map: IndexMap<String, Value> = serde_json::from_slice(&bytes)?;
         for (k, v) in map {
             if let Some(desc) = self.descriptors.get(&k)

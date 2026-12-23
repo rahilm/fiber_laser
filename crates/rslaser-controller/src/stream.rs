@@ -329,8 +329,10 @@ impl JobStreamer {
             total_ms / 1000.0
         };
         let limit = timeout_s.unwrap_or_else(|| (4.0 * dur_s + 30.0).max(60.0));
-        let deadline = self.clock.monotonic() + limit;
         let t0 = self.clock.monotonic();
+        let mut deadline = t0 + limit;
+        let mut last_loop_t = t0;
+        let mut prev_hold = false;
 
         let mut i = 0usize;
         let mut sent_bytes = 0usize;
@@ -350,10 +352,16 @@ impl JobStreamer {
         };
 
         loop {
+            let now = self.clock.monotonic();
+            let dt = (now - last_loop_t).max(0.0);
+            last_loop_t = now;
+            if prev_hold {
+                deadline += dt;
+            }
             if cancel.load(Ordering::SeqCst) {
                 break;
             }
-            if self.clock.monotonic() > deadline {
+            if now > deadline {
                 let _ = self.safe_laser_off();
                 return Err(StreamFault::new("timeout", "job timeout", self.exec_index));
             }
@@ -391,6 +399,7 @@ impl JobStreamer {
             };
             let bms = (sent_ms - done_t).max(0.0);
             let h = hold.load(Ordering::SeqCst);
+            prev_hold = h;
             if started && i < prep.frames.len() {
                 if self.buf.min_buffer_ms.is_none_or(|m| bms < m) {
                     self.buf.min_buffer_ms = Some(bms);
@@ -440,6 +449,8 @@ impl JobStreamer {
             let mut sent = 0usize;
             while i < prep.frames.len()
                 && sent < self.frames_per_fill
+                && !h
+                && !hold.load(Ordering::SeqCst)
                 && !cancel.load(Ordering::SeqCst)
             {
                 let fr = &prep.frames[i];
@@ -530,7 +541,9 @@ impl JobStreamer {
                 self.clock.sleep(poll_s);
             }
         }
-        if !cancel.load(Ordering::SeqCst) {
+        if cancel.load(Ordering::SeqCst) {
+            let _ = self.safe_laser_off();
+        } else {
             self.executed = 1.0;
             self.exec_index = (job.wire.len() as i64) - 1;
             if let Some(p) = progress {
@@ -968,114 +981,115 @@ impl ProcessStreamer {
             .and_then(|()| stdin.flush())
             .map_err(|e| StreamFault::new("child_died", e.to_string(), -1))?;
 
-        let hb_stop = Arc::new(AtomicBool::new(false));
-        let hb_stop_t = Arc::clone(&hb_stop);
-        let cancel_ptr = cancel.load(Ordering::SeqCst);
-        let _ = cancel_ptr;
-        let hb_thread = {
-            let cancel_flag = Arc::new(AtomicBool::new(cancel.load(Ordering::SeqCst)));
-            let hold_flag = Arc::new(AtomicBool::new(hold.load(Ordering::SeqCst)));
-            let mut seq = 0u64;
-            std::thread::Builder::new()
-                .name("stream-parent-hb".into())
-                .spawn(move || {
-                    while !hb_stop_t.load(Ordering::SeqCst) {
-                        seq += 1;
-                        let cmd = ParentCommand::Heartbeat {
-                            seq,
-                            hold: hold_flag.load(Ordering::SeqCst),
-                            cancel: cancel_flag.load(Ordering::SeqCst),
-                        };
-                        if let Ok(s) = serde_json::to_string(&cmd)
-                            && (writeln!(stdin, "{s}").is_err() || stdin.flush().is_err())
-                        {
-                            break;
+        let hb_stop = AtomicBool::new(false);
+        let result = std::thread::scope(|scope| {
+            let hb_stop_ref = &hb_stop;
+            let hb_thread = {
+                let mut seq = 0u64;
+                std::thread::Builder::new()
+                    .name("stream-parent-hb".into())
+                    .spawn_scoped(scope, move || {
+                        while !hb_stop_ref.load(Ordering::SeqCst) {
+                            seq += 1;
+                            let cmd = ParentCommand::Heartbeat {
+                                seq,
+                                hold: hold.load(Ordering::SeqCst),
+                                cancel: cancel.load(Ordering::SeqCst),
+                            };
+                            if let Ok(s) = serde_json::to_string(&cmd)
+                                && (writeln!(stdin, "{s}").is_err() || stdin.flush().is_err())
+                            {
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(50));
                         }
-                        std::thread::sleep(std::time::Duration::from_millis(50));
-                    }
-                })
-                .ok()
-        };
+                    })
+                    .ok()
+            };
 
-        let mut reader = BufReader::new(stdout);
-        let mut buf_line = String::new();
-        let result = loop {
-            buf_line.clear();
-            match reader.read_line(&mut buf_line) {
-                Ok(0) | Err(_) => {
-                    break Err(StreamFault::new(
-                        "child_died",
-                        "streaming child exited unexpectedly",
-                        self.exec_index,
-                    ));
-                }
-                Ok(_) => {
-                    let Ok(ev) = serde_json::from_str::<ChildEvent>(&buf_line) else {
-                        continue;
-                    };
-                    if let Some(cb) = &self.on_alive {
-                        cb();
+            let mut reader = BufReader::new(stdout);
+            let mut buf_line = String::new();
+            let res = loop {
+                buf_line.clear();
+                match reader.read_line(&mut buf_line) {
+                    Ok(0) | Err(_) => {
+                        break Err(StreamFault::new(
+                            "child_died",
+                            "streaming child exited unexpectedly",
+                            self.exec_index,
+                        ));
                     }
-                    match ev {
-                        ChildEvent::Hello { ok, error, .. } => {
-                            if !ok {
-                                break Err(StreamFault::new("protocol", error, -1));
+                    Ok(_) => {
+                        let Ok(ev) = serde_json::from_str::<ChildEvent>(&buf_line) else {
+                            continue;
+                        };
+                        if let Some(cb) = &self.on_alive {
+                            cb();
+                        }
+                        match ev {
+                            ChildEvent::Hello { ok, error, .. } => {
+                                if !ok {
+                                    break Err(StreamFault::new("protocol", error, -1));
+                                }
                             }
-                        }
-                        ChildEvent::Progress { frac, idx } => {
-                            self.executed = frac;
-                            self.exec_index = idx;
-                            if let Some(p) = progress {
-                                p(frac, idx.max(0) as usize);
+                            ChildEvent::Progress { frac, idx } => {
+                                self.executed = frac;
+                                self.exec_index = idx;
+                                if let Some(p) = progress {
+                                    p(frac, idx.max(0) as usize);
+                                }
                             }
-                        }
-                        ChildEvent::Fault { kind, why } => {
-                            if let Some(cb) = &self.on_fault {
-                                cb(&kind, &why);
+                            ChildEvent::Fault { kind, why } => {
+                                if let Some(cb) = &self.on_fault {
+                                    cb(&kind, &why);
+                                }
                             }
-                        }
-                        ChildEvent::Done {
-                            stats,
-                            buf,
-                            exec_index,
-                            ..
-                        } => {
-                            self.stats = stats.clone();
-                            self.buf = buf;
-                            self.exec_index = exec_index;
-                            self.executed = 1.0;
-                            break Ok(stats);
-                        }
-                        ChildEvent::Error {
-                            kind,
-                            message,
-                            exec_index,
-                            ..
-                        } => {
-                            break Err(StreamFault::new(kind, message, exec_index));
-                        }
-                        ChildEvent::Status { ro, axes } => {
-                            if let Some(cb) = &self.on_status {
-                                let axes_st = axes
-                                    .into_iter()
-                                    .map(|raw| rslaser_supervisor::AxisStatus { raw })
-                                    .collect();
-                                cb(&McStatus {
-                                    ro,
-                                    axes: axes_st,
-                                    pulses_per_mm: self.position_ppm,
-                                });
+                            ChildEvent::Done {
+                                stats,
+                                buf,
+                                exec_index,
+                                cancelled,
+                            } => {
+                                self.stats = stats.clone();
+                                self.buf = buf;
+                                self.exec_index = exec_index;
+                                if !cancelled {
+                                    self.executed = 1.0;
+                                }
+                                break Ok(stats);
                             }
+                            ChildEvent::Error {
+                                kind,
+                                message,
+                                exec_index,
+                                ..
+                            } => {
+                                break Err(StreamFault::new(kind, message, exec_index));
+                            }
+                            ChildEvent::Status { ro, axes } => {
+                                if let Some(cb) = &self.on_status {
+                                    let axes_st = axes
+                                        .into_iter()
+                                        .map(|raw| rslaser_supervisor::AxisStatus { raw })
+                                        .collect();
+                                    cb(&McStatus {
+                                        ro,
+                                        axes: axes_st,
+                                        pulses_per_mm: self.position_ppm,
+                                    });
+                                }
+                            }
+                            ChildEvent::Halted { .. } => {}
                         }
-                        ChildEvent::Halted { .. } => {}
                     }
                 }
+            };
+            hb_stop.store(true, Ordering::SeqCst);
+            if let Some(h) = hb_thread {
+                let _ = h.join();
             }
-        };
-        hb_stop.store(true, Ordering::SeqCst);
-        if let Some(h) = hb_thread {
-            let _ = h.join();
-        }
+            res
+        });
         let _ = child.wait();
         result
     }

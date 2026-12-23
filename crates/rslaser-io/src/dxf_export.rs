@@ -29,12 +29,16 @@ pub fn export_dxf(doc: &Document, r2000: bool) -> String {
     // ENTITIES
     out.push_str("0\nSECTION\n2\nENTITIES\n");
     for part in &doc.parts {
-        let layer_idx = part.craft.layer;
-        let layer = layer_idx.to_string();
         for c in &part.contours {
             if c.segments.is_empty() {
                 continue;
             }
+            let layer_idx = c
+                .layer
+                .or_else(|| c.craft.as_ref().map(|cr| cr.layer))
+                .or(part.layer)
+                .unwrap_or(part.craft.layer);
+            let layer = layer_idx.to_string();
             if c.segments.len() == 1 {
                 match c.segments[0] {
                     Segment::Line(l) => {
@@ -101,11 +105,23 @@ pub fn export_dxf(doc: &Document, r2000: bool) -> String {
             // Multi-segment contour -> LWPOLYLINE (R2000) or POLYLINE/VERTEX/SEQEND (R12)
             let mut verts = Vec::with_capacity(c.segments.len() + 1);
             for s in &c.segments {
-                let b = match s {
-                    Segment::Line(_) => 0.0,
-                    Segment::Arc(a) => a.bulge(),
-                };
-                verts.push((s.start(), b));
+                match s {
+                    Segment::Line(l) => verts.push((l.start, 0.0)),
+                    Segment::Arc(a)
+                        if a.start.dist_to(a.end) < 1e-9
+                            || a.sweep().abs() >= 2.0 * std::f64::consts::PI - 1e-6
+                            || !a.bulge().is_finite() =>
+                    {
+                        let half_bulge = if a.ccw { 1.0 } else { -1.0 };
+                        let mid = rslaser_model::Point::new(
+                            2.0 * a.center.x - a.start.x,
+                            2.0 * a.center.y - a.start.y,
+                        );
+                        verts.push((a.start, half_bulge));
+                        verts.push((mid, half_bulge));
+                    }
+                    Segment::Arc(a) => verts.push((a.start, a.bulge())),
+                }
             }
             if !c.closed {
                 verts.push((c.segments.last().unwrap().end(), 0.0));

@@ -143,6 +143,9 @@ pub fn remnant_separation_lines(
     min_remnant_width: f64,
     kerf_mm: f64,
 ) -> Vec<Line> {
+    if layout.placements.is_empty() {
+        return Vec::new();
+    }
     let tol = 0.05;
     let (sheet_full, _) = sheet_io_shapes(sheet, 0.0, tol);
     let Some([x0, y0, x1, y1]) = shapes_bbox(&sheet_full) else {

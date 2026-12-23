@@ -557,7 +557,13 @@ def run_audits(packaged_bins: list[Path], prestrip_bins: list[Path]) -> dict[str
     zc_data = json.loads(zc.stdout)
 
     fma_targets = [str(p) for p in prestrip_bins if p.name.startswith(("rslaser-cli", "rslaser")) and "cardsim" not in p.name]
-    fma_cmd = [sys.executable, str(PACKAGING / "check_no_fma.py"), "--json", *fma_targets]
+    fma_cmd = [
+        sys.executable,
+        str(PACKAGING / "check_no_fma.py"),
+        "--json",
+        "--require-symbols",
+        *fma_targets,
+    ]
     fm = subprocess.run(fma_cmd, capture_output=True, text=True)
     if fm.returncode != 0:
         sys.stderr.write(fm.stdout + fm.stderr)

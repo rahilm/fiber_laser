@@ -1120,6 +1120,7 @@ fn p0_safety_dry_run_on_armed_runbar_never_fires_laser() {
     let mut harness = build_harness(
         AppConfig {
             theme: AppTheme::Dark,
+            demo_mode: true,
             simulator_mode: true,
             ..AppConfig::default()
         },
@@ -1154,6 +1155,7 @@ fn p0_safety_dry_run_in_run_workspace_never_fires_laser_and_uses_run_id() {
     let mut harness = build_harness(
         AppConfig {
             theme: AppTheme::Dark,
+            demo_mode: true,
             simulator_mode: true,
             ..AppConfig::default()
         },

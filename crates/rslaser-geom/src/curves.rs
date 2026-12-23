@@ -277,8 +277,11 @@ pub fn polyline_segments(pts: &[Point], closed: bool) -> Vec<Segment> {
 /// De Boor evaluation of a non-rational B-spline of degree `knots.len() - ctrl.len() - 1`.
 pub fn bspline_point(ctrl: &[Point], knots: &[f64], u: f64) -> Point {
     let n = ctrl.len();
+    if n == 0 {
+        return Point::origin();
+    }
     let p_signed = knots.len() as isize - n as isize - 1;
-    if p_signed < 1 {
+    if p_signed < 1 || (p_signed as usize) >= n {
         return ctrl[0];
     }
     let p = p_signed as usize;
@@ -307,7 +310,7 @@ pub fn bspline_point(ctrl: &[Point], knots: &[f64], u: f64) -> Point {
 fn spans(ctrl: &[Point], knots: &[f64]) -> Vec<(f64, f64)> {
     let n = ctrl.len();
     let p_signed = knots.len() as isize - n as isize - 1;
-    if n == 0 || p_signed < 1 {
+    if n == 0 || p_signed < 1 || (p_signed as usize) >= n {
         return Vec::new();
     }
     let p = p_signed as usize;
@@ -322,15 +325,22 @@ fn spans(ctrl: &[Point], knots: &[f64]) -> Vec<(f64, f64)> {
 
 fn bs_end(ctrl: &[Point], knots: &[f64], u: f64) -> Point {
     let n = ctrl.len();
-    let last = *knots.last().unwrap();
-    if knots[n..].iter().all(|&k| (k - last).abs() < 1e-12) {
+    if n == 0 {
+        return Point::origin();
+    }
+    let Some(&last) = knots.last() else {
+        return ctrl[n - 1];
+    };
+    if n < knots.len() && knots[n..].iter().all(|&k| (k - last).abs() < 1e-12) {
         return ctrl[n - 1];
     }
     bspline_point(ctrl, knots, u - 1e-12 * 1.0_f64.max(u.abs()))
 }
 
 fn bs_eval(ctrl: &[Point], knots: &[f64], u: f64) -> Point {
-    let last = *knots.last().unwrap();
+    let Some(&last) = knots.last() else {
+        return ctrl.first().copied().unwrap_or_default();
+    };
     if u >= last - 1e-15 {
         bs_end(ctrl, knots, last)
     } else {
@@ -339,9 +349,14 @@ fn bs_eval(ctrl: &[Point], knots: &[f64], u: f64) -> Point {
 }
 
 fn bs_tangent(ctrl: &[Point], knots: &[f64], u: f64) -> f64 {
-    let p = knots.len() - ctrl.len() - 1;
+    let n = ctrl.len();
+    let p_signed = knots.len() as isize - n as isize - 1;
+    if n == 0 || p_signed < 1 || (p_signed as usize) >= n {
+        return 0.0;
+    }
+    let p = p_signed as usize;
     let lo = knots[p];
-    let hi = knots[ctrl.len()];
+    let hi = knots[n];
     let h = 1e-6 * 1.0_f64.max((hi - lo).abs());
     let a = lo.max(u - h);
     let b = hi.min(u + h);
@@ -471,10 +486,13 @@ pub fn bspline_derivative(ctrl: &[Point], knots: &[f64], u: f64, order: usize) -
         c = q;
         k = k[1..(k.len() - 1)].to_vec();
     }
+    if c.is_empty() {
+        return Point::origin();
+    }
     let p_signed = k.len() as isize - c.len() as isize - 1;
-    if p_signed < 1 {
+    if p_signed < 1 || (p_signed as usize) >= c.len() {
         let mut idx = 0;
-        while idx < c.len() - 1 && u >= k[idx + 1] {
+        while idx < c.len() - 1 && idx + 1 < k.len() && u >= k[idx + 1] {
             idx += 1;
         }
         return c[idx];
@@ -607,6 +625,9 @@ pub fn glyph_endpoints(g: &Glyph) -> (Point, Point) {
             (s, s)
         }
         GlyphData::LwPoly { flag, verts } => {
+            if verts.is_empty() {
+                return (Point::origin(), Point::origin());
+            }
             let start = verts[0].0;
             let end = if *flag != 0 {
                 verts[0].0
@@ -616,11 +637,17 @@ pub fn glyph_endpoints(g: &Glyph) -> (Point, Point) {
             (start, end)
         }
         GlyphData::Spline { ctrl, knots, .. } => {
+            if ctrl.is_empty() || knots.is_empty() {
+                return (Point::origin(), Point::origin());
+            }
             (ctrl[0], bs_end(ctrl, knots, *knots.last().unwrap()))
         }
         GlyphData::Ellipse { .. } => {
             let fwd = Glyph::new(g.data.clone(), 1);
             let segs = glyph_segments(&fwd);
+            if segs.is_empty() {
+                return (Point::origin(), Point::origin());
+            }
             (segs[0].start(), segs.last().unwrap().end())
         }
     }

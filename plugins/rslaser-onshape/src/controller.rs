@@ -4,7 +4,8 @@
 
 use crate::auth::{
     KeyValueConfig, KeyValueSecrets, OnshapeAuthMode, OnshapeCredentials, OnshapeSessionInfo,
-    clear_credentials, current_unix_secs, load_saved_credentials, save_credentials,
+    clear_credentials, current_unix_secs, host_entropy_seed, load_saved_credentials,
+    save_credentials,
 };
 use crate::client::{
     DocFilter, DocumentItem, ElementInfo, HttpTransport, OnshapeClient, OnshapeClientError,
@@ -23,6 +24,7 @@ pub const PLUGIN_ID: &str = "onshape";
 pub const WORKSPACE_ID: &str = "ws_onshape";
 pub const CMD_IMPORT: &str = "plugin.onshape.import";
 pub const CMD_SIGN_OUT: &str = "plugin.onshape.sign_out";
+const MAX_PREVIEW_CACHE_ENTRIES: usize = 16;
 
 /// Abstract document/nesting sink (`host-document` on Wasm, recorder in tests).
 pub trait DocumentHost {
@@ -123,6 +125,7 @@ pub struct OnshapePluginController {
     // Active authenticated session (loaded automatically from host stores)
     creds: Option<OnshapeCredentials>,
     session: Option<OnshapeSessionInfo>,
+    session_rejected: bool,
 
     // One-time login form drafts
     draft_access_key: String,
@@ -162,6 +165,7 @@ impl OnshapePluginController {
         Self {
             creds: None,
             session: None,
+            session_rejected: false,
             draft_access_key: String::new(),
             draft_secret_key: String::new(),
             draft_base_url: crate::auth::DEFAULT_BASE_URL.to_string(),
@@ -196,12 +200,28 @@ impl OnshapePluginController {
         host: &'a HostContext<'a>,
     ) -> Result<OnshapeClient<'a, dyn HttpTransport + 'a>, OnshapeClientError> {
         let now = current_unix_secs(host.config);
+        let seed = host_entropy_seed(host.config);
         OnshapeClient::new(creds, host.http, now, host.allow_localhost)
+            .map(|c| c.with_entropy_seed(seed))
+    }
+
+    fn handle_client_error(&mut self, err: OnshapeClientError) {
+        match err {
+            OnshapeClientError::Auth { status, message } => {
+                self.last_error = Some(format!("Session rejected ({status}): {message}"));
+                self.creds = None;
+                self.session = None;
+                self.session_rejected = true;
+            }
+            other => {
+                self.last_error = Some(other.to_string());
+            }
+        }
     }
 
     /// Ensure saved credentials from `host-secrets` / `host-config` are loaded automatically.
     fn hydrate_saved_session(&mut self, host: &HostContext<'_>) {
-        if self.creds.is_some() {
+        if self.creds.is_some() || self.session_rejected {
             return;
         }
         if let Some((creds, meta)) = load_saved_credentials(host.secrets, host.config) {
@@ -262,9 +282,10 @@ impl OnshapePluginController {
 
     /// Sign out and wipe saved credentials from `host-secrets` and `host-config`.
     pub fn sign_out(&mut self, host: &HostContext<'_>) {
-        let _ = clear_credentials(host.secrets, host.config);
+        let clear_err = clear_credentials(host.secrets, host.config).err();
         self.creds = None;
         self.session = None;
+        self.session_rejected = false;
         self.draft_access_key.clear();
         self.draft_secret_key.clear();
         self.documents.clear();
@@ -273,7 +294,7 @@ impl OnshapePluginController {
         self.active_doc = None;
         self.active_preview = None;
         self.preview_cache.clear();
-        self.last_error = None;
+        self.last_error = clear_err.map(|e| format!("Failed to clear saved credentials: {e}"));
         self.status_note = Some("Signed out of Onshape".to_string());
     }
 
@@ -290,10 +311,13 @@ impl OnshapePluginController {
                 }
             }
             "base_url" => {
-                if let Some(s) = v.as_str()
-                    && !s.trim().is_empty()
-                {
-                    self.draft_base_url = s.trim().to_string();
+                if let Some(s) = v.as_str() {
+                    let trimmed = s.trim();
+                    self.draft_base_url = if trimmed.is_empty() {
+                        crate::auth::DEFAULT_BASE_URL.to_string()
+                    } else {
+                        trimmed.to_string()
+                    };
                 }
             }
             "auth_mode" => {
@@ -488,13 +512,19 @@ impl OnshapePluginController {
         self.last_error = None;
         match table_id {
             "documents_table" => {
-                let doc_name = self
-                    .documents
-                    .iter()
-                    .find(|d| d.id == row_id)
-                    .map(|d| d.name.clone())
-                    .unwrap_or_else(|| row_id.to_string());
-                self.open_document(host, row_id, &doc_name, None, None, None);
+                if let Some(doc) = self.documents.iter().find(|d| d.id == row_id) {
+                    if doc.is_container {
+                        self.last_error = Some(format!(
+                            "'{}' is a folder. Open a document directly or paste its URL above.",
+                            doc.name
+                        ));
+                        return;
+                    }
+                    let doc_name = doc.name.clone();
+                    self.open_document(host, row_id, &doc_name, None, None, None);
+                } else {
+                    self.open_document(host, row_id, row_id, None, None, None);
+                }
             }
             "parts_table" => {
                 self.face_mode = FaceSelectionMode::LargestFace;
@@ -512,12 +542,13 @@ impl OnshapePluginController {
     }
 
     fn handle_sign_in(&mut self, host: &HostContext<'_>) {
+        self.session_rejected = false;
         if self.draft_access_key.is_empty() || self.draft_secret_key.is_empty() {
             self.last_error =
                 Some("Enter both your Onshape Access Key and Secret Key.".to_string());
             return;
         }
-        let creds = OnshapeCredentials::new(&self.draft_access_key, &self.draft_secret_key)
+        let mut creds = OnshapeCredentials::new(&self.draft_access_key, &self.draft_secret_key)
             .with_base_url(&self.draft_base_url)
             .with_auth_mode(self.draft_auth_mode);
         let client = match Self::make_client(creds.clone(), host) {
@@ -527,6 +558,8 @@ impl OnshapePluginController {
                 return;
             }
         };
+        creds.base_url = client.base_url().to_string();
+        self.draft_base_url = creds.base_url.clone();
         let session = match client.verify_session() {
             Ok(s) => s,
             Err(e) => {
@@ -576,14 +609,8 @@ impl OnshapePluginController {
                 self.docs_loaded_once = true;
                 Ok(())
             }
-            Err(OnshapeClientError::Auth { status, message }) => {
-                self.last_error = Some(format!("Session rejected ({status}): {message}"));
-                self.creds = None;
-                self.session = None;
-                Err(())
-            }
             Err(e) => {
-                self.last_error = Some(e.to_string());
+                self.handle_client_error(e);
                 Err(())
             }
         }
@@ -645,14 +672,37 @@ impl OnshapePluginController {
                 return;
             }
         };
-        let detail = client.get_document(doc_id).ok();
+        let mut first_err: Option<OnshapeClientError> = None;
+        let detail = match client.get_document(doc_id) {
+            Ok(d) => Some(d),
+            Err(e) => {
+                first_err = Some(e);
+                None
+            }
+        };
         let name = detail
             .as_ref()
             .map(|d| d.name.clone())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| fallback_name.to_string());
-        let workspaces = client.list_workspaces(doc_id).unwrap_or_default();
-        let versions = client.list_versions(doc_id).unwrap_or_default();
+        let workspaces = match client.list_workspaces(doc_id) {
+            Ok(w) => w,
+            Err(e) => {
+                if first_err.is_none() || matches!(e, OnshapeClientError::Auth { .. }) {
+                    first_err = Some(e);
+                }
+                Vec::new()
+            }
+        };
+        let versions = match client.list_versions(doc_id) {
+            Ok(v) => v,
+            Err(e) => {
+                if first_err.is_none() || matches!(e, OnshapeClientError::Auth { .. }) {
+                    first_err = Some(e);
+                }
+                Vec::new()
+            }
+        };
         let (wvm_type, wvm_id) = explicit_wvm.unwrap_or_else(|| {
             if let Some(dw) = detail
                 .as_ref()
@@ -668,6 +718,16 @@ impl OnshapePluginController {
                 (WvmType::Workspace, String::new())
             }
         });
+        if wvm_id.is_empty() {
+            if let Some(err) = first_err {
+                self.handle_client_error(err);
+            } else {
+                self.last_error = Some(format!(
+                    "Document '{name}' has no accessible workspace or version."
+                ));
+            }
+            return;
+        }
         let (configuration, link_document_id) = cfg_link.unwrap_or_default();
         let mut state = ActiveDocumentState {
             id: doc_id.to_string(),
@@ -736,7 +796,7 @@ impl OnshapePluginController {
                 self.load_element_parts(host, doc);
             }
             Err(e) => {
-                self.last_error = Some(e.to_string());
+                self.handle_client_error(e);
                 doc.elements.clear();
                 doc.parts.clear();
             }
@@ -760,7 +820,7 @@ impl OnshapePluginController {
                 doc.parts = parts;
             }
             Err(e) => {
-                self.last_error = Some(e.to_string());
+                self.handle_client_error(e);
                 doc.parts.clear();
             }
         }
@@ -807,7 +867,7 @@ impl OnshapePluginController {
         let bodies = match client.fetch_part_bodies(&res, &part.part_id) {
             Ok(b) => b,
             Err(e) => {
-                self.last_error = Some(e.to_string());
+                self.handle_client_error(e);
                 return;
             }
         };
@@ -860,6 +920,14 @@ impl OnshapePluginController {
         let mat_map = MaterialMap::new();
         match build_part_preview(res, part, profile, shaded_png, &mat_map, &[]) {
             Ok(preview) => {
+                if !self.preview_cache.contains_key(&cache_key) {
+                    while self.preview_cache.len() >= MAX_PREVIEW_CACHE_ENTRIES {
+                        let Some(oldest) = self.preview_cache.keys().next().cloned() else {
+                            break;
+                        };
+                        self.preview_cache.remove(&oldest);
+                    }
+                }
                 self.preview_cache.insert(cache_key, preview.clone());
                 self.active_preview = Some(preview);
             }
@@ -996,7 +1064,7 @@ impl OnshapePluginController {
         }));
         json!({
             "title": "Connect to Onshape (One-Time Setup)",
-            "subtitle": "Credentials are verified via /api/v6/users/sessioninfo and remembered across sessions",
+            "subtitle": "Credentials are verified via Onshape API and remembered across sessions",
             "status_pill": "Onshape: Signed out",
             "close_modal": close_modal,
             "left_elements": [],

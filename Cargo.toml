@@ -93,7 +93,6 @@ arc-swap = "1.9"
 crossbeam-channel = "0.5"
 rayon = "1.12"
 libm = "0.2.16"
-nalgebra = "0.34"
 realfft = "3.5"
 rustfft = "6.4"
 

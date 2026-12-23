@@ -35,11 +35,13 @@ pub enum OnshapeError {
 }
 
 pub use auth::{
-    CFG_SESSION_KEY, DEFAULT_API_VERSION, DEFAULT_BASE_URL, HOST_NOW_UNIX_SECS_KEY, KeyValueConfig,
-    KeyValueSecrets, OnshapeAuthError, OnshapeAuthMode, OnshapeCredentials, OnshapeSessionInfo,
-    SECRET_ACCESS_KEY, SECRET_SECRET_KEY, StoredSessionMeta, build_auth_headers, clear_credentials,
-    current_unix_secs, format_rfc2822_utc_secs, generate_nonce, load_saved_credentials,
-    normalize_api_version, save_credentials, sign_onshape_hmac,
+    CFG_SESSION_KEY, DEFAULT_API_VERSION, DEFAULT_BASE_URL, HOST_NOW_UNIX_SECS_KEY,
+    HOST_RANDOM_HEX_KEY, KeyValueConfig, KeyValueSecrets, OnshapeAuthError, OnshapeAuthMode,
+    OnshapeCredentials, OnshapeSessionInfo, SECRET_ACCESS_KEY, SECRET_SECRET_KEY,
+    StoredSessionMeta, build_auth_headers, build_auth_headers_with_seed, clear_credentials,
+    current_unix_secs, format_rfc2822_utc_secs, generate_nonce, generate_nonce_seeded,
+    host_entropy_seed, load_saved_credentials, normalize_api_version, save_credentials,
+    sign_onshape_hmac,
 };
 pub use bom::{
     BomGroup, BomLine, BomTable, DEFAULT_PROCESS_PROPS, MachineFilterConfig,

@@ -150,6 +150,12 @@ impl StartGate {
         } else {
             1000.0
         };
+        if st.axes.len() < 2 {
+            return Err(StartGateRefusal::new(
+                act,
+                "incomplete axis telemetry: fewer than 2 axes reported",
+            ));
+        }
         if st.axes[..2]
             .iter()
             .any(|a| (a.velocity() as f64 / ppm).abs() > 1e-3)

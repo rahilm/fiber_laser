@@ -20,13 +20,13 @@ use rslaser_nest::{NestJob, NestOptions, NestPart, NestSheet};
 use rslaser_services::costing::{CostInput, CostRates, estimate_cost};
 use rslaser_services::intake::{IntakeError, IntakeStore};
 use rslaser_services::plugin_manager::PluginManager;
+use rslaser_services::queue::JobQueue;
 use rslaser_services::repair::{FindingKind, RepairOptions, analyze};
 use rslaser_services::wasm_plugins::{load_verifying_key_file, verify_rsplugin_zip};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 pub const EXIT_OK: i32 = 0;
@@ -418,16 +418,28 @@ fn export_doc_dxf(doc: &Document) -> String {
         "  9\n$EXTMIN\n 10\n{x0:.6}\n 20\n{y0:.6}\n 30\n0.0\n  9\n$EXTMAX\n 10\n{x1:.6}\n 20\n{y1:.6}\n 30\n0.0\n"
     );
     out.push_str("  0\nENDSEC\n  0\nSECTION\n  2\nTABLES\n");
+    let mut emitted_layers: BTreeSet<i32> = BTreeSet::new();
+    emitted_layers.insert(0);
+    for part in &doc.parts {
+        for contour in &part.contours {
+            if !contour.segments.is_empty() {
+                emitted_layers.insert(contour.layer.unwrap_or(part.craft.layer).max(0));
+            }
+        }
+    }
     let _ = write!(
         out,
-        "  0\nTABLE\n  2\nLAYER\n  5\n{}\n100\nAcDbSymbolTable\n 70\n     1\n",
-        next_h()
+        "  0\nTABLE\n  2\nLAYER\n  5\n{}\n100\nAcDbSymbolTable\n 70\n{:>6}\n",
+        next_h(),
+        emitted_layers.len()
     );
-    let _ = write!(
-        out,
-        "  0\nLAYER\n  5\n{}\n100\nAcDbSymbolTableRecord\n100\nAcDbLayerTableRecord\n  2\n0\n 70\n     0\n 62\n     7\n  6\nCONTINUOUS\n",
-        next_h()
-    );
+    for layer in &emitted_layers {
+        let _ = write!(
+            out,
+            "  0\nLAYER\n  5\n{}\n100\nAcDbSymbolTableRecord\n100\nAcDbLayerTableRecord\n  2\n{layer}\n 70\n     0\n 62\n     7\n  6\nCONTINUOUS\n",
+            next_h()
+        );
+    }
     out.push_str("  0\nENDTAB\n  0\nENDSEC\n  0\nSECTION\n  2\nENTITIES\n");
 
     for part in &doc.parts {
@@ -602,40 +614,6 @@ fn save_document(doc: &Document, path: &Path) -> Result<(), CliErr> {
     }
 }
 
-fn write_atomic_json(path: &Path, val: &Value) -> Result<(), CliErr> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|e| {
-            CliErr::new(
-                EXIT_OUTPUT,
-                "write_failed",
-                format!("{}: cannot create directory ({e})", parent.display()),
-            )
-        })?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    let data = serde_json::to_vec_pretty(val)
-        .map_err(|e| CliErr::new(EXIT_FAILED, "json_error", e.to_string()))?;
-    let res = (|| -> Result<(), std::io::Error> {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(&data)?;
-        f.sync_all()?;
-        drop(f);
-        std::fs::rename(&tmp, path)?;
-        Ok(())
-    })();
-    if let Err(e) = res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(CliErr::new(
-            EXIT_OUTPUT,
-            "write_failed",
-            format!("{}: cannot write ({e})", path.display()),
-        ));
-    }
-    Ok(())
-}
-
 fn write_frames_jsonl(path: &Path, wire: &[Vec<u32>], dry_run: bool) -> Result<(), CliErr> {
     let mut out = String::with_capacity(wire.len() * 24 + 128);
     let head = json!({
@@ -671,7 +649,12 @@ fn run_compile(
     .map_err(|e| CliErr::new(EXIT_FAILED, "compile_failed", e.to_string()))?;
 
     let frame_count = job.wire.len();
-    let pierces = contours;
+    let pierces: usize = doc
+        .parts
+        .iter()
+        .flat_map(|p| &p.contours)
+        .filter(|c| !c.segments.is_empty())
+        .count();
     let frames_written = if let Some(fp) = frames {
         write_frames_jsonl(fp, &job.wire, dry_run)?;
         Some(fp.display().to_string())
@@ -720,7 +703,13 @@ fn run_estimate(
     units: &str,
 ) -> Result<(i32, Value, String), CliErr> {
     let doc = load_document(file)?;
-    let (parts, contours) = doc_counts(&doc);
+    let (parts, _contours) = doc_counts(&doc);
+    let pierces: usize = doc
+        .parts
+        .iter()
+        .flat_map(|p| &p.contours)
+        .filter(|c| !c.segments.is_empty())
+        .count();
     let items = build_toolpath(&doc, &CamParams::default());
     let sim = simulate(&items, &MotionConfig::default());
     let b = doc.bbox();
@@ -734,7 +723,7 @@ fn run_estimate(
         cut_time_s: sim.cut_time_s,
         cut_length_m: sim.cut_length_mm / 1000.0,
         rapid_length_m: sim.rapid_length_mm / 1000.0,
-        pierces: contours as u32,
+        pierces: pierces as u32,
         sheet_area_m2,
     };
     let card = estimate_cost(&input, &CostRates::default());
@@ -742,7 +731,7 @@ fn run_estimate(
         "file": file.display().to_string(),
         "technology": tech,
         "parts": parts,
-        "pierces": contours,
+        "pierces": pierces,
         "time": {
             "total_s": sim.total_time_s,
             "cut_s": sim.cut_time_s,
@@ -760,7 +749,7 @@ fn run_estimate(
         sim.total_time_s,
         sim.cut_time_s,
         sim.rapid_time_s,
-        contours,
+        pierces,
         fmt_len(sim.cut_length_mm, units),
         card.total,
         card.currency,
@@ -1011,22 +1000,6 @@ fn resolve_intake_dir(opt: Option<&Path>) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(".rslaser-intake"))
 }
 
-fn read_json_array(path: &Path, key: &str) -> Vec<Value> {
-    let Ok(bytes) = std::fs::read(path) else {
-        return Vec::new();
-    };
-    let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
-        return Vec::new();
-    };
-    if let Some(arr) = val.get(key).and_then(Value::as_array) {
-        arr.clone()
-    } else if let Some(arr) = val.as_array() {
-        arr.clone()
-    } else {
-        Vec::new()
-    }
-}
-
 fn run_queue_add(
     file: &Path,
     name: Option<&str>,
@@ -1074,7 +1047,9 @@ fn run_queue_add(
         })
         .unwrap_or_else(|| "job".into());
 
-    let mut store = IntakeStore::new();
+    let dir = resolve_intake_dir(intake_dir);
+    let mut store = IntakeStore::open(&dir)
+        .map_err(|e| CliErr::new(EXIT_OUTPUT, "write_failed", e.to_string()))?;
     let id = store
         .submit(job_name.clone(), "cli", &bytes)
         .map_err(|e| match e {
@@ -1082,27 +1057,19 @@ fn run_queue_add(
             IntakeError::NotFound(_) => CliErr::new(EXIT_INPUT, "not_found", e.to_string()),
             IntakeError::Io(_) => CliErr::new(EXIT_OUTPUT, "write_failed", e.to_string()),
         })?;
-
-    let dir = resolve_intake_dir(intake_dir);
-    let pending_path = dir.join("pending.json");
-    let mut pending = read_json_array(&pending_path, "pending");
-    let entry_json = json!({
-        "id": id,
-        "name": job_name,
-        "source": "cli",
-        "file": file.display().to_string(),
-        "size_bytes": bytes.len(),
-        "status": "pending_approval",
-    });
-    pending.push(entry_json.clone());
-    write_atomic_json(&pending_path, &json!({ "pending": pending }))?;
+    let staged_file = store
+        .entries()
+        .iter()
+        .find(|e| e.id == id)
+        .map(|e| e.file_path.display().to_string())
+        .unwrap_or_else(|| file.display().to_string());
 
     let data = json!({
         "id": id,
         "name": job_name,
         "status": "pending_approval",
         "intake_dir": dir.display().to_string(),
-        "file": file.display().to_string(),
+        "file": staged_file,
     });
     let text = format!("submitted {job_name} (id {id}): pending operator approval");
     Ok((EXIT_OK, data, text))
@@ -1110,8 +1077,20 @@ fn run_queue_add(
 
 fn run_queue_list(intake_dir: Option<&Path>) -> Result<(i32, Value, String), CliErr> {
     let dir = resolve_intake_dir(intake_dir);
-    let pending = read_json_array(&dir.join("pending.json"), "pending");
-    let queue = read_json_array(&dir.join("queue.json"), "entries");
+    let store = IntakeStore::open(&dir)
+        .map_err(|e| CliErr::new(EXIT_INPUT, "unreadable", e.to_string()))?;
+    let queue_store =
+        JobQueue::open(&dir).map_err(|e| CliErr::new(EXIT_INPUT, "unreadable", e.to_string()))?;
+    let pending: Vec<Value> = store
+        .entries()
+        .iter()
+        .filter_map(|e| serde_json::to_value(e).ok())
+        .collect();
+    let queue: Vec<Value> = queue_store
+        .entries()
+        .iter()
+        .filter_map(|e| serde_json::to_value(e).ok())
+        .collect();
     let data = json!({
         "intake_dir": dir.display().to_string(),
         "queue": queue,
@@ -1218,17 +1197,20 @@ fn run_plugin_catalog(
 ) -> Result<(i32, Value, String), CliErr> {
     let dir = resolve_plugin_dir(plugins_dir);
     let mut manager = PluginManager::new(&dir);
-    if let Some(repo_url) = repo {
-        manager
-            .set_repositories(vec![repo_url.to_string()])
-            .map_err(|e| CliErr::new(EXIT_OUTPUT, "write_failed", e.to_string()))?;
-    }
-    let entries = manager
-        .refresh_catalog()
-        .map_err(|e| CliErr::new(EXIT_FAILED, "catalog_failed", e.to_string()))?;
+    let (entries, repos_shown): (Vec<_>, Vec<String>) = if let Some(repo_url) = repo {
+        let list = manager
+            .fetch_catalog_from_url(repo_url)
+            .map_err(|e| CliErr::new(EXIT_FAILED, "catalog_failed", e.to_string()))?;
+        (list, vec![repo_url.to_string()])
+    } else {
+        let list = manager
+            .refresh_catalog()
+            .map_err(|e| CliErr::new(EXIT_FAILED, "catalog_failed", e.to_string()))?;
+        (list, manager.repositories().to_vec())
+    };
     let data = json!({
         "plugins_dir": dir.display().to_string(),
-        "repositories": manager.repositories(),
+        "repositories": repos_shown,
         "catalog": entries,
     });
     let text = if entries.is_empty() {
@@ -1275,12 +1257,24 @@ fn run_plugin_install(
         manager
             .install_from_file(path)
             .map_err(|e| CliErr::new(EXIT_REFUSED, "plugin_invalid", e.to_string()))?
+    } else if let Some(repo_url) = repo {
+        let entries = manager
+            .fetch_catalog_from_url(repo_url)
+            .map_err(|e| CliErr::new(EXIT_FAILED, "catalog_failed", e.to_string()))?;
+        let entry = entries
+            .into_iter()
+            .find(|e| e.id == target)
+            .ok_or_else(|| {
+                CliErr::new(
+                    EXIT_REFUSED,
+                    "plugin_install_failed",
+                    format!("plugin '{target}' not found in catalog '{repo_url}'"),
+                )
+            })?;
+        manager
+            .download_and_install_entry(&entry, None)
+            .map_err(|e| CliErr::new(EXIT_REFUSED, "plugin_install_failed", e.to_string()))?
     } else {
-        if let Some(repo_url) = repo {
-            manager
-                .set_repositories(vec![repo_url.to_string()])
-                .map_err(|e| CliErr::new(EXIT_OUTPUT, "write_failed", e.to_string()))?;
-        }
         manager
             .refresh_catalog()
             .map_err(|e| CliErr::new(EXIT_FAILED, "catalog_failed", e.to_string()))?;

@@ -178,12 +178,39 @@ fn json_type_matches(v: &Value, expected: &str) -> bool {
     }
 }
 
+fn unwrap_tagged_floats(v: &Value) -> Value {
+    match v {
+        Value::Object(map) => {
+            if map.len() == 1
+                && let Some(s) = map.get("$float").and_then(Value::as_str)
+                && let Ok(f) = if s == "-0.0" {
+                    Ok(-0.0_f64)
+                } else {
+                    s.parse::<f64>()
+                }
+                && f.is_finite()
+                && let Some(num) = serde_json::Number::from_f64(f)
+            {
+                return Value::Number(num);
+            }
+            let mut out = Map::with_capacity(map.len());
+            for (k, val) in map {
+                out.insert(k.clone(), unwrap_tagged_floats(val));
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(unwrap_tagged_floats).collect()),
+        _ => v.clone(),
+    }
+}
+
 fn short_val(v: &Value) -> String {
     let s = v.to_string();
-    if s.len() <= 40 {
+    if s.chars().count() <= 40 {
         s
     } else {
-        format!("{}...", &s[..37])
+        let prefix: String = s.chars().take(37).collect();
+        format!("{prefix}...")
     }
 }
 
@@ -409,7 +436,8 @@ fn document_schema() -> Value {
                 "properties": {
                     "kind": { "type": "integer", "minimum": 1 },
                     "data": { "type": "object" },
-                    "dir": { "type": "integer" }
+                    "dir": { "type": "integer" },
+                    "extra": { "type": "object" }
                 }
             },
             "contour": {
@@ -418,6 +446,7 @@ fn document_schema() -> Value {
                 "properties": {
                     "closed": { "type": "boolean" },
                     "segments": { "type": "array", "items": { "$ref": "#/$defs/segment" } },
+                    "layer": { "anyOf": [{ "type": "integer" }, { "type": "null" }] },
                     "craft": { "$ref": "#/$defs/craft" },
                     "glyphs": { "type": "array", "items": { "$ref": "#/$defs/glyph" } },
                     "glyphs_current": { "type": "boolean" },
@@ -442,6 +471,7 @@ fn document_schema() -> Value {
                 "properties": {
                     "name": { "type": "string" },
                     "selected": { "type": "boolean" },
+                    "layer": { "anyOf": [{ "type": "integer" }, { "type": "null" }] },
                     "craft": { "$ref": "#/$defs/craft" },
                     "contours": { "type": "array", "items": { "$ref": "#/$defs/contour" } },
                     "raster": { "$ref": "#/$defs/raster" },
@@ -463,6 +493,7 @@ fn document_schema() -> Value {
                     "gas_pressure": num.clone(),
                     "cut_height": num.clone(),
                     "pierce": { "type": "object" },
+                    "params": { "type": "object" },
                     "extra": { "type": "object" }
                 }
             }
@@ -913,7 +944,7 @@ fn dec_craft(v: &Value) -> Result<Craft, ProjectError> {
     }
     if let Some(ex) = v.get("extra").and_then(Value::as_object) {
         for (k, val) in ex {
-            c.extra.insert(k.clone(), val.clone());
+            c.extra.insert(k.clone(), unwrap_tagged_floats(val));
         }
     }
     Ok(c)
@@ -992,7 +1023,19 @@ fn dec_segment(v: &Value) -> Result<Segment, ProjectError> {
 
 fn enc_glyph(g: &Glyph) -> Value {
     let data = serde_json::to_value(&g.data).unwrap_or_else(|_| json!({}));
-    json!({ "kind": g.kind.code(), "data": data, "dir": g.dir })
+    let mut obj = Map::new();
+    obj.insert("kind".to_string(), json!(g.kind.code()));
+    obj.insert("data".to_string(), data);
+    obj.insert("dir".to_string(), json!(g.dir));
+    if !g.extra.is_empty() {
+        let extra: Map<String, Value> = g
+            .extra
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        obj.insert("extra".to_string(), Value::Object(extra));
+    }
+    Value::Object(obj)
 }
 
 fn dec_glyph(v: &Value) -> Option<Glyph> {
@@ -1000,17 +1043,24 @@ fn dec_glyph(v: &Value) -> Option<Glyph> {
     let kind = GlyphKind::from_i32(kind_code)?;
     let dir = v.get("dir").and_then(Value::as_i64).unwrap_or(1) as i32;
     let data: GlyphData = serde_json::from_value(v.get("data").cloned()?).ok()?;
+    let mut extra = IndexMap::new();
+    if let Some(ex) = v.get("extra").and_then(Value::as_object) {
+        for (k, val) in ex {
+            extra.insert(k.clone(), unwrap_tagged_floats(val));
+        }
+    }
     Some(Glyph {
         kind,
         data,
         dir,
-        extra: IndexMap::new(),
+        extra,
     })
 }
 
 fn enc_document(
     doc: &Document,
     blobs: &mut IndexMap<String, Vec<u8>>,
+    strip_chf: bool,
 ) -> Result<Value, ProjectError> {
     let mut layers = Vec::with_capacity(doc.layers.len());
     for (&k, lp) in &doc.layers {
@@ -1019,12 +1069,17 @@ fn enc_document(
             .iter()
             .map(|(pk, pv)| (pk.clone(), pv.clone()))
             .collect();
+        let params: Map<String, Value> = lp
+            .params
+            .iter()
+            .map(|(pk, pv)| (pk.clone(), enc_f64(*pv)))
+            .collect();
         let extra: Map<String, Value> = lp
             .extra
             .iter()
             .map(|(ek, ev)| (ek.clone(), ev.clone()))
             .collect();
-        layers.push(json!({
+        let mut lo = json!({
             "index": lp.index,
             "color": lp.color,
             "speed": enc_f64(lp.speed),
@@ -1037,7 +1092,13 @@ fn enc_document(
             "pierce": pierce,
             "extra": extra,
             "key": k,
-        }));
+        });
+        if !params.is_empty()
+            && let Some(obj) = lo.as_object_mut()
+        {
+            obj.insert("params".to_string(), Value::Object(params));
+        }
+        layers.push(lo);
     }
 
     let mut put_blob = |bytes: Vec<u8>, ext: &str| -> String {
@@ -1056,6 +1117,9 @@ fn enc_document(
                 "segments".to_string(),
                 Value::Array(c.segments.iter().map(enc_segment).collect()),
             );
+            if let Some(layer) = c.layer {
+                co.insert("layer".to_string(), json!(layer));
+            }
             if let Some(cr) = &c.craft {
                 co.insert("craft".to_string(), enc_craft(cr));
             }
@@ -1072,7 +1136,7 @@ fn enc_document(
             let ex: Map<String, Value> = c
                 .extra
                 .iter()
-                .filter(|(k, _)| !CHF_CONTOUR_KEYS.contains(&k.as_str()))
+                .filter(|(k, _)| !strip_chf || !CHF_CONTOUR_KEYS.contains(&k.as_str()))
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
             if !ex.is_empty() {
@@ -1084,9 +1148,12 @@ fn enc_document(
         let mut po = Map::new();
         po.insert("name".to_string(), Value::String(p.name.clone()));
         po.insert("selected".to_string(), Value::Bool(p.selected));
+        if let Some(layer) = p.layer {
+            po.insert("layer".to_string(), json!(layer));
+        }
         po.insert("craft".to_string(), enc_craft(&p.craft));
         po.insert("contours".to_string(), Value::Array(contours));
-        if p.extra.contains_key("chf") {
+        if strip_chf && p.extra.contains_key("chf") {
             po.insert("chf_graph".to_string(), json!(i));
         }
         if let Some(r) = &p.raster {
@@ -1124,7 +1191,7 @@ fn enc_document(
         let ex: Map<String, Value> = p
             .extra
             .iter()
-            .filter(|(k, _)| !CHF_PART_KEYS.contains(&k.as_str()))
+            .filter(|(k, _)| !strip_chf || !CHF_PART_KEYS.contains(&k.as_str()))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         if !ex.is_empty() {
@@ -1136,7 +1203,7 @@ fn enc_document(
     let doc_extra: Map<String, Value> = doc
         .extra
         .iter()
-        .filter(|(k, _)| !CHF_DOC_KEYS.contains(&k.as_str()))
+        .filter(|(k, _)| !strip_chf || !CHF_DOC_KEYS.contains(&k.as_str()))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
 
@@ -1188,12 +1255,17 @@ fn dec_document(
             }
             if let Some(pobj) = ld.get("pierce").and_then(Value::as_object) {
                 for (pk, pv) in pobj {
-                    lp.pierce.insert(pk.clone(), pv.clone());
+                    lp.pierce.insert(pk.clone(), unwrap_tagged_floats(pv));
+                }
+            }
+            if let Some(pobj) = ld.get("params").and_then(Value::as_object) {
+                for (pk, pv) in pobj {
+                    lp.params.insert(pk.clone(), dec_f64(pv)?);
                 }
             }
             if let Some(eobj) = ld.get("extra").and_then(Value::as_object) {
                 for (ek, ev) in eobj {
-                    lp.extra.insert(ek.clone(), ev.clone());
+                    lp.extra.insert(ek.clone(), unwrap_tagged_floats(ev));
                 }
             }
             layers.insert(key, lp);
@@ -1225,6 +1297,7 @@ fn dec_document(
                         }
                     }
                     let mut c = Contour::new(segs, closed);
+                    c.layer = cd.get("layer").and_then(Value::as_i64).map(|x| x as i32);
                     if let Some(cr) = cd.get("craft")
                         && !cr.is_null()
                     {
@@ -1244,7 +1317,7 @@ fn dec_document(
                     }
                     if let Some(ex) = cd.get("extra").and_then(Value::as_object) {
                         for (k, v) in ex {
-                            c.extra.insert(k.clone(), v.clone());
+                            c.extra.insert(k.clone(), unwrap_tagged_floats(v));
                         }
                     }
                     contours.push(c);
@@ -1252,9 +1325,10 @@ fn dec_document(
             }
             let mut p = Part::new(name, contours, craft);
             p.selected = selected;
+            p.layer = pd.get("layer").and_then(Value::as_i64).map(|x| x as i32);
             if let Some(ex) = pd.get("extra").and_then(Value::as_object) {
                 for (k, v) in ex {
-                    p.extra.insert(k.clone(), v.clone());
+                    p.extra.insert(k.clone(), unwrap_tagged_floats(v));
                 }
             }
             if let Some(rd) = pd.get("raster").and_then(Value::as_object) {
@@ -1284,7 +1358,7 @@ fn dec_document(
                 }
                 if let Some(pobj) = rd.get("params").and_then(Value::as_object) {
                     for (k, v) in pobj {
-                        re.params.insert(k.clone(), v.clone());
+                        re.params.insert(k.clone(), unwrap_tagged_floats(v));
                     }
                 }
                 if let Some(farr) = rd.get("frame").and_then(Value::as_array)
@@ -1307,7 +1381,7 @@ fn dec_document(
     doc.version = ddoc.get("version").and_then(Value::as_i64).unwrap_or(9) as i32;
     if let Some(ex) = ddoc.get("extra").and_then(Value::as_object) {
         for (k, v) in ex {
-            doc.extra.insert(k.clone(), v.clone());
+            doc.extra.insert(k.clone(), unwrap_tagged_floats(v));
         }
     }
     Ok(doc)
@@ -1573,22 +1647,25 @@ pub fn load_project_bytes(bytes: &[u8], limits: &ZipLimits) -> Result<Project, P
 
 /// Serialize a [`Project`] to `.rsz` bytes (`mimetype` stored uncompressed as first entry).
 pub fn save_project_bytes(project: &Project) -> Result<Vec<u8>, ProjectError> {
-    let mut blobs: IndexMap<String, Vec<u8>> = IndexMap::new();
-    let ddoc = enc_document(&project.document, &mut blobs)?;
-    let mut members: IndexMap<String, Vec<u8>> = IndexMap::new();
-    members.insert("mimetype".to_string(), RSZ_MIMETYPE.to_vec());
-
     let has_chf = project.document.extra.contains_key("chf")
         || project
             .document
             .parts
             .iter()
             .any(|p| p.extra.contains_key("chf"));
+    let chf_bytes_opt = if has_chf {
+        rslaser_parity_ports::chf::dumps_chf(&project.document, project.document.version).ok()
+    } else {
+        None
+    };
+
+    let mut blobs: IndexMap<String, Vec<u8>> = IndexMap::new();
+    let ddoc = enc_document(&project.document, &mut blobs, chf_bytes_opt.is_some())?;
+    let mut members: IndexMap<String, Vec<u8>> = IndexMap::new();
+    members.insert("mimetype".to_string(), RSZ_MIMETYPE.to_vec());
+
     let mut chf_info = Value::Null;
-    if has_chf
-        && let Ok(chf_bytes) =
-            rslaser_parity_ports::chf::dumps_chf(&project.document, project.document.version)
-    {
+    if let Some(chf_bytes) = chf_bytes_opt {
         members.insert("chf/records.chf".to_string(), chf_bytes);
         chf_info = json!({ "member": "chf/records.chf", "version": project.document.version });
     }

@@ -43,6 +43,9 @@ pub struct NestPartSpec {
 }
 
 fn contour_area(c: &Contour) -> f64 {
+    if !c.closed {
+        return 0.0;
+    }
     signed_area(c, 0.05).abs()
 }
 
@@ -178,6 +181,9 @@ fn recognize_flat(
 
             // Smallest enclosing closed contour is the immediate parent.
             for i in 0..n {
+                if !flat[i].1.closed {
+                    continue;
+                }
                 let mut best_parent: Option<usize> = None;
                 let mut best_area = f64::INFINITY;
                 for j in 0..n {
@@ -235,6 +241,10 @@ fn recognize_flat(
                 let mut child_part_ids = Vec::new();
                 let mut net_area = areas[i];
                 for &h in &children[i] {
+                    if !flat[h].1.closed {
+                        // Never classify open etch/mark lines inside a closed outer as negative-area holes.
+                        continue;
+                    }
                     holes.push(h);
                     net_area -= areas[h];
                     for &island in &children[h] {

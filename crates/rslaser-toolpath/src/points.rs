@@ -23,6 +23,12 @@ pub fn path_points(items: &[MotionItem], arc_step_mm: f64) -> Vec<(f64, f64, boo
                 out.push((l.end.x, l.end.y, l.laser));
             }
             MotionItem::CutArc(a) => {
+                let need_move = out
+                    .last()
+                    .is_none_or(|&(x, y, _)| Point::new(x, y).dist_to(a.start) > 1e-9);
+                if need_move {
+                    out.push((a.start.x, a.start.y, false));
+                }
                 let arc = a.as_arc();
                 let n = ((arc.length() / step) as usize).clamp(2, 720);
                 for k in 1..=n {

@@ -706,17 +706,50 @@ pub fn nest_fft_blf_with_config(
     mut progress_cb: Option<&mut (dyn FnMut(NestProgress) + '_)>,
 ) -> Result<(NestResult, bool, NestGravity, Vec<String>), NestError> {
     if config.gravity == NestGravity::Auto {
+        let half_limit = (config.effective_options().time_limit_s.max(0.05) * 0.5).max(0.05);
         let mut cfg_left = config.clone();
         cfg_left.gravity = NestGravity::Left;
+        cfg_left.options.time_limit_s = half_limit;
         let mut cfg_bottom = config.clone();
         cfg_bottom.gravity = NestGravity::Bottom;
-        let (r_l, c_l, _, mut n_l) =
-            nest_fft_blf_with_config(parts, sheets, &cfg_left, cancel, progress_cb.as_deref_mut())?;
+        cfg_bottom.options.time_limit_s = half_limit;
+        let (r_l, c_l, _, mut n_l) = {
+            let mut left_cb = progress_cb.as_deref_mut().map(|cb| {
+                move |mut p: NestProgress| {
+                    p.fraction = (p.fraction.clamp(0.0, 1.0)) * 0.5;
+                    cb(p);
+                }
+            });
+            nest_fft_blf_with_config(
+                parts,
+                sheets,
+                &cfg_left,
+                cancel,
+                left_cb
+                    .as_mut()
+                    .map(|f| f as &mut (dyn FnMut(NestProgress) + '_)),
+            )?
+        };
         if c_l || is_cancelled(cancel) {
             return Ok((r_l, true, NestGravity::Left, n_l));
         }
-        let (r_b, c_b, _, n_b) =
-            nest_fft_blf_with_config(parts, sheets, &cfg_bottom, cancel, progress_cb)?;
+        let (r_b, c_b, _, n_b) = {
+            let mut bottom_cb = progress_cb.map(|cb| {
+                move |mut p: NestProgress| {
+                    p.fraction = 0.5 + (p.fraction.clamp(0.0, 1.0)) * 0.5;
+                    cb(p);
+                }
+            });
+            nest_fft_blf_with_config(
+                parts,
+                sheets,
+                &cfg_bottom,
+                cancel,
+                bottom_cb
+                    .as_mut()
+                    .map(|f| f as &mut (dyn FnMut(NestProgress) + '_)),
+            )?
+        };
         let req_l: usize = parts
             .iter()
             .map(|p| r_l.placed.get(&p.id).copied().unwrap_or(0).min(p.quantity))
@@ -852,21 +885,42 @@ pub fn nest_fft_blf_with_config(
         let Some(full_bb) = shapes_bbox(&full) else {
             continue;
         };
+        if !full_bb.iter().all(|v| v.is_finite())
+            || full_bb[2] <= full_bb[0]
+            || full_bb[3] <= full_bb[1]
+        {
+            continue;
+        }
         let full_area = shapes_area(&full);
-        if usable.is_empty() || full_area <= 1e-9 {
+        if usable.is_empty() || !full_area.is_finite() || full_area <= 1e-9 {
             continue;
         }
 
         let mut res = base_res;
         let (mut w, mut h, mut pad);
         loop {
+            let gw = (full_bb[2] - full_bb[0]) / res;
+            let gh = (full_bb[3] - full_bb[1]) / res;
+            if !gw.is_finite() || !gh.is_finite() || gw <= 0.0 || gh <= 0.0 {
+                res *= 1.5;
+                if res >= 50.0 {
+                    w = 0;
+                    h = 0;
+                    pad = 0;
+                    break;
+                }
+                continue;
+            }
             pad = ((spacing + res) / res).ceil() as usize + 2;
-            h = good_fft_size(((full_bb[3] - full_bb[1]) / res).ceil() as usize + 2 * pad);
-            w = good_fft_size(((full_bb[2] - full_bb[0]) / res).ceil() as usize + 2 * pad);
-            if w * h <= MAX_GRID_CELLS || res >= 50.0 {
+            h = good_fft_size((gh.ceil() as usize).saturating_add(2usize.saturating_mul(pad)));
+            w = good_fft_size((gw.ceil() as usize).saturating_add(2usize.saturating_mul(pad)));
+            if w.saturating_mul(h) <= MAX_GRID_CELLS || res >= 50.0 {
                 break;
             }
             res *= 1.5;
+        }
+        if w == 0 || h == 0 || w.saturating_mul(h) > MAX_GRID_CELLS {
+            continue;
         }
         let gx0 = full_bb[0] - (pad as f64) * res;
         let gy0 = full_bb[1] - (pad as f64) * res;
@@ -1046,7 +1100,6 @@ pub fn nest_fft_blf_with_config(
                                 .map(|bb| exact_feasible(&s, &raw, &to_geo_mp(&raw), bb, spacing))
                                 .unwrap_or(false);
                             if !raw_ok {
-                                s.dead.insert(p.id);
                                 break;
                             }
                             (raw, tx0, ty0)

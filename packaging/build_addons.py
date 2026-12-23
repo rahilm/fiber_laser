@@ -5,8 +5,8 @@ Runs Cargo directly via subprocess (no bash wrapper needed on Windows, avoiding
 Git Bash's `/usr/bin/link.exe` shadowing MSVC `link.exe`).
 
 Modes:
-  - ci:             test + build Onshape (wasm32) & Gamepad (native), build rsplugin-packer,
-                    zero-C++ check Gamepad, pack/verify both + copy box-maker fixture,
+  - ci:             test + build Onshape (wasm32), box-maker (wasm32), & Gamepad (native),
+                    build rsplugin-packer, zero-C++ check Gamepad, pack/verify all three,
                     generate rslaser-plugin-index.json + SHA256SUMS, optionally write
                     RSLASER_PREBUILT_ADDON_REPO to $GITHUB_ENV.
   - release-native: build + zero-C++ check + pack/verify Gamepad native-IPC .rsplugin.
@@ -17,9 +17,9 @@ from __future__ import annotations
 import argparse
 import os
 import platform
-import shutil
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -52,6 +52,15 @@ def detect_host_target() -> str:
     raise SystemExit(f"build_addons: unsupported OS: {sys_name}")
 
 
+def read_plugin_version(manifest_path: Path) -> str:
+    with manifest_path.open("rb") as f:
+        data = tomllib.load(f)
+    version = data.get("plugin", {}).get("version")
+    if not isinstance(version, str) or not version.strip():
+        raise SystemExit(f"build_addons: missing [plugin].version in {manifest_path}")
+    return version.strip()
+
+
 def run(cmd: list[str], *, env: dict[str, str] | None = None) -> None:
     print("+", " ".join(cmd), flush=True)
     subprocess.run(cmd, cwd=ROOT, env=env, check=True)
@@ -72,6 +81,18 @@ def run_ci(target: str, out_dir: Path, cargo_env: dict[str, str], write_github_e
 
     run(["cargo", "test", "--manifest-path", "plugins/rslaser-onshape/Cargo.toml"], env=cargo_env)
     run(["cargo", "test", "--manifest-path", "plugins/rslaser-gamepad/Cargo.toml"], env=cargo_env)
+    run(
+        [
+            "cargo",
+            "build",
+            "--manifest-path",
+            "sdk/rslaser-plugin-template/Cargo.toml",
+            "--target",
+            "wasm32-unknown-unknown",
+            "--release",
+        ],
+        env=cargo_env,
+    )
     run(
         [
             "cargo",
@@ -118,11 +139,30 @@ def run_ci(target: str, out_dir: Path, cargo_env: dict[str, str], write_github_e
     )
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    box_pkg = out_dir / "rslaser-box-maker-0.1.0.rsplugin"
-    onshape_pkg = out_dir / "rslaser-onshape-0.1.0.rsplugin"
-    gamepad_pkg = out_dir / f"rslaser-gamepad-0.1.0-{plat}.rsplugin"
+    box_ver = read_plugin_version(ROOT / "sdk" / "rslaser-plugin-template" / "rslaser-plugin.toml")
+    onshape_ver = read_plugin_version(ROOT / "plugins" / "rslaser-onshape" / "rslaser-plugin.toml")
+    gamepad_ver = read_plugin_version(ROOT / "plugins" / "rslaser-gamepad" / "rslaser-plugin.toml")
+    box_pkg = out_dir / f"rslaser-box-maker-{box_ver}.rsplugin"
+    onshape_pkg = out_dir / f"rslaser-onshape-{onshape_ver}.rsplugin"
+    gamepad_pkg = out_dir / f"rslaser-gamepad-{gamepad_ver}-{plat}.rsplugin"
 
-    shutil.copy2(ROOT / "test-fixtures" / "files" / "rslaser-box-maker-0.1.0.rsplugin", box_pkg)
+    run(
+        [
+            str(packer),
+            "pack",
+            "--manifest",
+            "sdk/rslaser-plugin-template/rslaser-plugin.toml",
+            "--wasm",
+            "sdk/rslaser-plugin-template/target/wasm32-unknown-unknown/release/box_maker.wasm",
+            "--wit",
+            "wit/rslaser-plugin.wit",
+            "--icon",
+            "sdk/rslaser-plugin-template/icon.svg",
+            "--output",
+            str(box_pkg),
+        ]
+    )
+    run([str(packer), "verify", str(box_pkg)])
 
     run(
         [
@@ -234,7 +274,8 @@ def run_release_native(target: str, out_dir: Path, cargo_env: dict[str, str]) ->
     )
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    gamepad_pkg = out_dir / f"rslaser-gamepad-0.1.0-{plat}.rsplugin"
+    gamepad_ver = read_plugin_version(ROOT / "plugins" / "rslaser-gamepad" / "rslaser-plugin.toml")
+    gamepad_pkg = out_dir / f"rslaser-gamepad-{gamepad_ver}-{plat}.rsplugin"
     run(
         [
             str(packer),
@@ -296,8 +337,10 @@ def run_release_wasm(target: str, out_dir: Path, cargo_env: dict[str, str]) -> N
     )
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    box_pkg = out_dir / "rslaser-box-maker-0.1.0.rsplugin"
-    onshape_pkg = out_dir / "rslaser-onshape-0.1.0.rsplugin"
+    box_ver = read_plugin_version(ROOT / "sdk" / "rslaser-plugin-template" / "rslaser-plugin.toml")
+    onshape_ver = read_plugin_version(ROOT / "plugins" / "rslaser-onshape" / "rslaser-plugin.toml")
+    box_pkg = out_dir / f"rslaser-box-maker-{box_ver}.rsplugin"
+    onshape_pkg = out_dir / f"rslaser-onshape-{onshape_ver}.rsplugin"
 
     run(
         [

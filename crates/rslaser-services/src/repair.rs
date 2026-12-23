@@ -125,6 +125,129 @@ fn segs_overlap_collinear(a: &Line, b: &Line, tol: f64) -> bool {
     ov > tol
 }
 
+fn trim_line_by_collinear_cover(lb: Line, cover: Line, tol: f64) -> Option<Vec<Line>> {
+    let dax = cover.end.x - cover.start.x;
+    let day = cover.end.y - cover.start.y;
+    let cov_len = (dax * dax + day * day).sqrt();
+    let lb_len = lb.start.dist_to(lb.end);
+    if cov_len <= 1e-9 || lb_len <= 1e-9 {
+        return None;
+    }
+    let ux = dax / cov_len;
+    let uy = day / cov_len;
+    let perp = |p: Point| ((p.x - cover.start.x) * uy - (p.y - cover.start.y) * ux).abs();
+    if perp(lb.start) > tol || perp(lb.end) > tol {
+        return None;
+    }
+    let proj = |p: Point| (p.x - cover.start.x) * ux + (p.y - cover.start.y) * uy;
+    let s = proj(lb.start);
+    let e = proj(lb.end);
+    let b0 = s.min(e);
+    let b1 = s.max(e);
+    let ov0 = b0.max(0.0);
+    let ov1 = b1.min(cov_len);
+    if ov1 - ov0 <= tol {
+        return None;
+    }
+    let pt_at = |t: f64| Point::new(cover.start.x + ux * t, cover.start.y + uy * t);
+    let mut rem = Vec::new();
+    if e >= s {
+        if ov0 - b0 > tol {
+            rem.push(Line::new(pt_at(b0), pt_at(ov0)));
+        }
+        if b1 - ov1 > tol {
+            rem.push(Line::new(pt_at(ov1), pt_at(b1)));
+        }
+    } else {
+        if b1 - ov1 > tol {
+            rem.push(Line::new(pt_at(b1), pt_at(ov1)));
+        }
+        if ov0 - b0 > tol {
+            rem.push(Line::new(pt_at(ov0), pt_at(b0)));
+        }
+    }
+    Some(rem)
+}
+
+fn trim_contour_overlaps(c: &Contour, kept: &[Contour], tol: f64) -> Option<(Vec<Contour>, usize)> {
+    if c.closed {
+        return None;
+    }
+    let mut any_trimmed = false;
+    let mut trimmed_events = 0usize;
+    let mut out_contours = Vec::new();
+    let mut current_chain: Vec<Segment> = Vec::new();
+
+    for seg in &c.segments {
+        match *seg {
+            Segment::Line(lb) => {
+                let mut pieces = vec![lb];
+                let mut seg_trimmed = false;
+                for k in kept {
+                    if k.closed {
+                        continue;
+                    }
+                    for ks in &k.segments {
+                        if let Segment::Line(la) = *ks {
+                            let mut next_pieces = Vec::with_capacity(pieces.len());
+                            for p in pieces {
+                                if let Some(rem) = trim_line_by_collinear_cover(p, la, tol) {
+                                    seg_trimmed = true;
+                                    trimmed_events += 1;
+                                    next_pieces.extend(rem);
+                                } else {
+                                    next_pieces.push(p);
+                                }
+                            }
+                            pieces = next_pieces;
+                            if pieces.is_empty() {
+                                break;
+                            }
+                        }
+                    }
+                    if pieces.is_empty() {
+                        break;
+                    }
+                }
+                if !seg_trimmed {
+                    current_chain.push(Segment::Line(lb));
+                } else {
+                    any_trimmed = true;
+                    if !current_chain.is_empty() {
+                        let mut nc = Contour::new(std::mem::take(&mut current_chain), false);
+                        nc.craft = c.craft.clone();
+                        nc.layer = c.layer;
+                        nc.extra = c.extra.clone();
+                        out_contours.push(nc);
+                    }
+                    for p in pieces {
+                        let mut nc = Contour::new(vec![Segment::Line(p)], false);
+                        nc.craft = c.craft.clone();
+                        nc.layer = c.layer;
+                        nc.extra = c.extra.clone();
+                        out_contours.push(nc);
+                    }
+                }
+            }
+            other => {
+                current_chain.push(other);
+            }
+        }
+    }
+
+    if !any_trimmed {
+        return None;
+    }
+    if !current_chain.is_empty() {
+        let mut nc = Contour::new(current_chain, false);
+        nc.craft = c.craft.clone();
+        nc.layer = c.layer;
+        nc.extra = c.extra.clone();
+        out_contours.push(nc);
+    }
+    Some((out_contours, trimmed_events.max(1)))
+}
+
 fn contours_overlap(a: &Contour, b: &Contour, tol: f64) -> bool {
     if a.closed || b.closed {
         return false;
@@ -573,7 +696,21 @@ pub fn repair(doc: &mut Document, options: &RepairOptions) -> RepairReport {
             if options.fix_tiny_segments && c.segments.len() > 1 {
                 let before = c.segments.len();
                 c.segments.retain(|s| s.length() >= options.tiny_segment_mm);
-                fixed_count += before.saturating_sub(c.segments.len());
+                let removed = before.saturating_sub(c.segments.len());
+                fixed_count += removed;
+                if removed > 0 && c.closed {
+                    let broken = if c.segments.is_empty() {
+                        true
+                    } else {
+                        let n = c.segments.len();
+                        (0..n).any(|i| {
+                            c.segments[i].end().dist_to(c.segments[(i + 1) % n].start()) > 1e-6
+                        })
+                    };
+                    if broken {
+                        c.closed = false;
+                    }
+                }
             }
         }
         if options.fix_zero_length {
@@ -581,44 +718,10 @@ pub fn repair(doc: &mut Document, options: &RepairOptions) -> RepairReport {
             part.contours.retain(|c| !c.segments.is_empty());
             fixed_count += before.saturating_sub(part.contours.len());
         }
-        if options.fix_tiny_objects {
-            let before = part.contours.len();
-            part.contours.retain(|c| {
-                let bb = contour_bbox(c);
-                (bb.max_x() - bb.min_x()).max(bb.max_y() - bb.min_y()) >= options.tiny_object_mm
-            });
-            fixed_count += before.saturating_sub(part.contours.len());
-        }
     }
 
-    // 2. Remove duplicates (and overlapping open duplicates when fix_overlaps is enabled).
-    if options.fix_duplicates || options.fix_overlaps {
-        let mut kept: Vec<Contour> = Vec::new();
-        for part in &mut doc.parts {
-            let mut next_contours = Vec::with_capacity(part.contours.len());
-            for c in part.contours.drain(..) {
-                let is_dup = options.fix_duplicates
-                    && kept
-                        .iter()
-                        .any(|k| contour_matches_approx(k, &c, options.dup_gate_mm));
-                let is_ov = !is_dup
-                    && options.fix_overlaps
-                    && kept
-                        .iter()
-                        .any(|k| contours_overlap(k, &c, options.dup_gate_mm));
-                if is_dup || is_ov {
-                    fixed_count += 1;
-                } else {
-                    kept.push(c.clone());
-                    next_contours.push(c);
-                }
-            }
-            part.contours = next_contours;
-        }
-    }
-
-    // 3. Merge connected open contours per layer (handles exploded DXF LINE segments spread
-    //    across multiple Parts or inside one Part).
+    // 2. Merge connected open contours per layer BEFORE tiny-object pruning so exploded
+    //    DXF segments that assemble into valid parts are not discarded.
     if options.fix_open && options.merge_connected {
         let mut by_layer: IndexMap<i32, Vec<(usize, Contour)>> = IndexMap::new();
         for (pi, part) in doc.parts.iter_mut().enumerate() {
@@ -649,7 +752,58 @@ pub fn repair(doc: &mut Document, options: &RepairOptions) -> RepairReport {
             .retain(|p| !p.contours.is_empty() || p.raster.is_some());
     }
 
-    // 4. Close remaining open contours whose own end-to-end gap is within close_gap_mm.
+    // 3. Remove tiny objects after merging connected segments.
+    if options.fix_tiny_objects {
+        for part in &mut doc.parts {
+            let before = part.contours.len();
+            part.contours.retain(|c| {
+                if c.segments.is_empty() {
+                    return false;
+                }
+                let bb = contour_bbox(c);
+                (bb.max_x() - bb.min_x()).max(bb.max_y() - bb.min_y()) >= options.tiny_object_mm
+            });
+            fixed_count += before.saturating_sub(part.contours.len());
+        }
+        doc.parts
+            .retain(|p| !p.contours.is_empty() || p.raster.is_some());
+    }
+
+    // 4. Remove duplicates and trim collinear overlaps (deleting only fully covered contours).
+    if options.fix_duplicates || options.fix_overlaps {
+        let mut kept: Vec<Contour> = Vec::new();
+        for part in &mut doc.parts {
+            let mut next_contours = Vec::with_capacity(part.contours.len());
+            for c in part.contours.drain(..) {
+                let is_dup = options.fix_duplicates
+                    && kept
+                        .iter()
+                        .any(|k| contour_matches_approx(k, &c, options.dup_gate_mm));
+                if is_dup {
+                    fixed_count += 1;
+                    continue;
+                }
+                if options.fix_overlaps
+                    && let Some((trimmed, count)) =
+                        trim_contour_overlaps(&c, &kept, options.dup_gate_mm)
+                {
+                    fixed_count += count;
+                    for tc in trimmed {
+                        kept.push(tc.clone());
+                        next_contours.push(tc);
+                    }
+                    continue;
+                }
+                kept.push(c.clone());
+                next_contours.push(c);
+            }
+            part.contours = next_contours;
+        }
+        doc.parts
+            .retain(|p| !p.contours.is_empty() || p.raster.is_some());
+    }
+
+    // 5. Close remaining open contours whose own end-to-end gap is within close_gap_mm.
     if options.fix_open {
         for part in &mut doc.parts {
             for c in &mut part.contours {

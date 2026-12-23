@@ -185,7 +185,11 @@ fn unshared_pieces(c: &Contour, cut: &[(f64, f64)], min_len: f64) -> Vec<Contour
             let end = if b <= len + 1e-9 || c.closed { b } else { len };
             let segs = sub_path(c, a, end);
             if !segs.is_empty() {
-                out.push(Contour::new(segs, false));
+                let mut nc = Contour::new(segs, false);
+                nc.layer = c.layer;
+                nc.craft = c.craft.clone();
+                nc.extra = c.extra.clone();
+                out.push(nc);
             }
         }
     }
@@ -302,33 +306,35 @@ pub fn merge_common_edges(doc: &mut Document, params: &CommonEdgeParams) -> usiz
             if tag == 2 && b - a >= params.min_shared_len {
                 let segs = sub_path(c, a, b);
                 if !segs.is_empty() {
+                    let src = &doc.parts[*pi];
                     let craft = Craft {
-                        layer: doc.parts[*pi].craft.layer,
                         kerf_comp: -1,
-                        ..Craft::default()
+                        ..src.craft.clone()
                     };
-                    new_parts.push(Part::new(
-                        doc.parts[*pi].name.clone(),
-                        vec![Contour::new(segs, false)],
-                        craft,
-                    ));
+                    let mut np =
+                        Part::new(src.name.clone(), vec![Contour::new(segs, false)], craft);
+                    np.layer = src.layer;
+                    np.extra = src.extra.clone();
+                    new_parts.push(np);
                 }
             }
         }
     }
 
     for (pi, cs) in per_part {
+        let src = &doc.parts[pi];
         let craft = Craft {
-            layer: doc.parts[pi].craft.layer,
             kerf_comp: -1,
-            ..Craft::default()
+            ..src.craft.clone()
         };
-        for c in cs {
-            new_parts.push(Part::new(
-                doc.parts[pi].name.clone(),
-                vec![c],
-                craft.clone(),
-            ));
+        for (idx, c) in cs.into_iter().enumerate() {
+            let mut np = Part::new(src.name.clone(), vec![c], craft.clone());
+            np.layer = src.layer;
+            np.extra = src.extra.clone();
+            if idx == 0 {
+                np.raster = src.raster.clone();
+            }
+            new_parts.push(np);
         }
     }
 

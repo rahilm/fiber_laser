@@ -244,6 +244,48 @@ impl Trajectory {
         };
         t0 + (t1 - t0) * frac
     }
+
+    fn contour_start_time(&self, contour_idx: usize) -> f64 {
+        for (i, seg) in self.segs.iter().enumerate() {
+            let cidx = match *seg {
+                TimedSeg::Rapid { contour_idx, .. }
+                | TimedSeg::Pierce { contour_idx, .. }
+                | TimedSeg::Cut { contour_idx, .. } => contour_idx,
+            };
+            if cidx == contour_idx {
+                return if i == 0 { 0.0 } else { self.end_time_s[i - 1] };
+            }
+        }
+        0.0
+    }
+}
+
+#[derive(Debug, Clone)]
+struct StoppedCheckpoint {
+    traj: Trajectory,
+    elapsed_s: f64,
+    mode: String,
+    emits: bool,
+    contour_idx: usize,
+}
+
+fn flat_contour_index(doc: &Document, part_index: usize, contour_index: usize) -> Option<usize> {
+    let mut flat = 0usize;
+    for (pi, p) in doc.parts.iter().enumerate() {
+        for (ci, c) in p.contours.iter().enumerate() {
+            if c.points(0.5).is_empty() {
+                if pi == part_index && ci == contour_index {
+                    return None;
+                }
+                continue;
+            }
+            if pi == part_index && ci == contour_index {
+                return Some(flat);
+            }
+            flat += 1;
+        }
+    }
+    None
 }
 
 fn layer_pierce_dwell_s(layer: Option<&LayerParams>) -> f64 {
@@ -314,6 +356,8 @@ struct DemoInner {
     last_preflight: Option<PreflightReport>,
     halts: Vec<String>,
     plugin_policy: Option<PluginPolicy>,
+    stopped_checkpoint: Option<StoppedCheckpoint>,
+    is_homing: bool,
 }
 
 impl DemoInner {
@@ -558,6 +602,8 @@ impl DemoController {
                 last_preflight: None,
                 halts: Vec::new(),
                 plugin_policy: None,
+                stopped_checkpoint: None,
+                is_homing: false,
             }),
         }
     }
@@ -675,7 +721,9 @@ impl DemoController {
 
                 if inner.elapsed_s >= total_t {
                     let mode = inner.s.mode.clone();
-                    if mode == "origin" {
+                    let was_homing = inner.is_homing;
+                    inner.is_homing = false;
+                    if mode == "origin" && was_homing {
                         inner.s.homed = true;
                         events_out.push(MachineEvent::HomingDone { ok: true });
                     }
@@ -761,12 +809,43 @@ impl DemoController {
         events_out
     }
 
-    fn run_trajectory(&self, traj: Trajectory, mode: &str, emits: bool) -> bool {
+    fn advance_and_publish(&self) {
+        for ev in self.advance() {
+            self.events.publish(ev);
+        }
+    }
+
+    fn sync_safety_and_store(&self) {
+        let st = self.fsm.status();
+        let safety_str = st.state.as_str();
+        let mut inner = self.inner.lock();
+        inner.s.safety = safety_str.to_string();
+        inner.s.armed = st.armed;
+        inner.s.fault = st.fault;
+        inner.snapshot_dirty = false;
+        self.snapshot.store(Arc::new(inner.s.clone()));
+    }
+
+    fn run_trajectory(&self, traj: Trajectory, mode: &str, emits: bool, is_homing: bool) -> bool {
+        self.run_trajectory_at(traj, mode, emits, 0.0, false, is_homing)
+    }
+
+    fn run_trajectory_at(
+        &self,
+        traj: Trajectory,
+        mode: &str,
+        emits: bool,
+        start_elapsed_s: f64,
+        resume: bool,
+        is_homing: bool,
+    ) -> bool {
         if mode != "origin" && self.fsm.job_started(emits).is_err() {
             return false;
         }
+        let st = self.fsm.status();
         let now = (self.clock)();
         let len = traj.total_len_mm;
+        let t_start = start_elapsed_s.clamp(0.0, traj.total_time_s);
         {
             let mut inner = self.inner.lock();
             if mode != "origin" {
@@ -776,32 +855,48 @@ impl DemoController {
                 } else {
                     false
                 };
+                inner.stopped_checkpoint = None;
+                inner.is_homing = false;
+            } else {
+                inner.is_homing = is_homing;
             }
-            let sample0 = traj.sample_at(0.0, (inner.s.x, inner.s.y));
+            let sample0 = traj.sample_at(t_start, (inner.s.x, inner.s.y));
+            if t_start > 0.0 {
+                inner.s.x = sample0.x.clamp(DEMO_TABLE.0, DEMO_TABLE.2);
+                inner.s.y = sample0.y.clamp(DEMO_TABLE.1, DEMO_TABLE.3);
+            }
             inner.s.total_time_s = traj.total_time_s;
-            inner.s.elapsed_s = 0.0;
-            inner.s.eta_s = traj.total_time_s;
+            inner.s.elapsed_s = t_start;
+            inner.s.eta_s = (traj.total_time_s - t_start).max(0.0);
             inner.s.total_contours = traj.total_contours;
             inner.s.current_contour = sample0.contour_idx;
             inner.s.is_rapid = sample0.is_rapid;
             inner.s.speed = sample0.speed_mm_s;
             inner.s.mode = mode.to_string();
-            inner.s.progress = 0.0;
-            inner.elapsed_s = 0.0;
+            inner.s.progress = if traj.total_time_s > 0.0 {
+                (t_start / traj.total_time_s).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            inner.elapsed_s = t_start;
             inner.t = now;
             inner.job_t0 = now;
             inner.s.outputs.insert(
                 "laser".to_string(),
-                emits && self.fsm.armed() && sample0.is_emitting,
+                emits && st.armed && sample0.is_emitting,
             );
+            inner.s.safety = st.state.as_str().to_string();
+            inner.s.armed = st.armed;
+            inner.s.fault = st.fault;
             inner.traj = traj;
-            inner.snapshot_dirty = true;
+            inner.snapshot_dirty = false;
+            self.snapshot.store(Arc::new(inner.s.clone()));
         }
         if mode != "origin" {
             self.events.publish(MachineEvent::JobStarted {
                 mode: mode.to_string(),
                 info: format!("{len:.1} mm"),
-                resume: false,
+                resume,
                 tracked: mode != "frame",
             });
         }
@@ -870,7 +965,7 @@ impl MachineApi for DemoController {
             let _ = self.fsm.try_set_dry_run(true);
         }
         self.fsm.connected();
-        let _ = self.advance();
+        self.advance_and_publish();
         true
     }
 
@@ -883,6 +978,8 @@ impl MachineApi for DemoController {
             let mut inner = self.inner.lock();
             let (x, y) = (inner.s.x, inner.s.y);
             inner.traj.clear();
+            inner.stopped_checkpoint = None;
+            inner.is_homing = false;
             inner.elapsed_s = 0.0;
             inner.jog.clear();
             inner.laser_until = 0.0;
@@ -899,16 +996,12 @@ impl MachineApi for DemoController {
     }
 
     fn state(&self) -> MachineState {
-        for ev in self.advance() {
-            self.events.publish(ev);
-        }
+        self.advance_and_publish();
         self.inner.lock().s.clone()
     }
 
     fn snapshot(&self) -> Arc<MachineState> {
-        for ev in self.advance() {
-            self.events.publish(ev);
-        }
+        self.advance_and_publish();
         self.snapshot.load_full()
     }
 
@@ -932,7 +1025,9 @@ impl MachineApi for DemoController {
         if self.plugin_policy_check(source, "arm", reason).is_some() {
             return false;
         }
+        self.advance_and_publish();
         if self.fsm.arm().is_ok() {
+            self.sync_safety_and_store();
             self.events.publish(MachineEvent::Armed);
             true
         } else {
@@ -967,10 +1062,13 @@ impl MachineApi for DemoController {
         {
             return false;
         }
-        if !self.motion_ok() || self.job_active() || job.points.is_empty() {
+        if !self.motion_ok() || job.points.is_empty() {
             return false;
         }
-        let _ = self.advance();
+        self.advance_and_publish();
+        if self.job_active() {
+            return false;
+        }
         let emits = job.mode == "process" && self.laser_enabled && !job.dry_run;
         let action = if job.mode == "frame" {
             PreflightAction::Frame
@@ -1023,7 +1121,7 @@ impl MachineApi for DemoController {
         };
         let traj =
             DemoInner::build_point_trajectory(&job.points, cur_xy, speed, job.mode == "frame");
-        self.run_trajectory(traj, &job.mode, emits)
+        self.run_trajectory(traj, &job.mode, emits, false)
     }
 
     fn disarm(&self, reason: &str) {
@@ -1032,14 +1130,19 @@ impl MachineApi for DemoController {
             self.stop(true);
         }
         if self.fsm.disarm(reason) {
+            self.sync_safety_and_store();
             self.events.publish(MachineEvent::Disarmed {
                 reason: reason.to_string(),
             });
+        } else {
+            self.sync_safety_and_store();
         }
     }
 
     fn reset_fault(&self) -> bool {
-        self.fsm.reset(false).is_ok()
+        let ok = self.fsm.reset(false).is_ok();
+        self.sync_safety_and_store();
+        ok
     }
 
     fn safe_halt(&self, reason: &str) {
@@ -1088,7 +1191,10 @@ impl MachineApi for DemoController {
         if !self.motion_ok() {
             return;
         }
-        let _ = self.advance();
+        self.advance_and_publish();
+        if self.job_active() {
+            return;
+        }
         let (cur_xy, target_xy) = {
             let mut inner = self.inner.lock();
             if axes.contains('Z') && inner.s.z != 0.0 {
@@ -1103,14 +1209,17 @@ impl MachineApi for DemoController {
             (cur, target)
         };
         let traj = DemoInner::build_point_trajectory(&[target_xy], cur_xy, DEMO_RAPID, true);
-        let _ = self.run_trajectory(traj, "origin", false);
+        let _ = self.run_trajectory(traj, "origin", false, true);
     }
 
     fn jog_start(&self, axis: &str, direction: i32, fast: bool) {
-        if !self.motion_ok() || self.job_active() {
+        if !self.motion_ok() {
             return;
         }
-        let _ = self.advance();
+        self.advance_and_publish();
+        if self.job_active() {
+            return;
+        }
         let mut inner = self.inner.lock();
         inner.jog.insert(
             axis.to_ascii_uppercase(),
@@ -1124,7 +1233,7 @@ impl MachineApi for DemoController {
     }
 
     fn jog_stop(&self, axis: Option<&str>) {
-        let _ = self.advance();
+        self.advance_and_publish();
         let mut inner = self.inner.lock();
         if let Some(a) = axis {
             inner.jog.remove(&a.to_ascii_uppercase());
@@ -1140,10 +1249,13 @@ impl MachineApi for DemoController {
     fn jog_keepalive(&self) {}
 
     fn jog_step(&self, axis: &str, direction: i32, step_mm: f64, _fast: bool) {
-        if !self.motion_ok() || self.job_active() {
+        if !self.motion_ok() {
             return;
         }
-        let _ = self.advance();
+        self.advance_and_publish();
+        if self.job_active() {
+            return;
+        }
         let delta = if direction > 0 { step_mm } else { -step_mm };
         let mut inner = self.inner.lock();
         match axis.to_ascii_uppercase().as_str() {
@@ -1157,20 +1269,23 @@ impl MachineApi for DemoController {
     }
 
     fn move_to(&self, x: f64, y: f64) {
-        if !self.motion_ok() || self.job_active() {
+        if !self.motion_ok() {
+            return;
+        }
+        self.advance_and_publish();
+        if self.job_active() {
             return;
         }
         let rep = self.preflight(PreflightAction::Move, None, false, Some((x, y)));
         if self.refuse_if_bad(rep) {
             return;
         }
-        let _ = self.advance();
         let cur_xy = {
             let inner = self.inner.lock();
             (inner.s.x, inner.s.y)
         };
         let traj = DemoInner::build_point_trajectory(&[(x, y)], cur_xy, DEMO_RAPID, true);
-        let _ = self.run_trajectory(traj, "dry_run", false);
+        let _ = self.run_trajectory(traj, "origin", false, false);
     }
 
     fn move_by(&self, dx: f64, dy: f64, _speed: Option<f64>, _acc: Option<f64>) {
@@ -1230,7 +1345,11 @@ impl MachineApi for DemoController {
     }
 
     fn laser_test(&self, duration_s: f64, power_pct: Option<f64>) {
-        if !self.motion_ok() || self.job_active() || !self.fsm.armed() {
+        if !self.motion_ok() || !self.fsm.armed() {
+            return;
+        }
+        self.advance_and_publish();
+        if self.job_active() {
             return;
         }
         let now = (self.clock)();
@@ -1247,15 +1366,20 @@ impl MachineApi for DemoController {
         if !self.motion_ok() {
             return;
         }
+        self.advance_and_publish();
         {
             let inner = self.inner.lock();
-            if inner.s.mode == "pause" && !inner.traj.is_empty() {
-                drop(inner);
-                self.resume("exact", Some(document));
+            if inner.s.mode == "pause" {
+                if inner.resume_mode == "process" && !inner.traj.is_empty() {
+                    drop(inner);
+                    self.resume("exact", Some(document));
+                }
                 return;
             }
         }
-        let _ = self.advance();
+        if self.job_active() {
+            return;
+        }
         let cur_xy = {
             let inner = self.inner.lock();
             (inner.s.x, inner.s.y)
@@ -1278,14 +1402,17 @@ impl MachineApi for DemoController {
         if self.refuse_if_bad(rep) {
             return;
         }
-        let _ = self.run_trajectory(traj, "process", emits);
+        let _ = self.run_trajectory(traj, "process", emits, false);
     }
 
     fn dry_run(&self, document: &Document) {
-        if !self.motion_ok() || self.job_active() {
+        if !self.motion_ok() {
             return;
         }
-        let _ = self.advance();
+        self.advance_and_publish();
+        if self.job_active() {
+            return;
+        }
         let cur_xy = {
             let inner = self.inner.lock();
             (inner.s.x, inner.s.y)
@@ -1298,11 +1425,15 @@ impl MachineApi for DemoController {
         if self.refuse_if_bad(rep) {
             return;
         }
-        let _ = self.run_trajectory(traj, "dry_run", false);
+        let _ = self.run_trajectory(traj, "dry_run", false, false);
     }
 
     fn frame(&self, document: &Document) {
-        if !self.motion_ok() || self.job_active() {
+        if !self.motion_ok() {
+            return;
+        }
+        self.advance_and_publish();
+        if self.job_active() {
             return;
         }
         let bb = document.bbox();
@@ -1313,56 +1444,282 @@ impl MachineApi for DemoController {
         if self.refuse_if_bad(rep) {
             return;
         }
-        let _ = self.advance();
         let cur_xy = {
             let inner = self.inner.lock();
             (inner.s.x, inner.s.y)
         };
         let traj = DemoInner::build_frame_trajectory(bb.to_tuple(), cur_xy);
-        let _ = self.run_trajectory(traj, "frame", false);
+        let _ = self.run_trajectory(traj, "frame", false, false);
     }
 
     fn pause(&self) {
-        let _ = self.advance();
-        let mut inner = self.inner.lock();
-        if matches!(inner.s.mode.as_str(), "process" | "dry_run" | "frame") {
-            inner.resume_mode = inner.s.mode.clone();
-            inner.s.mode = "pause".to_string();
-            inner.s.speed = 0.0;
-            inner.s.outputs.insert("laser".to_string(), false);
-            inner.snapshot_dirty = true;
-            drop(inner);
+        self.advance_and_publish();
+        let paused = {
+            let mut inner = self.inner.lock();
+            if matches!(inner.s.mode.as_str(), "process" | "dry_run" | "frame") {
+                inner.resume_mode = inner.s.mode.clone();
+                inner.s.mode = "pause".to_string();
+                inner.s.speed = 0.0;
+                inner.s.outputs.insert("laser".to_string(), false);
+                inner.snapshot_dirty = true;
+                true
+            } else {
+                false
+            }
+        };
+        if paused {
             self.fsm.job_paused(true);
+            self.sync_safety_and_store();
         }
     }
 
-    fn resume(&self, _mode: &str, _document: Option<&Document>) {
-        let _ = self.advance();
-        if self.fsm.faulted() {
+    fn resume(&self, resume_kind: &str, document: Option<&Document>) {
+        self.advance_and_publish();
+        if !self.motion_ok() {
             return;
         }
-        let mut inner = self.inner.lock();
-        if inner.s.mode == "pause" {
-            inner.s.mode = inner.resume_mode.clone();
-            let sample = inner
-                .traj
-                .sample_at(inner.elapsed_s, (inner.s.x, inner.s.y));
-            inner.s.speed = sample.speed_mm_s;
-            inner.s.is_rapid = sample.is_rapid;
-            let laser_on = inner.emits && self.fsm.armed() && sample.is_emitting;
-            inner.s.outputs.insert("laser".to_string(), laser_on);
-            inner.snapshot_dirty = true;
-            drop(inner);
+        let now = (self.clock)();
+        let armed_live = self.laser_enabled && self.fsm.armed();
+
+        // Case 1: resume from active pause.
+        let resumed_from_pause = {
+            let mut inner = self.inner.lock();
+            if inner.s.mode == "pause" {
+                if matches!(resume_kind, "contour_start" | "cut_remaining") {
+                    inner.elapsed_s = inner.traj.contour_start_time(inner.s.current_contour);
+                }
+                inner.s.mode = inner.resume_mode.clone();
+                let total_t = inner.traj.total_time_s;
+                let sample = inner
+                    .traj
+                    .sample_at(inner.elapsed_s, (inner.s.x, inner.s.y));
+                inner.s.x = sample.x.clamp(DEMO_TABLE.0, DEMO_TABLE.2);
+                inner.s.y = sample.y.clamp(DEMO_TABLE.1, DEMO_TABLE.3);
+                inner.s.elapsed_s = inner.elapsed_s;
+                inner.s.eta_s = (total_t - inner.elapsed_s).max(0.0);
+                inner.s.progress = if total_t > 0.0 {
+                    (inner.elapsed_s / total_t).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                inner.s.current_contour = sample.contour_idx;
+                inner.s.speed = sample.speed_mm_s;
+                inner.s.is_rapid = sample.is_rapid;
+                inner.t = now;
+                let laser_on = inner.emits && armed_live && sample.is_emitting;
+                inner.s.outputs.insert("laser".to_string(), laser_on);
+                inner.snapshot_dirty = true;
+                true
+            } else {
+                false
+            }
+        };
+        if resumed_from_pause {
             self.fsm.job_resumed();
+            self.sync_safety_and_store();
+            return;
         }
+
+        // Case 2: resume from stopped checkpoint or fresh document.
+        if self.job_active() {
+            return;
+        }
+        let launch = {
+            let inner = self.inner.lock();
+            if inner.s.mode != "ready" {
+                return;
+            }
+            let cur_xy = (inner.s.x, inner.s.y);
+            if let Some(cp) = inner.stopped_checkpoint.clone() {
+                let (run_mode, emits) = if cp.mode == "process" && cp.emits {
+                    if armed_live {
+                        ("process".to_string(), true)
+                    } else {
+                        ("dry_run".to_string(), false)
+                    }
+                } else {
+                    (cp.mode.clone(), false)
+                };
+                let traj = if !cp.traj.is_empty() && !(cp.emits && !emits && document.is_some()) {
+                    cp.traj
+                } else if let Some(doc) = document {
+                    if cp.mode == "frame" {
+                        let bb = doc.bbox();
+                        if bb.is_empty() {
+                            cp.traj
+                        } else {
+                            DemoInner::build_frame_trajectory(bb.to_tuple(), cur_xy)
+                        }
+                    } else {
+                        DemoInner::build_doc_trajectory(doc, cur_xy, false, emits)
+                    }
+                } else {
+                    cp.traj
+                };
+                if traj.is_empty() {
+                    None
+                } else {
+                    let start_elapsed_s =
+                        if matches!(resume_kind, "contour_start" | "cut_remaining") {
+                            traj.contour_start_time(cp.contour_idx)
+                                .min(traj.total_time_s)
+                        } else {
+                            cp.elapsed_s.min(traj.total_time_s)
+                        };
+                    Some((traj, run_mode, emits, start_elapsed_s))
+                }
+            } else if let Some(doc) = document {
+                let (run_mode, emits) = if armed_live {
+                    ("process".to_string(), true)
+                } else {
+                    ("dry_run".to_string(), false)
+                };
+                let traj = DemoInner::build_doc_trajectory(doc, cur_xy, false, emits);
+                if traj.is_empty() {
+                    None
+                } else {
+                    Some((traj, run_mode, emits, 0.0))
+                }
+            } else {
+                None
+            }
+        };
+        if let Some((traj, run_mode, emits, start_elapsed_s)) = launch {
+            let _ = self.run_trajectory_at(traj, &run_mode, emits, start_elapsed_s, true, false);
+        }
+    }
+
+    fn has_stopped_checkpoint(&self) -> bool {
+        self.inner.lock().stopped_checkpoint.is_some()
+    }
+
+    fn resume_at_contour(
+        &self,
+        _mode: &str,
+        document: &Document,
+        part_index: usize,
+        contour_index: usize,
+    ) -> bool {
+        self.advance_and_publish();
+        if !self.motion_ok() {
+            return false;
+        }
+        let Some(flat_idx) = flat_contour_index(document, part_index, contour_index) else {
+            return false;
+        };
+        let now = (self.clock)();
+        let armed_live = self.laser_enabled && self.fsm.armed();
+
+        let paused_ok = {
+            let mut inner = self.inner.lock();
+            if inner.s.mode == "pause"
+                && !inner.traj.is_empty()
+                && flat_idx < inner.traj.total_contours
+            {
+                inner.elapsed_s = inner.traj.contour_start_time(flat_idx);
+                inner.s.mode = inner.resume_mode.clone();
+                let total_t = inner.traj.total_time_s;
+                let sample = inner
+                    .traj
+                    .sample_at(inner.elapsed_s, (inner.s.x, inner.s.y));
+                inner.s.x = sample.x.clamp(DEMO_TABLE.0, DEMO_TABLE.2);
+                inner.s.y = sample.y.clamp(DEMO_TABLE.1, DEMO_TABLE.3);
+                inner.s.elapsed_s = inner.elapsed_s;
+                inner.s.eta_s = (total_t - inner.elapsed_s).max(0.0);
+                inner.s.progress = if total_t > 0.0 {
+                    (inner.elapsed_s / total_t).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                inner.s.current_contour = sample.contour_idx;
+                inner.s.speed = sample.speed_mm_s;
+                inner.s.is_rapid = sample.is_rapid;
+                inner.t = now;
+                let laser_on = inner.emits && armed_live && sample.is_emitting;
+                inner.s.outputs.insert("laser".to_string(), laser_on);
+                inner.snapshot_dirty = true;
+                true
+            } else {
+                false
+            }
+        };
+        if paused_ok {
+            self.fsm.job_resumed();
+            self.sync_safety_and_store();
+            return true;
+        }
+        if self.job_active() {
+            return false;
+        }
+        let launch = {
+            let inner = self.inner.lock();
+            if inner.s.mode != "ready" {
+                return false;
+            }
+            let (run_mode, emits) = match inner.stopped_checkpoint.as_ref().map(|c| c.mode.as_str())
+            {
+                Some("dry_run") => ("dry_run".to_string(), false),
+                Some("frame") => ("frame".to_string(), false),
+                _ => {
+                    if armed_live {
+                        ("process".to_string(), true)
+                    } else {
+                        ("dry_run".to_string(), false)
+                    }
+                }
+            };
+            let traj =
+                DemoInner::build_doc_trajectory(document, (inner.s.x, inner.s.y), false, emits);
+            if traj.is_empty() {
+                None
+            } else {
+                let start_s = traj.contour_start_time(flat_idx).min(traj.total_time_s);
+                Some((traj, run_mode, emits, start_s))
+            }
+        };
+        if let Some((traj, run_mode, emits, start_s)) = launch {
+            self.run_trajectory_at(traj, &run_mode, emits, start_s, true, false)
+        } else {
+            false
+        }
+    }
+
+    fn recut_single_contour(
+        &self,
+        document: &Document,
+        part_index: usize,
+        contour_index: usize,
+    ) -> bool {
+        self.advance_and_publish();
+        if !self.motion_ok() || self.job_active() {
+            return false;
+        }
+        let Some(part) = document.parts.get(part_index) else {
+            return false;
+        };
+        let Some(contour) = part.contours.get(contour_index) else {
+            return false;
+        };
+        let mut single_part = part.clone();
+        single_part.contours = vec![contour.clone()];
+        single_part.selected = true;
+        let mut single_doc = document.clone();
+        single_doc.parts = vec![single_part];
+        if self.fsm.armed() && self.laser_enabled {
+            self.start(&single_doc, false);
+        } else {
+            self.dry_run(&single_doc);
+        }
+        self.job_active()
     }
 
     fn stop(&self, _wait: bool) {
         self.invalidate_starts();
-        let _ = self.advance();
+        self.advance_and_publish();
+        let fsm_active = self.job_active();
         let (was, mode, dur, disarm) = {
             let mut inner = self.inner.lock();
-            let was = self.job_active()
+            let was = fsm_active
                 && matches!(
                     inner.s.mode.as_str(),
                     "process" | "dry_run" | "frame" | "pause"
@@ -1372,14 +1729,31 @@ impl MachineApi for DemoController {
             } else {
                 inner.s.mode.clone()
             };
+            if was
+                && !inner.traj.is_empty()
+                && matches!(mode.as_str(), "process" | "dry_run" | "frame")
+            {
+                inner.stopped_checkpoint = Some(StoppedCheckpoint {
+                    traj: inner.traj.clone(),
+                    elapsed_s: inner.elapsed_s,
+                    mode: mode.clone(),
+                    emits: inner.emits,
+                    contour_idx: inner.s.current_contour,
+                });
+            }
             inner.traj.clear();
+            inner.is_homing = false;
             inner.elapsed_s = 0.0;
             inner.jog.clear();
+            inner.laser_until = 0.0;
             inner.s.mode = if inner.s.connected {
                 "ready".to_string()
             } else {
                 "offline".to_string()
             };
+            inner.s.progress = 0.0;
+            inner.s.current_contour = 0;
+            inner.s.total_contours = 0;
             inner.s.speed = 0.0;
             inner.s.elapsed_s = 0.0;
             inner.s.eta_s = 0.0;
@@ -1389,11 +1763,15 @@ impl MachineApi for DemoController {
             inner.snapshot_dirty = true;
             let dur = (self.clock)() - inner.job_t0;
             let disarm = inner.emits;
+            inner.emits = false;
             inner.keep_armed = false;
             (was, mode, dur, disarm)
         };
         if was {
             self.fsm.job_ended("stopped", disarm);
+        }
+        self.sync_safety_and_store();
+        if was {
             self.events.publish(MachineEvent::JobFinished {
                 mode,
                 ok: false,
@@ -1406,7 +1784,7 @@ impl MachineApi for DemoController {
     }
 
     fn step_backward(&self, length_mm: f64) {
-        let _ = self.advance();
+        self.advance_and_publish();
         let mut inner = self.inner.lock();
         if !inner.traj.is_empty() && inner.s.mode == "pause" {
             let cur_d = inner.traj.distance_at_time(inner.elapsed_s);
@@ -1426,12 +1804,13 @@ impl MachineApi for DemoController {
             };
             inner.s.current_contour = sample.contour_idx;
             inner.s.is_rapid = sample.is_rapid;
-            inner.snapshot_dirty = true;
+            inner.snapshot_dirty = false;
+            self.snapshot.store(Arc::new(inner.s.clone()));
         }
     }
 
     fn step_forward(&self, length_mm: f64) {
-        let _ = self.advance();
+        self.advance_and_publish();
         let mut inner = self.inner.lock();
         if !inner.traj.is_empty() && inner.s.mode == "pause" {
             let cur_d = inner.traj.distance_at_time(inner.elapsed_s);
@@ -1451,7 +1830,8 @@ impl MachineApi for DemoController {
             };
             inner.s.current_contour = sample.contour_idx;
             inner.s.is_rapid = sample.is_rapid;
-            inner.snapshot_dirty = true;
+            inner.snapshot_dirty = false;
+            self.snapshot.store(Arc::new(inner.s.clone()));
         }
     }
 

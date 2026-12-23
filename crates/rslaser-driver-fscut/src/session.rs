@@ -909,11 +909,38 @@ impl DriverSession for FscutSession {
         link: &mut dyn GuardedLink,
         duration_s: f64,
         power_pct: f64,
-        _token: StartGateToken,
+        token: StartGateToken,
     ) -> Result<(), HalError> {
-        self.manual_laser(link, true, power_pct)?;
-        self.clock.sleep(duration_s.clamp(0.0, 5.0));
-        self.manual_laser(link, false, 0.0)
+        if !token.emits() {
+            return Err(HalError::SafetyRefused(
+                "laser_test requires an emitting StartGateToken".to_string(),
+            ));
+        }
+        if let Err(err) = self.manual_laser(link, true, power_pct) {
+            let _ = self.manual_laser(link, false, 0.0);
+            return Err(err);
+        }
+        struct LaserOffGuard<'a> {
+            session: &'a mut FscutSession,
+            link: &'a mut dyn GuardedLink,
+            armed_off: bool,
+        }
+        impl Drop for LaserOffGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed_off {
+                    let _ = self.session.manual_laser(self.link, false, 0.0);
+                }
+            }
+        }
+        let mut guard = LaserOffGuard {
+            session: self,
+            link,
+            armed_off: true,
+        };
+        guard.session.clock.sleep(duration_s.clamp(0.0, 5.0));
+        let off_res = guard.session.manual_laser(guard.link, false, 0.0);
+        guard.armed_off = false;
+        off_res
     }
 
     fn stream_job(
@@ -937,14 +964,41 @@ impl DriverSession for FscutSession {
         let t0 = self.clock.monotonic();
 
         // Prepare FIFO
-        self.write_reg(link, F::REG_FIFO_CTRL, &[F::FIFO_CLEAR])?;
+        match self.write_reg(link, F::REG_FIFO_CTRL, &[F::FIFO_CLEAR]) {
+            Ok(()) => {}
+            Err(HalError::Preempted) => {
+                return Ok(StreamOutcome::Cancelled { cursor: None });
+            }
+            Err(e) => return Err(e),
+        }
         let total_items = payload.frames.len().max(1);
         let max_batch_words = 128usize;
-        let mut cursor_idx = 0usize;
+        let start_idx = options
+            .resume_from
+            .as_ref()
+            .and_then(|c| c.driver_native_index.map(|i| i as usize))
+            .unwrap_or(0)
+            .min(payload.frames.len());
+        let mut setup_frames: Vec<&Vec<u32>> = Vec::new();
+        if start_idx > 0 {
+            for item in &payload.frames[..start_idx] {
+                if item
+                    .first()
+                    .is_some_and(|h| (h & 0xFFFF) as u16 == Op::Sys as u16)
+                {
+                    let sub = item.get(1).copied().unwrap_or(0);
+                    if sub != SysCmd::JobReset as u32 && sub != SysCmd::Init as u32 {
+                        setup_frames.push(item);
+                    }
+                }
+            }
+        }
+        let mut setup_idx = 0usize;
+        let mut cursor_idx = start_idx;
         let mut started = false;
 
-        // Upload FIFO items in batches and start streaming once buffer fills or EOF reached.
-        while cursor_idx < payload.frames.len() {
+        // Upload preserved initial setup items (when resuming) plus remaining FIFO items.
+        while setup_idx < setup_frames.len() || cursor_idx < payload.frames.len() {
             if preempt.is_preempted(start_epoch) || !link.can_resend(start_halt) {
                 return Ok(StreamOutcome::Cancelled {
                     cursor: Some(JobCursor {
@@ -958,7 +1012,15 @@ impl DriverSession for FscutSession {
             words.push(self.fifo_seq);
             self.fifo_seq = self.fifo_seq.wrapping_add(1).max(1);
 
-            while cursor_idx < payload.frames.len() {
+            while setup_idx < setup_frames.len() {
+                let item = setup_frames[setup_idx];
+                if words.len() + item.len() > 1 + max_batch_words && words.len() > 1 {
+                    break;
+                }
+                words.extend_from_slice(item);
+                setup_idx += 1;
+            }
+            while setup_idx >= setup_frames.len() && cursor_idx < payload.frames.len() {
                 let item = &payload.frames[cursor_idx];
                 if words.len() + item.len() > 1 + max_batch_words && words.len() > 1 {
                     break;
@@ -992,8 +1054,18 @@ impl DriverSession for FscutSession {
             }
 
             if !started {
-                self.write_reg(link, F::REG_FIFO_CTRL, &[F::FIFO_START])?;
-                started = true;
+                match self.write_reg(link, F::REG_FIFO_CTRL, &[F::FIFO_START]) {
+                    Ok(()) => started = true,
+                    Err(HalError::Preempted) => {
+                        return Ok(StreamOutcome::Cancelled {
+                            cursor: Some(JobCursor {
+                                driver_native_index: Some(cursor_idx as u64),
+                                ..JobCursor::default()
+                            }),
+                        });
+                    }
+                    Err(e) => return Err(e),
+                }
             }
 
             // Pace batches against `max_buffer_ms` when streaming on live/sim hardware.
@@ -1038,6 +1110,14 @@ impl DriverSession for FscutSession {
 
             let ro = match self.read_regs(link, F::REG_STATUS_RO, F::N_STATUS_RO as u16) {
                 Ok(r) => r,
+                Err(HalError::Preempted) => {
+                    return Ok(StreamOutcome::Cancelled {
+                        cursor: Some(JobCursor {
+                            driver_native_index: Some(cursor_idx as u64),
+                            ..JobCursor::default()
+                        }),
+                    });
+                }
                 Err(HalError::LinkDown(msg)) => {
                     return Ok(StreamOutcome::Faulted(StreamFault {
                         reason: msg,

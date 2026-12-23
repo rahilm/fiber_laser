@@ -169,7 +169,28 @@ impl SecretStore {
             Ok(t) => t,
             Err(_) => return BTreeMap::new(),
         };
-        serde_json::from_str::<BTreeMap<String, String>>(&text).unwrap_or_default()
+        if text.trim().is_empty() {
+            return BTreeMap::new();
+        }
+        match serde_json::from_str::<BTreeMap<String, String>>(&text) {
+            Ok(map) => map,
+            Err(_) => {
+                let mut bad = self.path.as_os_str().to_os_string();
+                bad.push(".bad");
+                let mut dest = PathBuf::from(bad);
+                if dest.exists() {
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis();
+                    let mut alt = self.path.as_os_str().to_os_string();
+                    alt.push(format!(".bad.{ts}"));
+                    dest = PathBuf::from(alt);
+                }
+                let _ = fs::rename(&self.path, dest);
+                BTreeMap::new()
+            }
+        }
     }
 
     fn write_file(&self, data: &BTreeMap<String, String>) -> Result<(), SecretError> {

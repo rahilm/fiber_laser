@@ -1884,6 +1884,7 @@ fn apply_to_layer_with_meta(
         "technology",
         "category",
         "co2",
+        "overrides",
     ] {
         layer.extra.shift_remove(stale);
     }
@@ -1982,6 +1983,17 @@ pub fn apply_craft(tech: &Technology, doc: &mut Document) {
         }
         if let Some(lo) = tech.craft_defaults.get("lead_out") {
             apply_lead_json(&mut part.craft.lead_out, lo);
+        }
+        if let Some(mj) = tech.craft_defaults.get("micro_joint") {
+            part.craft
+                .extra
+                .insert("micro_joint".to_string(), mj.clone());
+            if let Some(len) = mj.get("length").and_then(Value::as_f64)
+                && len.is_finite()
+                && len > 0.0
+            {
+                part.craft.joint_width = Some(len);
+            }
         }
     }
 }

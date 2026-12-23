@@ -374,12 +374,16 @@ fn parse_len_px(s: Option<&str>, ref_len: f64, default: f64) -> f64 {
     let Ok(val) = raw[..i].parse::<f64>() else {
         return default;
     };
+    if !val.is_finite() {
+        return default;
+    }
     let unit = raw[i..].trim();
-    if unit == "%" {
+    let res = if unit == "%" {
         val / 100.0 * ref_len
     } else {
         val * unit_factor_px(unit)
-    }
+    };
+    if res.is_finite() { res } else { default }
 }
 
 fn parse_len_mm(s: Option<&str>) -> Option<f64> {
@@ -468,7 +472,7 @@ fn viewport_transform(
     let sy0 = h / vh;
     let parts: Vec<&str> = par.unwrap_or("xMidYMid meet").split_whitespace().collect();
     let align = parts.first().copied().unwrap_or("xMidYMid");
-    let (sx, sy, tx, ty) = if align != "none" && align.len() >= 8 {
+    let (sx, sy, tx, ty) = if align != "none" && align.len() >= 8 && align.is_ascii() {
         let slice = parts.get(1).copied() == Some("slice");
         let s = if slice { sx0.max(sy0) } else { sx0.min(sy0) };
         let fx = match &align[..4] {
@@ -580,8 +584,9 @@ impl SubpathBuilder {
     }
 
     fn bezier(&mut self, ctrl: &[Point]) {
+        const MAX_BEZIER_PTS: usize = 16_384;
         let mut out = vec![ctrl[0]];
-        bezier_flat(ctrl, self.tol_px, &mut out, 0);
+        bezier_flat(ctrl, self.tol_px, &mut out, 0, MAX_BEZIER_PTS);
         if let Some(last) = out.last_mut() {
             *last = *ctrl.last().unwrap();
         }
@@ -649,9 +654,13 @@ impl SubpathBuilder {
     }
 }
 
-fn bezier_flat(ctrl: &[Point], tol: f64, out: &mut Vec<Point>, depth: usize) {
+fn bezier_flat(ctrl: &[Point], tol: f64, out: &mut Vec<Point>, depth: usize, max_pts: usize) {
     let a = ctrl[0];
     let b = *ctrl.last().unwrap();
+    if out.len() >= max_pts {
+        out.push(b);
+        return;
+    }
     let dx = b.x - a.x;
     let dy = b.y - a.y;
     let len = dx.hypot(dy);
@@ -683,8 +692,8 @@ fn bezier_flat(ctrl: &[Point], tol: f64, out: &mut Vec<Point>, depth: usize) {
         pts = next;
     }
     right.reverse();
-    bezier_flat(&left, tol, out, depth + 1);
-    bezier_flat(&right, tol, out, depth + 1);
+    bezier_flat(&left, tol, out, depth + 1, max_pts);
+    bezier_flat(&right, tol, out, depth + 1, max_pts);
 }
 
 fn full_circle_if_closed(segs: &[Segment]) -> Option<Arc> {
@@ -870,7 +879,10 @@ impl<'a> PathTokenizer<'a> {
                 self.pos = saved;
             }
         }
-        self.src[start..self.pos].parse::<f64>().ok()
+        self.src[start..self.pos]
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
     }
 
     fn next_flag(&mut self) -> Option<bool> {
@@ -1167,6 +1179,17 @@ struct SvgWalker<'a> {
 }
 
 impl<'a> SvgWalker<'a> {
+    fn local_tol_px(&self, cur_m: Affine) -> f64 {
+        let sx = cur_m[0].hypot(cur_m[1]);
+        let sy = cur_m[2].hypot(cur_m[3]);
+        let cur_m_scale = sx.max(sy);
+        if cur_m_scale > 1.0 && cur_m_scale.is_finite() {
+            self.tol_px / cur_m_scale.max(1e-9)
+        } else {
+            self.tol_px
+        }
+    }
+
     fn emit_subpaths(&mut self, subpaths: Vec<(Vec<Segment>, bool)>) -> Result<(), SvgError> {
         let mut total_segs = self.loose.len();
         for c in &self.contours {
@@ -1370,7 +1393,7 @@ impl<'a> SvgWalker<'a> {
                         &d,
                         cur_m,
                         self.world,
-                        self.tol_px,
+                        self.local_tol_px(cur_m),
                         self.opts.preserve_arcs,
                     );
                     self.emit_subpaths(subs)?;
@@ -1385,8 +1408,11 @@ impl<'a> SvgWalker<'a> {
                     0.0,
                 );
                 if r > 0.0 {
-                    let mut sb =
-                        SubpathBuilder::new(self.world, self.tol_px, self.opts.preserve_arcs);
+                    let mut sb = SubpathBuilder::new(
+                        self.world,
+                        self.local_tol_px(cur_m),
+                        self.opts.preserve_arcs,
+                    );
                     let c = apply(cur_m, Point::new(cx, cy));
                     let u = apply_lin(cur_m, Point::new(r, 0.0));
                     let v = apply_lin(cur_m, Point::new(0.0, r));
@@ -1403,8 +1429,11 @@ impl<'a> SvgWalker<'a> {
                 let rx = parse_len_px(node.attribute("rx"), vw, 0.0);
                 let ry = parse_len_px(node.attribute("ry"), vh, 0.0);
                 if rx > 0.0 && ry > 0.0 {
-                    let mut sb =
-                        SubpathBuilder::new(self.world, self.tol_px, self.opts.preserve_arcs);
+                    let mut sb = SubpathBuilder::new(
+                        self.world,
+                        self.local_tol_px(cur_m),
+                        self.opts.preserve_arcs,
+                    );
                     let c = apply(cur_m, Point::new(cx, cy));
                     let u = apply_lin(cur_m, Point::new(rx, 0.0));
                     let v = apply_lin(cur_m, Point::new(0.0, ry));
@@ -1454,7 +1483,7 @@ impl<'a> SvgWalker<'a> {
                         d,
                         cur_m,
                         self.world,
-                        self.tol_px,
+                        self.local_tol_px(cur_m),
                         self.opts.preserve_arcs,
                     );
                     self.emit_subpaths(subs)?;

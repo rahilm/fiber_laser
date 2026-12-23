@@ -144,6 +144,8 @@ impl Emitter {
             0
         };
         let d_byte: u8 = if on { d.clamp(0, 255) as u8 } else { 0 };
+        let dx = dx.clamp(-127, 127);
+        let dy = dy.clamp(-127, 127);
         self.starts.push(self.wire.len());
         let item = frames::encode_step(dx as i8, dy as i8, f, d_byte, pw)
             .expect("step delta clamped to -127..=127");
@@ -186,9 +188,8 @@ impl Emitter {
     ) {
         let (dx, dy) = self.quantise(x, y);
         let max_d = dx.abs().max(dy.abs());
-        let n = ((max_d as f64) / (self.machine.max_step as f64))
-            .ceil()
-            .max(1.0) as i64;
+        let max_step = self.machine.max_step.clamp(1, 127);
+        let n = ((max_d as f64) / (max_step as f64)).ceil().max(1.0) as i64;
         self.overspeed += (n - 1) as usize;
         let mut px = 0i64;
         let mut py = 0i64;
@@ -214,12 +215,21 @@ impl Emitter {
 pub fn gap_flags(arc_lengths: &[f64], gaps: &[(f64, f64)]) -> Vec<bool> {
     let n = arc_lengths.len();
     let mut out = vec![false; n];
+    if n == 0 {
+        return out;
+    }
     for &(a, b) in gaps {
+        if b <= a {
+            continue;
+        }
         let ia = arc_lengths.partition_point(|&s| s < a);
         if ia >= n {
             continue;
         }
         let ib = arc_lengths.partition_point(|&s| s < b).min(n - 1);
+        if ib < ia {
+            continue;
+        }
         for flag in &mut out[ia..=ib] {
             *flag = true;
         }

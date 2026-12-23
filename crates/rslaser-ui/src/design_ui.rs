@@ -2,6 +2,7 @@
 //! with transform/layer/lead/kerf/craft controls + live `LeadDiagram`, and CAD/CAM
 //! quick parameter dialogs (Array, Offset/Fillet, Align/Distribute, 9-anchor Size, Text, QR).
 
+use crate::shell::{ThemeTokens, current_theme_from_ctx};
 use crate::widgets::{InheritedField, LeadDiagram, N_LAYERS, layer_color};
 use egui::{
     Align2, Color32, CornerRadius, Id, Pos2, Rect, RichText, Role, Sense, WidgetInfo, pos2, vec2,
@@ -31,9 +32,10 @@ pub fn show_empty_canvas_welcome(ui: &mut egui::Ui, canvas_rect: Rect) -> Option
             canvas_rect.center().y - if compact { 64.0 } else { 96.0 },
         ))
         .show(ui.ctx(), |ui| {
+            let tokens = ThemeTokens::for_theme(current_theme_from_ctx(ui.ctx()));
             egui::Frame::new()
                 .fill(ui.visuals().panel_fill.gamma_multiply(0.96))
-                .stroke(egui::Stroke::new(1.0, Color32::from_gray(88)))
+                .stroke(egui::Stroke::new(1.0, tokens.border))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(egui::Margin::same(if compact { 12 } else { 18 }))
                 .show(ui, |ui| {

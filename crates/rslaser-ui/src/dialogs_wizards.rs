@@ -11,6 +11,7 @@
 
 use crate::commands_catalog::{self, SETTINGS_PAGES};
 use crate::safety_chrome::STOP_RED_FILL;
+use crate::shell::{ThemeTokens, current_theme_from_ctx};
 use crate::widgets::{CurvePlot, OutlineView};
 use egui::{Align, Color32, ColorImage, Layout, RichText, Role, TextureOptions, WidgetInfo, vec2};
 use rslaser_diag_report::bundle::{BundleEntry, BundleSources, contents, write_bundle};
@@ -491,6 +492,7 @@ impl WizardDialog {
                         }
                         if ui
                             .add_enabled(self.step_index > 0, egui::Button::new("<- Back"))
+                            .on_disabled_hover_text("Already on the first step")
                             .clicked()
                         {
                             self.step_index -= 1;
@@ -577,6 +579,7 @@ impl SettingsImportDialog {
                             !self.parsed_entries.is_empty(),
                             egui::Button::new("Apply Imported Settings"),
                         )
+                        .on_disabled_hover_text("Browse and load a CypCut XML file first")
                         .clicked()
                     {
                         action = WizardAction::ApplyImportedParams(self.parsed_entries.clone());
@@ -686,10 +689,11 @@ impl SettingsDialog {
                             .desired_width((ui.available_width() - 220.0).max(160.0)),
                     );
                     if mode == UserMode::Operator {
+                        let tokens = ThemeTokens::for_theme(current_theme_from_ctx(ui.ctx()));
                         ui.label(
                             RichText::new("Operator: read-only except General/Units/Display")
                                 .small()
-                                .color(Color32::from_rgb(0xE6, 0x9F, 0x00)),
+                                .color(tokens.warning),
                         );
                     }
                 });
@@ -1687,6 +1691,7 @@ impl BitmapDialog {
                     let can_add = self.source_gray.is_some();
                     if ui
                         .add_enabled(can_add, egui::Button::new("Add to drawing"))
+                        .on_disabled_hover_text("Load a source image first")
                         .clicked()
                     {
                         match self.build_raster_part() {
@@ -2200,9 +2205,10 @@ impl SafetyIoDialog {
         let is_fault = matches!(safety_state, SafetyState::Fault(_));
         let is_offline = !connected || matches!(safety_state, SafetyState::Offline { .. });
         let is_armed = safety_state.is_armed();
-        let ok_col = Color32::from_rgb(0x66, 0xBB, 0x6A);
-        let warn_col = Color32::from_rgb(0xE6, 0x9F, 0x00);
-        let err_col = Color32::from_rgb(0xEF, 0x53, 0x50);
+        let tokens = ThemeTokens::for_theme(current_theme_from_ctx(ctx));
+        let ok_col = tokens.success;
+        let warn_col = tokens.warning;
+        let err_col = tokens.danger;
 
         let (estop_txt, estop_col) = if is_fault {
             ("FAULT / TRIPPED", err_col)
@@ -2324,7 +2330,7 @@ impl Default for ApiSettingsDialog {
             open: false,
             enabled: false,
             bind_host: "127.0.0.1".to_string(),
-            port: 8484,
+            port: 8766,
             bearer_token: String::new(),
             read_only_monitor: true,
             intake_approval_required: true,
@@ -2375,6 +2381,9 @@ impl ApiSettingsDialog {
                         &mut self.intake_approval_required,
                         "Require operator approval for intake jobs (safety invariant)",
                     ),
+                )
+                .on_disabled_hover_text(
+                    "Always enforced: external intake jobs require operator approval",
                 );
                 if !self.status_msg.is_empty() {
                     ui.label(RichText::new(&self.status_msg).small().weak());
@@ -2923,9 +2932,8 @@ impl DiagProgramDialog {
 
                 ui.separator();
                 if !self.error_msg.is_empty() {
-                    ui.label(
-                        RichText::new(&self.error_msg).color(Color32::from_rgb(0xEF, 0x53, 0x50)),
-                    );
+                    let tokens = ThemeTokens::for_theme(current_theme_from_ctx(ui.ctx()));
+                    ui.label(RichText::new(&self.error_msg).color(tokens.danger));
                 } else if let Some(ref prog) = self.generated {
                     ui.label(
                         RichText::new(format!(
@@ -2998,6 +3006,7 @@ impl DiagProgramDialog {
                             self.generated.is_some(),
                             egui::Button::new("Run in Simulator"),
                         )
+                        .on_disabled_hover_text("Generate a valid diagnostic program first")
                         .clicked()
                     {
                         run_program = self.generated.clone();
@@ -3272,14 +3281,18 @@ impl HelpBrowser {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     let can_back = self.history_pos > 0;
-                    let back_btn = ui.add_enabled(can_back, egui::Button::new("Back"));
+                    let back_btn = ui
+                        .add_enabled(can_back, egui::Button::new("Back"))
+                        .on_disabled_hover_text("No earlier help topic in history");
                     back_btn.widget_info(|| WidgetInfo::labeled(Role::Button, can_back, "Back"));
                     if back_btn.clicked() {
                         self.go_back();
                     }
 
                     let can_fwd = self.history_pos + 1 < self.history.len();
-                    let fwd_btn = ui.add_enabled(can_fwd, egui::Button::new("Forward"));
+                    let fwd_btn = ui
+                        .add_enabled(can_fwd, egui::Button::new("Forward"))
+                        .on_disabled_hover_text("No later help topic in history");
                     fwd_btn.widget_info(|| WidgetInfo::labeled(Role::Button, can_fwd, "Forward"));
                     if fwd_btn.clicked() {
                         self.go_forward();
@@ -3420,6 +3433,7 @@ fn is_numbered_list_item(line: &str) -> Option<(&str, &str)> {
 }
 
 fn render_markdown(ui: &mut egui::Ui, md: &str, query_lower: &str) -> Option<String> {
+    let tokens = ThemeTokens::for_theme(current_theme_from_ctx(ui.ctx()));
     let clean_md = sanitize_md_glyphs(md);
     let lines: Vec<&str> = clean_md.lines().collect();
     let mut clicked_link = None;
@@ -3440,7 +3454,8 @@ fn render_markdown(ui: &mut egui::Ui, md: &str, query_lower: &str) -> Option<Str
                 RichText::new(raw_line)
                     .monospace()
                     .small()
-                    .background_color(Color32::from_rgb(0x1E, 0x22, 0x2A)),
+                    .color(tokens.text)
+                    .background_color(tokens.alt_base),
             );
             i += 1;
             continue;
@@ -3521,7 +3536,8 @@ fn render_markdown(ui: &mut egui::Ui, md: &str, query_lower: &str) -> Option<Str
             );
         } else if let Some(bq) = trimmed.strip_prefix("> ") {
             egui::Frame::new()
-                .fill(Color32::from_rgb(0x22, 0x28, 0x32))
+                .fill(tokens.alt_base)
+                .stroke(egui::Stroke::new(1.0, tokens.border))
                 .inner_margin(egui::Margin::symmetric(8, 3))
                 .show(ui, |ui| {
                     if let Some(link) = render_inline_md(ui, bq, query_lower) {
@@ -3668,11 +3684,14 @@ fn sanitize_help_glyphs(s: &str) -> String {
 }
 
 fn render_inline_md(ui: &mut egui::Ui, line: &str, query_lower: &str) -> Option<String> {
+    let tokens = ThemeTokens::for_theme(current_theme_from_ctx(ui.ctx()));
     let clean_line = sanitize_help_glyphs(line);
     let highlight =
         !query_lower.is_empty() && clean_line.to_ascii_lowercase().contains(query_lower);
-    let hl_col = Color32::from_rgb(0xFF, 0xD4, 0x00);
-    let code_bg = Color32::from_rgb(0x20, 0x25, 0x2E);
+    let hl_bg = tokens.warning_fill;
+    let hl_fg = tokens.on_warning;
+    let code_bg = tokens.alt_base;
+    let code_fg = tokens.text;
     let spans = parse_inline_md_spans(&clean_line);
 
     if spans.len() == 1
@@ -3680,7 +3699,7 @@ fn render_inline_md(ui: &mut egui::Ui, line: &str, query_lower: &str) -> Option<
     {
         let rt = RichText::new(txt);
         let rt = if highlight {
-            rt.strong().color(hl_col)
+            rt.strong().color(hl_fg).background_color(hl_bg)
         } else {
             rt
         };
@@ -3695,21 +3714,34 @@ fn render_inline_md(ui: &mut egui::Ui, line: &str, query_lower: &str) -> Option<
             match sp {
                 InlineSpan::Plain(txt) => {
                     let rt = RichText::new(txt);
-                    ui.label(if highlight { rt.color(hl_col) } else { rt });
+                    ui.label(if highlight {
+                        rt.color(hl_fg).background_color(hl_bg)
+                    } else {
+                        rt
+                    });
                 }
                 InlineSpan::Bold(txt) => {
                     let rt = RichText::new(txt).strong();
-                    ui.label(if highlight { rt.color(hl_col) } else { rt });
+                    ui.label(if highlight {
+                        rt.color(hl_fg).background_color(hl_bg)
+                    } else {
+                        rt
+                    });
                 }
                 InlineSpan::Italic(txt) => {
                     let rt = RichText::new(txt).italics();
-                    ui.label(if highlight { rt.color(hl_col) } else { rt });
+                    ui.label(if highlight {
+                        rt.color(hl_fg).background_color(hl_bg)
+                    } else {
+                        rt
+                    });
                 }
                 InlineSpan::Code(txt) => {
                     ui.label(
                         RichText::new(format!(" {txt} "))
                             .monospace()
                             .small()
+                            .color(code_fg)
                             .background_color(code_bg),
                     );
                 }

@@ -14,7 +14,7 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -336,6 +336,8 @@ pub struct GamepadPendantService {
     tx: Option<Sender<ServiceMsg>>,
     manual: Option<Mutex<ManualCore>>,
     stop_flag: Arc<AtomicBool>,
+    epoch: Instant,
+    last_mpg_tick_ms: Arc<AtomicU64>,
     thread: Mutex<Option<JoinHandle<()>>>,
     stopped: AtomicBool,
 }
@@ -358,6 +360,8 @@ impl GamepadPendantService {
         let config_cache = Arc::new(Mutex::new(clamped.clone()));
         let (tx, rx): (Sender<ServiceMsg>, Receiver<ServiceMsg>) = unbounded();
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let epoch = Instant::now();
+        let last_mpg_tick_ms = Arc::new(AtomicU64::new(0));
 
         let mut core = ManualCore::new(
             backend,
@@ -367,16 +371,17 @@ impl GamepadPendantService {
             Arc::clone(&config_cache),
         );
         let thread_stop = Arc::clone(&stop_flag);
+        let thread_tick_ms = Arc::clone(&last_mpg_tick_ms);
         let handle = std::thread::Builder::new()
             .name("gamepad-mpg".to_string())
             .spawn(move || {
-                let start = Instant::now();
                 while !thread_stop.load(Ordering::SeqCst) {
                     while let Ok(msg) = rx.try_recv() {
                         core.apply_message(msg);
                     }
-                    let now_ms = start.elapsed().as_millis() as u64;
+                    let now_ms = epoch.elapsed().as_millis() as u64;
                     let _ = core.step_once(now_ms);
+                    thread_tick_ms.store(now_ms, Ordering::Release);
                     std::thread::sleep(Duration::from_millis(POLL_INTERVAL_MS));
                 }
                 while let Ok(msg) = rx.try_recv() {
@@ -392,6 +397,8 @@ impl GamepadPendantService {
             tx: Some(tx),
             manual: None,
             stop_flag,
+            epoch,
+            last_mpg_tick_ms,
             thread: Mutex::new(Some(handle)),
             stopped: AtomicBool::new(false),
         })
@@ -419,15 +426,27 @@ impl GamepadPendantService {
             tx: None,
             manual: Some(Mutex::new(core)),
             stop_flag: Arc::new(AtomicBool::new(false)),
+            epoch: Instant::now(),
+            last_mpg_tick_ms: Arc::new(AtomicU64::new(0)),
             thread: Mutex::new(None),
             stopped: AtomicBool::new(false),
         }
     }
 
+    /// Age (ms) since the `gamepad-mpg` polling thread last completed a tick.
+    pub fn mpg_tick_age_ms(&self) -> u64 {
+        let now_ms = self.epoch.elapsed().as_millis() as u64;
+        let last_ms = self.last_mpg_tick_ms.load(Ordering::Acquire);
+        now_ms.saturating_sub(last_ms)
+    }
+
     /// Advance a manually-stepped service by one deterministic poll cycle.
     pub fn step_once(&self, now_ms: u64) -> Arc<GamepadHudSnapshot> {
         if let Some(core) = &self.manual {
-            core.lock().step_once(now_ms)
+            let snap = core.lock().step_once(now_ms);
+            self.last_mpg_tick_ms
+                .store(self.epoch.elapsed().as_millis() as u64, Ordering::Release);
+            snap
         } else {
             self.snapshot()
         }

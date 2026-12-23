@@ -48,6 +48,12 @@ pub fn apply_flycut(
     circle_params: Option<&CircleFlyParams>,
     line_params: Option<&LineFlyParams>,
 ) -> usize {
+    let owners: Vec<(usize, usize)> = doc
+        .parts
+        .iter()
+        .enumerate()
+        .flat_map(|(pi, p)| (0..p.contours.len()).map(move |ci| (pi, ci)))
+        .collect();
     let flat: Vec<_> = doc
         .parts
         .iter()
@@ -57,27 +63,73 @@ pub fn apply_flycut(
         return 0;
     }
     let mut created = 0usize;
+    let mut used_flat = vec![false; flat.len()];
+    let mut new_parts = Vec::new();
+    let default_layer = doc.parts.first().map_or(1, |p| p.craft.layer);
     if let Some(cp) = circle_params {
-        let (paths, _used) = circle_fly(&flat, cp);
+        let (paths, used) = circle_fly(&flat, cp);
         if !paths.is_empty() {
+            for idx in used {
+                if let Some(slot) = used_flat.get_mut(idx) {
+                    *slot = true;
+                }
+            }
             created += paths.len();
-            let layer = doc.parts.first().map_or(1, |p| p.craft.layer);
             let mut craft = rslaser_model::Craft::default();
-            craft.layer = layer;
+            craft.layer = default_layer;
             let contours = paths.into_iter().map(|sp| sp.contour).collect();
-            doc.parts.push(Part::new("circle_fly", contours, craft));
+            new_parts.push(Part::new("circle_fly", contours, craft));
         }
     }
     if let Some(lp) = line_params {
-        let (paths, _used) = line_fly(&flat, lp);
+        let avail_idx: Vec<usize> = used_flat
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &u)| (!u).then_some(i))
+            .collect();
+        let avail: Vec<_> = avail_idx.iter().map(|&i| flat[i].clone()).collect();
+        let (paths, used) = line_fly(&avail, lp);
         if !paths.is_empty() {
+            for idx in used {
+                if let Some(&orig) = avail_idx.get(idx) {
+                    used_flat[orig] = true;
+                }
+            }
             created += paths.len();
-            let layer = doc.parts.first().map_or(1, |p| p.craft.layer);
             let mut craft = rslaser_model::Craft::default();
-            craft.layer = layer;
+            craft.layer = default_layer;
             let contours = paths.into_iter().map(|sp| sp.contour).collect();
-            doc.parts.push(Part::new("line_fly", contours, craft));
+            new_parts.push(Part::new("line_fly", contours, craft));
         }
+    }
+    if created > 0 {
+        let mut remove_per_part: Vec<Vec<bool>> = doc
+            .parts
+            .iter()
+            .map(|p| vec![false; p.contours.len()])
+            .collect();
+        for (fi, &is_used) in used_flat.iter().enumerate() {
+            if is_used {
+                let (pi, ci) = owners[fi];
+                remove_per_part[pi][ci] = true;
+            }
+        }
+        let mut kept_parts = Vec::with_capacity(doc.parts.len() + new_parts.len());
+        for (pi, mut part) in doc.parts.drain(..).enumerate() {
+            let flags = &remove_per_part[pi];
+            let mut ci = 0usize;
+            part.contours.retain(|_| {
+                let keep = !flags[ci];
+                ci += 1;
+                keep
+            });
+            if !part.contours.is_empty() || part.raster.is_some() {
+                kept_parts.push(part);
+            }
+        }
+        kept_parts.extend(new_parts);
+        doc.parts = kept_parts;
+        doc.extra.shift_remove("order");
     }
     created
 }

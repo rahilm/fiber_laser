@@ -45,14 +45,14 @@ impl SvgSegment {
                 start,
                 end,
                 center,
-                cw: _,
+                cw,
             } => {
                 let r = (start.x - center.x).hypot(start.y - center.y);
                 let is_full = (start.x - end.x).abs() <= 1e-9 && (start.y - end.y).abs() <= 1e-9;
                 if is_full {
                     (center.x - r, center.y - r, center.x + r, center.y + r)
                 } else {
-                    let pts = flatten_arc(start, end, center, false, (r * 0.01).max(0.25));
+                    let pts = flatten_arc(start, end, center, cw, (r * 0.01).max(0.25));
                     pts_bbox(&pts).unwrap_or((start.x, start.y, end.x, end.y))
                 }
             }
@@ -481,7 +481,7 @@ impl SheetSvgCache {
             let bb = self
                 .parts
                 .iter()
-                .filter(|cp| !cp.part.contours.is_empty())
+                .filter(|cp| cp.part.contours.iter().any(|c| !c.segments.is_empty()))
                 .map(|cp| cp.bbox)
                 .reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3)))
                 .unwrap_or((0.0, 0.0, 0.0, 0.0));

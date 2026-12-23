@@ -780,7 +780,7 @@ fn solve_sheet_pass(
                 req_remaining[pidx]
             };
             while need > 0 {
-                if is_cancelled(cancel) || (!records.is_empty() && Instant::now() >= deadline) {
+                if is_cancelled(cancel) || Instant::now() >= deadline {
                     break;
                 }
                 let mut placed_here = false;
@@ -984,11 +984,12 @@ pub fn nest_jagua_with_config(
 
     let mut result = NestResult::default();
     let mut notes = Vec::new();
-    let resolved_gravity = if config.gravity == NestGravity::Auto {
+    let mut resolved_gravity = if config.gravity == NestGravity::Auto {
         NestGravity::Left
     } else {
         config.gravity
     };
+    let mut recorded_auto_gravity = false;
 
     if prepared.is_empty() || sheets.is_empty() {
         return Ok((result, false, resolved_gravity, notes));
@@ -1114,12 +1115,16 @@ pub fn nest_jagua_with_config(
                     best = Some((solve, grav));
                 }
             }
-            let Some((chosen, _used_grav)) = best else {
+            let Some((chosen, used_grav)) = best else {
                 break;
             };
             let placed_sheet: usize = chosen.total_placed.iter().sum();
             if placed_sheet == 0 {
                 break;
+            }
+            if config.gravity == NestGravity::Auto && !recorded_auto_gravity {
+                resolved_gravity = used_grav;
+                recorded_auto_gravity = true;
             }
             for i in 0..prepared.len() {
                 req_remaining[i] = req_remaining[i].saturating_sub(chosen.req_placed[i]);

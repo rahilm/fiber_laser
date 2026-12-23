@@ -320,8 +320,8 @@ fn addon_repo_dir() -> PathBuf {
             let packer = root
                 .join("sdk/rsplugin-packer/target/release")
                 .join(format!("rsplugin-packer{ext}"));
-            let onshape_out = out.join("rslaser-onshape-0.1.0.rsplugin");
-            let gamepad_out = out.join(format!("rslaser-gamepad-0.1.0-{platform}.rsplugin"));
+            let onshape_out = out.join("rslaser-onshape-0.2.0.rsplugin");
+            let gamepad_out = out.join(format!("rslaser-gamepad-0.2.0-{platform}.rsplugin"));
             let gamepad_bin = root
                 .join("plugins/rslaser-gamepad/target/release")
                 .join(format!("rslaser-gamepad-addon{ext}"));
@@ -394,20 +394,25 @@ fn spawn_addon_http_repo() -> (String, Arc<AtomicBool>, std::thread::JoinHandle<
     let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     files.insert(index_name.to_string(), index_bytes);
 
-    let onshape_file = "rslaser-onshape-0.1.0.rsplugin";
-    files.insert(
-        onshape_file.to_string(),
-        std::fs::read(repo_dir.join(onshape_file)).expect("missing prebuilt onshape .rsplugin"),
-    );
-
-    let gamepad_file = format!("rslaser-gamepad-0.1.0-{}.rsplugin", current_host_platform());
-    let gamepad_path = repo_dir.join(&gamepad_file);
-    if gamepad_path.exists() {
-        files.insert(
-            gamepad_file,
-            std::fs::read(&gamepad_path).expect("read prebuilt gamepad .rsplugin"),
-        );
+    let mut has_onshape = false;
+    for entry in std::fs::read_dir(&repo_dir).expect("read prebuilt addon repo dir") {
+        let entry = entry.expect("dir entry");
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.ends_with(".rsplugin") {
+            if name.starts_with("rslaser-onshape-") {
+                has_onshape = true;
+            }
+            files.insert(
+                name,
+                std::fs::read(entry.path()).expect("read prebuilt .rsplugin"),
+            );
+        }
     }
+    assert!(
+        has_onshape,
+        "missing prebuilt onshape .rsplugin in {}",
+        repo_dir.display()
+    );
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();

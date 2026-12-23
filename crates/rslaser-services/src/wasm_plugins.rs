@@ -42,7 +42,7 @@ pub mod wit {
 pub const MANIFEST_NAME: &str = "rslaser-plugin.toml";
 pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 pub const MAX_HTTP_REDIRECTS: usize = 5;
-pub const MAX_HTTP_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
+pub const MAX_HTTP_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
 pub const DEFAULT_FUEL_LIMIT: u64 = 10_000_000;
 pub const RESERVED_COMMAND_PREFIXES: [&str; 3] = ["run.", "shell.", "workspace."];
 
@@ -599,7 +599,7 @@ impl WasmHostState {
     /// Validate `host-http.request` URL scheme (HTTPS except loopback), credential absence,
     /// and host allowlist match.
     pub fn check_http_url(&mut self, url: &str) -> Result<(), PluginError> {
-        if self.policy.permissions.network.is_empty() {
+        if self.policy.permissions.network.is_empty() && self.policy.granted_hosts.is_empty() {
             self.audit("host-http", "request", false, "missing permissions.network");
             return Err(PluginError::PermissionDenied(
                 "permissions.network is empty".to_string(),
@@ -672,6 +672,11 @@ impl WasmHostState {
     ) -> Result<wit::rslaser::plugin::types::HttpResponse, PluginError> {
         let mut current_url = url.to_string();
         let mut current_headers = headers;
+        let manual_redirect = current_headers.iter().any(|(k, _)| {
+            k.eq_ignore_ascii_case("on-nonce")
+                || k.eq_ignore_ascii_case("x-rslaser-manual-redirect")
+        });
+        current_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("x-rslaser-manual-redirect"));
         let mut current_method = method.to_ascii_uppercase();
         let mut current_body = body;
         let agent = build_http_agent();
@@ -761,6 +766,42 @@ impl WasmHostState {
             let mut resp = send_res.map_err(|e| PluginError::NetworkBlocked(e.to_string()))?;
             let status = resp.status().as_u16();
             if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                if manual_redirect {
+                    if let Some(loc) = resp.headers().get("location").and_then(|v| v.to_str().ok())
+                    {
+                        let next_url = resolve_redirect_url(&current_url, loc);
+                        self.check_http_url(&next_url)?;
+                    }
+                    let resp_headers: Vec<(String, String)> = resp
+                        .headers()
+                        .iter()
+                        .filter_map(|(k, v)| {
+                            v.to_str().ok().map(|vs| (k.to_string(), vs.to_string()))
+                        })
+                        .collect();
+                    let mut buf = Vec::new();
+                    resp.body_mut()
+                        .as_reader()
+                        .take(MAX_HTTP_RESPONSE_BYTES + 1)
+                        .read_to_end(&mut buf)?;
+                    if (buf.len() as u64) > MAX_HTTP_RESPONSE_BYTES {
+                        return Err(PluginError::NetworkBlocked(
+                            "HTTP response exceeded size cap".to_string(),
+                        ));
+                    }
+                    self.audit(
+                        "host-http",
+                        "request",
+                        true,
+                        format!("{current_method} {current_url} -> {status} (manual redirect)"),
+                    );
+                    return Ok(wit::rslaser::plugin::types::HttpResponse {
+                        status,
+                        headers: resp_headers,
+                        body: buf,
+                        final_url: current_url,
+                    });
+                }
                 if hop >= MAX_HTTP_REDIRECTS {
                     return Err(PluginError::NetworkBlocked(
                         "maximum HTTP redirect limit exceeded".to_string(),
@@ -777,6 +818,8 @@ impl WasmHostState {
                 if next_host != prev_host {
                     current_headers.retain(|(k, _)| {
                         !k.eq_ignore_ascii_case("authorization")
+                            && !k.eq_ignore_ascii_case("proxy-authorization")
+                            && !k.eq_ignore_ascii_case("x-api-key")
                             && !k.eq_ignore_ascii_case("cookie")
                     });
                 }
@@ -1035,6 +1078,24 @@ impl wit::rslaser::plugin::host_config::Host for WasmHostState {
                 .as_secs();
             self.audit("host-config", "get-setting", true, format!("read '{key}'"));
             return Ok(secs.to_string());
+        }
+        if key == "__host.random_hex" {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NONCE_COUNTER: AtomicU64 = AtomicU64::new(0);
+            let seq = NONCE_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let rnd = uuid::Uuid::new_v4();
+            let mut hasher = Sha256::new();
+            hasher.update(rnd.as_bytes());
+            hasher.update(seq.to_le_bytes());
+            hasher.update(nanos.to_le_bytes());
+            hasher.update(self.policy.plugin_id.as_bytes());
+            let hex = hex_encode(&hasher.finalize()[..16]);
+            self.audit("host-config", "get-setting", true, format!("read '{key}'"));
+            return Ok(hex);
         }
         let val = self.config_values.get(&key).cloned().unwrap_or(Value::Null);
         self.audit("host-config", "get-setting", true, format!("read '{key}'"));

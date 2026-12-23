@@ -523,7 +523,16 @@ impl DriverSession for GrblHalSession {
     }
 
     fn poll_telemetry(&mut self, link: &mut dyn GuardedLink) -> Result<DriverTelemetry, HalError> {
-        self.send_checked_rt(link, RT_STATUS_QUERY)?;
+        let buf = [RT_STATUS_QUERY];
+        let cmd = link.check_and_audit(&buf)?;
+        match link.write_stream_preemptible(&buf, 1) {
+            Ok(_) => {}
+            Err(HalError::Preempted) if cmd == Cmd::READ => {
+                // Keep read-only 1-byte '?' status polling responsive while halt-latched / idle.
+                link.write_priority_halt(&buf)?;
+            }
+            Err(e) => return Err(e),
+        }
         let st = self.wait_for_status(link, self.link_timeout)?;
         self.update_telemetry_from_status(&st);
         Ok(self.last_telemetry.clone())
@@ -572,6 +581,19 @@ impl DriverSession for GrblHalSession {
                 Err(e) => {
                     confirmed = false;
                     steps.push(format!("laser_off:err({e})"));
+                }
+            }
+
+            // Briefly drain stale soft-reset banners / `ok` replies so the next stream_job's
+            // character-counting `ok` tracker stays synchronized.
+            let drain_deadline = self.clock.monotonic() + 0.05;
+            for _ in 0..32 {
+                if self.clock.monotonic() > drain_deadline {
+                    break;
+                }
+                match self.read_line_slice(link, Duration::from_millis(5)) {
+                    Ok(Some(_)) => continue,
+                    Ok(None) | Err(_) => break,
                 }
             }
 
@@ -845,7 +867,39 @@ impl DriverSession for GrblHalSession {
             }
         }
 
-        let total_lines = program.lines.len();
+        let active_lines: Vec<&crate::compiler::GrblCompiledLine> =
+            if let Some(resume) = &options.resume_from {
+                let last_idx = program.lines.len().saturating_sub(1);
+                let mut out = Vec::new();
+                for (idx, line) in program.lines.iter().enumerate() {
+                    let upper = line.text.trim().to_ascii_uppercase();
+                    let is_modal_header = idx < 4
+                        && matches!(
+                            upper.as_str(),
+                            "G21" | "G20" | "G90" | "G91" | "G17" | "G94"
+                        );
+                    let is_safe_footer = idx == last_idx && upper.starts_with("M5");
+                    let keep = if is_modal_header || is_safe_footer {
+                        true
+                    } else if resume.block_index > 0 || resume.contour_index > 0 {
+                        line.cursor.block_index > resume.block_index
+                            || (line.cursor.block_index == resume.block_index
+                                && line.cursor.contour_index >= resume.contour_index)
+                    } else if let Some(native) = resume.driver_native_index {
+                        idx >= native as usize
+                    } else {
+                        true
+                    };
+                    if keep {
+                        out.push(line);
+                    }
+                }
+                out
+            } else {
+                program.lines.iter().collect()
+            };
+
+        let total_lines = active_lines.len();
         if total_lines == 0 {
             self.best_effort_laser_off(link);
             return Ok(StreamOutcome::Completed);
@@ -884,7 +938,7 @@ impl DriverSession for GrblHalSession {
 
             // Fill both character-counting RX window AND PlannerLookaheadCap duration window.
             while next_idx < total_lines {
-                let line = &program.lines[next_idx];
+                let line = active_lines[next_idx];
                 let wire = format!("{}\n", line.text);
                 let wire_len = wire.len();
                 let line_ms = (line.dt_s * 1000.0).max(0.0);
@@ -903,7 +957,13 @@ impl DriverSession for GrblHalSession {
                     break;
                 }
 
-                let cmd = link.check_and_audit(wire.as_bytes())?;
+                let cmd = match link.check_and_audit(wire.as_bytes()) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        self.best_effort_halt(link, "audit_refused");
+                        return Err(e);
+                    }
+                };
                 if forbid_emission && cmd.contains(Cmd::EMISSION) {
                     self.best_effort_halt(link, "unexpected_emission");
                     return Err(HalError::SafetyRefused(format!(

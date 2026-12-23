@@ -5,6 +5,7 @@
 //! with zero product-specific add-on code inside core `rslaser-ui`.
 
 use crate::safety_chrome::STOP_RED_FILL;
+use crate::shell::{ThemeTokens, current_theme_from_ctx};
 use egui::{
     Align, Align2, Color32, CornerRadius, FontId, Layout, Pos2, RichText, Role, Sense, Stroke,
     StrokeKind, WidgetInfo, pos2, vec2,
@@ -444,19 +445,12 @@ pub fn render_plugin_manager_modal(
             });
             ui.separator();
 
+            let tokens = ThemeTokens::for_theme(current_theme_from_ctx(ui.ctx()));
             if let Some(ref msg) = ui_state.status_message {
-                ui.label(
-                    RichText::new(msg)
-                        .small()
-                        .color(Color32::from_rgb(0x66, 0xBB, 0x6A)),
-                );
+                ui.label(RichText::new(msg).small().color(tokens.success));
             }
             if let Some(ref err) = ui_state.error_message {
-                ui.label(
-                    RichText::new(err)
-                        .small()
-                        .color(Color32::from_rgb(0xEF, 0x53, 0x50)),
-                );
+                ui.label(RichText::new(err).small().color(tokens.danger));
             }
 
             if ui_state.manager_tab == 0 {
@@ -552,10 +546,11 @@ fn show_installed_addons_tab(
                         .weak(),
                     );
                     if let Some(err) = mgr.last_plugin_error(&pid) {
+                        let tokens = ThemeTokens::for_theme(current_theme_from_ctx(ui.ctx()));
                         ui.label(
                             RichText::new(format!("Runtime error: {err}"))
                                 .small()
-                                .color(Color32::from_rgb(0xEF, 0x53, 0x50)),
+                                .color(tokens.danger),
                         );
                     }
                     ui.horizontal_wrapped(|ui| {
@@ -614,6 +609,40 @@ fn show_installed_addons_tab(
                                     Err(e) => {
                                         ui_state.error_message =
                                             Some(format!("Enable failed: {e}"));
+                                    }
+                                }
+                            }
+                        }
+
+                        if let Some(update_entry) = mgr.available_update(&pid) {
+                            let upd_ver = update_entry.selected_version.version.clone();
+                            let upd_lbl = format!("Update to v{upd_ver}");
+                            let upd_resp = ui.button(&upd_lbl);
+                            upd_resp.widget_info({
+                                let l = upd_lbl.clone();
+                                move || WidgetInfo::labeled(Role::Button, true, l.clone())
+                            });
+                            if upd_resp.clicked() {
+                                match mgr.download_and_install(&pid, None) {
+                                    Ok(updated) => {
+                                        ui_state.clear_workspace_cache(&pid);
+                                        ui_state.error_message = None;
+                                        let msg = format!(
+                                            "Updated '{}' to v{} (kept enabled state: {}).",
+                                            updated.manifest.name,
+                                            updated.manifest.version,
+                                            if updated.enabled {
+                                                "enabled"
+                                            } else {
+                                                "disabled"
+                                            }
+                                        );
+                                        ui_state.status_message = Some(msg.clone());
+                                        actions.push(PluginUiAction::Log(msg));
+                                    }
+                                    Err(e) => {
+                                        ui_state.error_message =
+                                            Some(format!("Update failed: {e}"));
                                     }
                                 }
                             }
@@ -720,7 +749,16 @@ fn show_available_addons_tab(
         return;
     }
 
-    let installed_ids: Vec<String> = mgr.installed().into_iter().map(|r| r.manifest.id).collect();
+    let installed_recs = mgr.installed();
+    let installed_ids: Vec<String> = installed_recs
+        .iter()
+        .map(|r| r.manifest.id.clone())
+        .collect();
+    let enabled_ids: Vec<String> = installed_recs
+        .iter()
+        .filter(|r| r.enabled)
+        .map(|r| r.manifest.id.clone())
+        .collect();
 
     egui::ScrollArea::vertical()
         .id_salt("available_addons_scroll")
@@ -775,13 +813,24 @@ fn show_available_addons_tab(
                         move || WidgetInfo::labeled(Role::Button, true, l.clone())
                     });
                     if dl_btn.clicked() {
+                        let was_enabled = enabled_ids.contains(&entry.id);
                         match mgr.download_and_install(&entry.id, None) {
                             Ok(rec) => {
+                                ui_state.clear_workspace_cache(&entry.id);
                                 ui_state.error_message = None;
-                                let msg = format!(
-                                    "Downloaded & installed '{}' v{} (disabled by default).",
-                                    rec.manifest.name, rec.manifest.version
-                                );
+                                let msg = if rec.enabled || was_enabled {
+                                    format!(
+                                        "Updated '{}' to v{} (kept enabled state: {}).",
+                                        rec.manifest.name,
+                                        rec.manifest.version,
+                                        if rec.enabled { "enabled" } else { "disabled" }
+                                    )
+                                } else {
+                                    format!(
+                                        "Downloaded & installed '{}' v{} (disabled by default).",
+                                        rec.manifest.name, rec.manifest.version
+                                    )
+                                };
                                 ui_state.status_message = Some(msg.clone());
                                 actions.push(PluginUiAction::Log(msg));
                             }
@@ -800,9 +849,10 @@ fn show_available_addons_tab(
 /// Returns `true` if the user clicked the launch button.
 pub fn show_slot_contribution_pill(ui: &mut egui::Ui, contrib: &ActiveSlotContribution) -> bool {
     let mut clicked = false;
+    let tokens = ThemeTokens::for_theme(current_theme_from_ctx(ui.ctx()));
     egui::Frame::new()
         .fill(ui.visuals().faint_bg_color)
-        .stroke(Stroke::new(1.0, Color32::from_gray(88)))
+        .stroke(Stroke::new(1.0, tokens.border))
         .corner_radius(CornerRadius::same(4))
         .inner_margin(egui::Margin::symmetric(6, 3))
         .show(ui, |ui| {
@@ -912,8 +962,10 @@ fn render_plugin_panel_contents(
     plugin_id: &str,
     workspace_id: &str,
 ) {
+    let tokens = ThemeTokens::for_theme(current_theme_from_ctx(ctx));
     let busy = mgr.is_plugin_busy(plugin_id);
     if busy {
+        ctx.request_repaint();
         ui.horizontal(|ui| {
             ui.spinner();
             ui.label(RichText::new("Working...").small().weak());
@@ -923,7 +975,7 @@ fn render_plugin_panel_contents(
         ui.label(
             RichText::new(format!("Error: {err}"))
                 .small()
-                .color(Color32::from_rgb(0xEF, 0x53, 0x50)),
+                .color(tokens.danger),
         );
     }
 
@@ -947,47 +999,76 @@ fn render_plugin_panel_contents(
 
     if !panel.left_elements.is_empty() {
         let total_w = ui.available_width();
-        let left_w = (total_w * 0.42).clamp(240.0, 420.0);
-        let right_w = (total_w - left_w - 20.0).max(240.0);
-        ui.horizontal_top(|ui| {
-            ui.vertical(|ui| {
-                ui.set_width(left_w);
-                egui::ScrollArea::vertical()
-                    .id_salt(("plugin_left_scroll", plugin_id, workspace_id))
-                    .max_height(500.0)
-                    .show(ui, |ui| {
-                        render_element_list(
-                            ui,
-                            ctx,
-                            plugin_id,
-                            workspace_id,
-                            &panel.left_elements,
-                            &mut values,
-                            &mut ui_state.png_textures,
-                            &mut pending_events,
-                        );
-                    });
+        if total_w < 560.0 {
+            egui::ScrollArea::vertical()
+                .id_salt(("plugin_stack_scroll", plugin_id, workspace_id))
+                .max_height(520.0)
+                .show(ui, |ui| {
+                    render_element_list(
+                        ui,
+                        ctx,
+                        plugin_id,
+                        workspace_id,
+                        &panel.left_elements,
+                        &mut values,
+                        &mut ui_state.png_textures,
+                        &mut pending_events,
+                    );
+                    ui.separator();
+                    render_element_list(
+                        ui,
+                        ctx,
+                        plugin_id,
+                        workspace_id,
+                        &panel.elements,
+                        &mut values,
+                        &mut ui_state.png_textures,
+                        &mut pending_events,
+                    );
+                });
+        } else {
+            let left_w = (total_w * 0.42).clamp(240.0, 420.0);
+            let right_w = (total_w - left_w - 20.0).max(240.0);
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(left_w);
+                    egui::ScrollArea::vertical()
+                        .id_salt(("plugin_left_scroll", plugin_id, workspace_id))
+                        .max_height(500.0)
+                        .show(ui, |ui| {
+                            render_element_list(
+                                ui,
+                                ctx,
+                                plugin_id,
+                                workspace_id,
+                                &panel.left_elements,
+                                &mut values,
+                                &mut ui_state.png_textures,
+                                &mut pending_events,
+                            );
+                        });
+                });
+                ui.separator();
+                ui.vertical(|ui| {
+                    ui.set_width(right_w);
+                    egui::ScrollArea::vertical()
+                        .id_salt(("plugin_right_scroll", plugin_id, workspace_id))
+                        .max_height(500.0)
+                        .show(ui, |ui| {
+                            render_element_list(
+                                ui,
+                                ctx,
+                                plugin_id,
+                                workspace_id,
+                                &panel.elements,
+                                &mut values,
+                                &mut ui_state.png_textures,
+                                &mut pending_events,
+                            );
+                        });
+                });
             });
-            ui.separator();
-            ui.vertical(|ui| {
-                ui.set_width(right_w);
-                egui::ScrollArea::vertical()
-                    .id_salt(("plugin_right_scroll", plugin_id, workspace_id))
-                    .max_height(500.0)
-                    .show(ui, |ui| {
-                        render_element_list(
-                            ui,
-                            ctx,
-                            plugin_id,
-                            workspace_id,
-                            &panel.elements,
-                            &mut values,
-                            &mut ui_state.png_textures,
-                            &mut pending_events,
-                        );
-                    });
-            });
-        });
+        }
     } else {
         egui::ScrollArea::vertical()
             .id_salt(("plugin_single_scroll", plugin_id, workspace_id))
@@ -1008,10 +1089,13 @@ fn render_plugin_panel_contents(
 
     ui_state.form_values.insert(key, values);
 
-    for ev in pending_events {
-        if let Ok(text) = serde_json::to_string(&ev) {
-            mgr.send_ui_event(plugin_id, workspace_id, &text);
+    if !pending_events.is_empty() {
+        for ev in pending_events {
+            if let Ok(text) = serde_json::to_string(&ev) {
+                mgr.send_ui_event(plugin_id, workspace_id, &text);
+            }
         }
+        ctx.request_repaint();
     }
 }
 
@@ -1148,12 +1232,21 @@ fn render_form_field(
                     values.insert(field.id.clone(), Value::String(text.clone()));
                 }
                 if resp.lost_focus() {
+                    let pressed_enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
                     events.push(json!({
                         "type": "change",
                         "field": field.id,
                         "value": text,
                         "values": snapshot_values_json(values),
                     }));
+                    if pressed_enter {
+                        events.push(json!({
+                            "type": "submit",
+                            "field": field.id,
+                            "value": text,
+                            "values": snapshot_values_json(values),
+                        }));
+                    }
                 }
             });
         }
@@ -1501,11 +1594,8 @@ fn render_vector_preview(ui: &mut egui::Ui, vp: &UiVectorPreviewSpec) {
         Color32::from_gray(210),
     );
     if let Some(ref b) = vp.badge {
-        ui.label(
-            RichText::new(b)
-                .small()
-                .color(Color32::from_rgb(0x66, 0xBB, 0x6A)),
-        );
+        let tokens = ThemeTokens::for_theme(current_theme_from_ctx(ui.ctx()));
+        ui.label(RichText::new(b).small().color(tokens.success));
     }
     if let Some(ref cap) = vp.caption {
         ui.label(RichText::new(cap).small().weak());

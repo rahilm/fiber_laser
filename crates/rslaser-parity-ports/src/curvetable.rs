@@ -359,6 +359,9 @@ impl<'a> OnNurbs<'a> {
 
     pub(crate) fn evaluate(&self, t: f64, der_count: usize) -> Vec<[f64; 2]> {
         let order = self.order;
+        if self.ctrl.len() < order || self.full_knots.len() < self.ctrl.len() + order {
+            return Vec::new();
+        }
         let si = self.span_index(t);
         let knot = &self.on_knot[si..si + 2 * order - 2];
         let cv = &self.ctrl[si..si + order];
@@ -395,7 +398,7 @@ impl<'a> OnNurbs<'a> {
 
 /// Evaluate cubic NURBS position and up to `der_count` derivatives at parameter `t`.
 pub fn nurbs_eval(ctrl: &[[f64; 2]], knots: &[f64], t: f64, der_count: usize) -> Vec<[f64; 2]> {
-    if ctrl.len() < 4 || knots.len() < 8 {
+    if ctrl.len() < 4 || knots.len() < ctrl.len() + 4 {
         return Vec::new();
     }
     OnNurbs::new(ctrl, knots).evaluate(t, der_count)
@@ -493,7 +496,7 @@ pub fn analyser_samples(
     tol: f64,
 ) -> Vec<[f64; 8]> {
     let nk = knots.len();
-    if ctrl.len() < 4 || nk <= 7 {
+    if ctrl.len() < 4 || nk < ctrl.len() + 4 {
         return Vec::new();
     }
     let cur = OnNurbs::new(ctrl, knots);

@@ -20,7 +20,6 @@ use dxf_text::{
     parse_mtext_runs,
 };
 use indexmap::{IndexMap, IndexSet};
-use nalgebra::{DMatrix, DVector};
 use rslaser_geom::curves::{glyph_endpoints, glyph_segments, segments_bbox};
 use rslaser_model::{Arc, Contour, Craft, Document, Glyph, GlyphData, Line, Part, Point, Segment};
 use serde::{Deserialize, Serialize};
@@ -60,9 +59,9 @@ impl Default for DxfImportOptions {
     fn default() -> Self {
         Self {
             mode: DxfMode::Faithful,
-            units: Some("mm".to_string()),
+            units: None,
             close_tol: 0.01,
-            join_tol: 0.01,
+            join_tol: CHAIN_TOL,
             limits: ImportLimits::default(),
         }
     }
@@ -520,7 +519,114 @@ fn basis_funs(i: usize, u: f64, p: usize, knots: &[f64]) -> Vec<f64> {
     n
 }
 
-/// Unconstrained global cubic B-spline interpolation from fit points using `nalgebra`
+/// Solve an O(n) tridiagonal linear system `a[i]*x[i-1] + b[i]*x[i] + c[i]*x[i+1] = rhs[i]`
+/// via the Thomas algorithm. Returns `None` on zero pivot or length mismatch.
+fn solve_tridiagonal(a: &[f64], b: &[f64], c: &[f64], rhs: &[f64]) -> Option<Vec<f64>> {
+    let n = b.len();
+    if n == 0 || a.len() != n || c.len() != n || rhs.len() != n {
+        return None;
+    }
+    let mut cp = vec![0.0; n];
+    let mut dp = vec![0.0; n];
+    let mut denom = b[0];
+    if denom.abs() < 1e-15 || !denom.is_finite() {
+        return None;
+    }
+    if n > 1 {
+        cp[0] = c[0] / denom;
+    }
+    dp[0] = rhs[0] / denom;
+    for i in 1..n {
+        denom = b[i] - a[i] * cp[i - 1];
+        if denom.abs() < 1e-15 || !denom.is_finite() {
+            return None;
+        }
+        if i + 1 < n {
+            cp[i] = c[i] / denom;
+        }
+        dp[i] = (rhs[i] - a[i] * dp[i - 1]) / denom;
+    }
+    let mut x = vec![0.0; n];
+    x[n - 1] = dp[n - 1];
+    for i in (0..n - 1).rev() {
+        x[i] = dp[i] - cp[i] * x[i + 1];
+    }
+    Some(x)
+}
+
+/// Solve a banded linear system with lower bandwidth `kl` and upper bandwidth `ku`
+/// using Gaussian elimination with partial pivoting (`O(n * kl * (kl + ku))` time and space).
+fn solve_banded(
+    m: usize,
+    kl: usize,
+    ku: usize,
+    entries: &[(usize, usize, f64)],
+    rhs: &[f64],
+) -> Option<Vec<f64>> {
+    if m == 0 || rhs.len() != m {
+        return None;
+    }
+    let ld = 2 * kl + ku + 1;
+    let mut a = vec![0.0; m * ld];
+    let idx = |r: usize, c: usize| -> usize { r * ld + (kl + ku + c - r) };
+    for &(r, c, v) in entries {
+        if r < m && c < m && r <= c + kl && c <= r + ku {
+            a[idx(r, c)] = v;
+        } else {
+            return None;
+        }
+    }
+    let mut b = rhs.to_vec();
+    for k in 0..m {
+        let max_r = (k + kl).min(m - 1);
+        let mut piv_r = k;
+        let mut piv_abs = a[idx(k, k)].abs();
+        for r in (k + 1)..=max_r {
+            let v = a[idx(r, k)].abs();
+            if v > piv_abs {
+                piv_abs = v;
+                piv_r = r;
+            }
+        }
+        if piv_abs < 1e-15 || !piv_abs.is_finite() {
+            return None;
+        }
+        let max_c = (k + kl + ku).min(m - 1);
+        if piv_r != k {
+            for c in k..=max_c {
+                let ik = idx(k, c);
+                let ip = idx(piv_r, c);
+                a.swap(ik, ip);
+            }
+            b.swap(k, piv_r);
+        }
+        let piv = a[idx(k, k)];
+        for r in (k + 1)..=max_r {
+            let factor = a[idx(r, k)] / piv;
+            if factor == 0.0 {
+                continue;
+            }
+            a[idx(r, k)] = 0.0;
+            for c in (k + 1)..=max_c {
+                let akc = a[idx(k, c)];
+                a[idx(r, c)] -= factor * akc;
+            }
+            b[r] -= factor * b[k];
+        }
+    }
+    let mut x = vec![0.0; m];
+    for r in (0..m).rev() {
+        let max_c = (r + kl + ku).min(m - 1);
+        let mut s = b[r];
+        for c in (r + 1)..=max_c {
+            s -= a[idx(r, c)] * x[c];
+        }
+        x[r] = s / a[idx(r, r)];
+    }
+    Some(x)
+}
+
+/// Unconstrained global cubic B-spline interpolation from fit points using a banded solver
 /// (Piegl & Tiller Algorithm A9.1, chord-length parameterization).
 fn fit_points_to_cubic_bspline(fit: &[Point]) -> Option<(Vec<Point>, Vec<f64>, usize)> {
     let m = fit.len();
@@ -555,9 +661,11 @@ fn fit_points_to_cubic_bspline(fit: &[Point]) -> Option<(Vec<Point>, Vec<f64>, u
         knots[j + p] = s / p as f64;
     }
 
-    let mut mat = DMatrix::<f64>::zeros(m, m);
-    let mut rx = DVector::<f64>::zeros(m);
-    let mut ry = DVector::<f64>::zeros(m);
+    let mut entries = Vec::with_capacity(m * (p + 1));
+    let mut rx = vec![0.0; m];
+    let mut ry = vec![0.0; m];
+    let mut kl = p;
+    let mut ku = p;
     for k in 0..m {
         let u = params[k];
         let mut span = p;
@@ -569,19 +677,27 @@ fn fit_points_to_cubic_bspline(fit: &[Point]) -> Option<(Vec<Point>, Vec<f64>, u
         }
         let bf = basis_funs(span, u, p, &knots);
         for j in 0..=p {
-            mat[(k, span - p + j)] = bf[j];
+            let col = span - p + j;
+            if col < k {
+                kl = kl.max(k - col);
+            } else {
+                ku = ku.max(col - k);
+            }
+            entries.push((k, col, bf[j]));
         }
         rx[k] = fit[k].x;
         ry[k] = fit[k].y;
     }
-    let lu = mat.lu();
-    let cx = lu.solve(&rx)?;
-    let cy = lu.solve(&ry)?;
+    if kl + ku > 64 {
+        return None;
+    }
+    let cx = solve_banded(m, kl, ku, &entries, &rx)?;
+    let cy = solve_banded(m, kl, ku, &entries, &ry)?;
     let ctrl: Vec<Point> = (0..m).map(|i| Point::new(cx[i], cy[i])).collect();
     Some((ctrl, knots, p))
 }
 
-/// `ezdxf.math.bezier_interpolation.cubic_bezier_interpolation` using `nalgebra` tridiagonal solve.
+/// `ezdxf.math.bezier_interpolation.cubic_bezier_interpolation` using an O(n) Thomas solve.
 fn cubic_bezier_interpolation(points: &[Point]) -> Vec<[Point; 4]> {
     if points.len() < 3 {
         if points.len() == 2 {
@@ -600,34 +716,38 @@ fn cubic_bezier_interpolation(points: &[Point]) -> Vec<[Point; 4]> {
         return Vec::new();
     }
     let num = points.len() - 1;
-    let mut mat = DMatrix::<f64>::zeros(num, num);
-    let mut rx = DVector::<f64>::zeros(num);
-    let mut ry = DVector::<f64>::zeros(num);
+    let mut a = vec![0.0; num];
+    let mut b = vec![0.0; num];
+    let mut c = vec![0.0; num];
+    let mut rx = vec![0.0; num];
+    let mut ry = vec![0.0; num];
 
     for i in 0..num {
         if i == 0 {
-            mat[(i, i)] = 2.0;
+            b[i] = 2.0;
             if num > 1 {
-                mat[(i, i + 1)] = 1.0;
+                c[i] = 1.0;
             }
             rx[i] = points[0].x + 2.0 * points[1].x;
             ry[i] = points[0].y + 2.0 * points[1].y;
         } else if i == num - 1 {
-            mat[(i, i - 1)] = 2.0;
-            mat[(i, i)] = 7.0;
+            a[i] = 2.0;
+            b[i] = 7.0;
             rx[i] = 8.0 * points[num - 1].x + points[num].x;
             ry[i] = 8.0 * points[num - 1].y + points[num].y;
         } else {
-            mat[(i, i - 1)] = 1.0;
-            mat[(i, i)] = 4.0;
-            mat[(i, i + 1)] = 1.0;
+            a[i] = 1.0;
+            b[i] = 4.0;
+            c[i] = 1.0;
             rx[i] = 2.0 * (2.0 * points[i].x + points[i + 1].x);
             ry[i] = 2.0 * (2.0 * points[i].y + points[i + 1].y);
         }
     }
 
-    let lu = mat.lu();
-    let (Some(c1x), Some(c1y)) = (lu.solve(&rx), lu.solve(&ry)) else {
+    let (Some(c1x), Some(c1y)) = (
+        solve_tridiagonal(&a, &b, &c, &rx),
+        solve_tridiagonal(&a, &b, &c, &ry),
+    ) else {
         return Vec::new();
     };
     let c1: Vec<Point> = (0..num).map(|i| Point::new(c1x[i], c1y[i])).collect();
@@ -978,10 +1098,12 @@ fn parse_raw_dxf_text(text: &str) -> RawDxf {
     doc
 }
 
-/// Convert a binary DXF (`AutoCAD Binary DXF`) via `dxf 0.6.2` into our [`RawDxf`] IR.
-fn parse_binary_dxf(bytes: &[u8]) -> Result<RawDxf, DxfError> {
+/// Convert a binary DXF (`AutoCAD Binary DXF`) via `dxf 0.6.2` into our [`RawDxf`] IR
+/// and return its `$INSUNITS` code.
+fn parse_binary_dxf(bytes: &[u8]) -> Result<(RawDxf, i32), DxfError> {
     let mut cursor = std::io::Cursor::new(bytes);
     let drawing = dxf::Drawing::load(&mut cursor).map_err(|e| DxfError::Parse(e.to_string()))?;
+    let insunits = drawing.header.default_drawing_units as i32;
     let mut raw = RawDxf::default();
     for e in drawing.entities() {
         let mut tags = Vec::new();
@@ -1037,7 +1159,7 @@ fn parse_binary_dxf(bytes: &[u8]) -> Result<RawDxf, DxfError> {
             children: Vec::new(),
         });
     }
-    Ok(raw)
+    Ok((raw, insunits))
 }
 
 // --------------------------------------------------------------------------- Spline / Entity parsing
@@ -1473,6 +1595,9 @@ fn ellipse_glyphs_faithful(
     mut t0: f64,
     mut t1: f64,
 ) -> Vec<Glyph> {
+    if !t0.is_finite() || !t1.is_finite() || !ratio.is_finite() {
+        return Vec::new();
+    }
     let two_pi = 2.0 * PI;
     if t0 < -PI {
         t0 += two_pi;
@@ -1501,12 +1626,18 @@ fn ellipse_glyphs_faithful(
     let q = PI / 2.0;
     let mut cuts = vec![t0];
     let mut t = t0;
-    while t1 - t > 1e-8 {
+    let mut guard = 0usize;
+    while t1 - t > 1e-8 && guard < 1024 {
+        guard += 1;
         let mut nxt = (t / q).trunc() * q + q; // _ftol truncation toward zero
         if nxt - t < 0.01 {
             nxt += q;
         }
-        t = nxt.min(t1);
+        let next_t = nxt.min(t1);
+        if !(next_t > t) {
+            break;
+        }
+        t = next_t;
         cuts.push(t);
     }
     let count = cuts.len() - 1;
@@ -1575,7 +1706,12 @@ fn spline_glyphs_faithful(e: &RawEntity) -> Vec<Glyph> {
         let mut i = 0;
         while i + 2 < n {
             let wm = if w.len() == n { w[i + 1] } else { 1.0 };
-            let k = wm * QUAD_TO_CUBIC / (wm + wm + 1.0);
+            let denom = wm + wm + 1.0;
+            let k = if denom.abs() > 1e-12 {
+                wm * QUAD_TO_CUBIC / denom
+            } else {
+                0.0
+            };
             let (p0, p1, p2) = (ctrl[i], ctrl[i + 1], ctrl[i + 2]);
             let q1 = Point::new(p0.x + (p1.x - p0.x) * k, p0.y + (p1.y - p0.y) * k);
             let q2 = Point::new(p2.x + (p1.x - p2.x) * k, p2.y + (p1.y - p2.y) * k);
@@ -1615,11 +1751,15 @@ fn spline_glyphs_faithful(e: &RawEntity) -> Vec<Glyph> {
                     p2,
                 ];
             }
-            out.push(spline_piece_faithful(
-                pts,
-                vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
-                3,
-            ));
+            let (out_knots, out_u1) = if pts.len() <= 4 {
+                (vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], 3i64)
+            } else {
+                let p = pts.len() - 1;
+                let mut kv = vec![0.0; p + 1];
+                kv.resize(2 * (p + 1), 1.0);
+                (kv, p as i64)
+            };
+            out.push(spline_piece_faithful(pts, out_knots, out_u1));
         }
         return out;
     }
@@ -2378,6 +2518,7 @@ fn hatch_glyphs_modern(e: &RawEntity, handles: &IndexSet<String>, xf: &Affine2) 
     };
     let n_paths = tags[i].1.parse::<usize>().unwrap_or(0);
     i += 1;
+    let n_paths = n_paths.min(tags.len().saturating_sub(i));
 
     let mut out = Vec::new();
     for _ in 0..n_paths {
@@ -2409,7 +2550,7 @@ fn hatch_glyphs_modern(e: &RawEntity, handles: &IndexSet<String>, xf: &Affine2) 
             let n_verts = if tags.get(i).is_some_and(|(c, _)| *c == 93) {
                 let n = tags[i].1.parse::<usize>().unwrap_or(0);
                 i += 1;
-                n
+                n.min(tags.len().saturating_sub(i) / 2)
             } else {
                 0
             };
@@ -2455,7 +2596,7 @@ fn hatch_glyphs_modern(e: &RawEntity, handles: &IndexSet<String>, xf: &Affine2) 
             let n_edges = if tags.get(i).is_some_and(|(c, _)| *c == 93) {
                 let n = tags[i].1.parse::<usize>().unwrap_or(0);
                 i += 1;
-                n
+                n.min(tags.len().saturating_sub(i))
             } else {
                 0
             };
@@ -2514,6 +2655,7 @@ fn hatch_glyphs_modern(e: &RawEntity, handles: &IndexSet<String>, xf: &Affine2) 
         if i < tags.len() && tags[i].0 == 97 {
             let n_src = tags[i].1.parse::<usize>().unwrap_or(0);
             i += 1;
+            let n_src = n_src.min(tags.len().saturating_sub(i));
             for _ in 0..n_src {
                 if i < tags.len() && tags[i].0 == 330 {
                     src_handles.push(tags[i].1.to_ascii_uppercase());
@@ -3019,15 +3161,35 @@ pub fn import_dxf_bytes(bytes: &[u8], opts: &DxfImportOptions) -> Result<Documen
     opts.limits.check_bytes(bytes.len())?;
 
     let is_binary = bytes.starts_with(b"AutoCAD Binary DXF");
-    let raw = if is_binary {
+    let (raw, bin_insunits) = if is_binary {
         parse_binary_dxf(bytes)?
     } else {
         let (decoded, _enc) = decode_dxf_codepage(bytes);
-        parse_raw_dxf_text(&decoded)
+        (parse_raw_dxf_text(&decoded), 0)
     };
 
     let scale = if is_binary {
-        1.0
+        if let Some(u) = opts.units.as_deref() {
+            let low = u.trim().to_ascii_lowercase();
+            if low != "auto" && !low.is_empty() {
+                match low.as_str() {
+                    "mm" => 1.0,
+                    "in" | "inch" | "inches" => 25.4,
+                    "cm" => 10.0,
+                    "m" => 1000.0,
+                    "ft" | "feet" => 304.8,
+                    _ => 1.0,
+                }
+            } else if bin_insunits != 0 {
+                insunits_scale(bin_insunits)
+            } else {
+                1.0
+            }
+        } else if bin_insunits != 0 {
+            insunits_scale(bin_insunits)
+        } else {
+            1.0
+        }
     } else {
         resolve_unit_scale(bytes, opts)
     };
@@ -3091,8 +3253,8 @@ pub fn import_dxf_bytes(bytes: &[u8], opts: &DxfImportOptions) -> Result<Documen
         }
     }
 
-    let join_tol = if opts.join_tol > 0.0 {
-        opts.join_tol.max(CHAIN_TOL)
+    let join_tol = if opts.join_tol > 0.0 && opts.join_tol.is_finite() {
+        opts.join_tol
     } else {
         CHAIN_TOL
     };

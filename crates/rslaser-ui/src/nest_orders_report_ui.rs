@@ -10,6 +10,7 @@
 use crate::plugin_host_ui::{
     PluginHostUiState, render_plugin_panel_inline, show_slot_contribution_pill,
 };
+use crate::shell::{ThemeTokens, current_theme_from_ctx};
 use crate::widgets::{DayBar, DayChart, SheetView};
 use egui::{
     Align, Align2, Color32, CornerRadius, FontId, Layout, Pos2, Rect, RichText, Role, Sense,
@@ -1678,6 +1679,7 @@ pub fn show_nest_tab(
     nest_import_contribs: &[ActiveSlotContribution],
 ) -> Option<NestOrdersReportAction> {
     let mut action: Option<NestOrdersReportAction> = None;
+    let tokens = ThemeTokens::for_theme(current_theme_from_ctx(ui.ctx()));
 
     ctrl.clamp_selected_layout(nest_job.result.layouts.len());
 
@@ -1716,25 +1718,41 @@ pub fn show_nest_tab(
             action = Some(NestOrdersReportAction::SaveNestProject { save_as: true });
         }
         ui.separator();
+        let layouts_len = nest_job.result.layouts.len();
         if ctrl.is_running {
             if ui.button("Cancel").clicked() {
                 action = Some(NestOrdersReportAction::CancelNest);
             }
-        } else if ui.button(RichText::new("Run Nest").strong()).clicked() {
-            action = Some(NestOrdersReportAction::RunNest);
+        } else {
+            let can_nest = !nest_job.parts.is_empty();
+            let run_btn =
+                egui::Button::new(RichText::new("Run Nest").strong().color(if can_nest {
+                    tokens.accent_text
+                } else {
+                    tokens.disabled
+                }))
+                .fill(if can_nest {
+                    tokens.accent
+                } else {
+                    tokens.button
+                });
+            if ui
+                .add_enabled(can_nest, run_btn)
+                .on_disabled_hover_text("Add parts from Design, CAD files, or Orders first")
+                .clicked()
+            {
+                action = Some(NestOrdersReportAction::RunNest);
+            }
         }
         if ui
-            .add_enabled(
-                !nest_job.result.layouts.is_empty(),
-                egui::Button::new("Apply to Design"),
-            )
+            .add_enabled(layouts_len > 0, egui::Button::new("Apply to Design"))
+            .on_disabled_hover_text("Run Nest first to create a sheet layout")
             .clicked()
         {
             action = Some(NestOrdersReportAction::ApplyToDesign {
                 layout_index: ctrl.selected_layout_index,
             });
         }
-        let layouts_len = nest_job.result.layouts.len();
         let open_run_lbl = if layouts_len > 0 {
             format!(
                 "Open sheet {} of {} in Run",
@@ -1746,20 +1764,30 @@ pub fn show_nest_tab(
         };
         if ui
             .add_enabled(layouts_len > 0, egui::Button::new(open_run_lbl))
+            .on_disabled_hover_text("Run Nest first to create a sheet layout")
             .clicked()
         {
             action = Some(NestOrdersReportAction::OpenSheetInRun {
                 layout_index: ctrl.selected_layout_index,
             });
         }
-        if ui.button("Send to Queue").clicked() {
+        if ui
+            .add_enabled(layouts_len > 0, egui::Button::new("Send to Queue"))
+            .on_disabled_hover_text("Run Nest first before sending sheets to the job queue")
+            .clicked()
+        {
             action = Some(NestOrdersReportAction::SendAllToQueue);
         }
-        if ui.button("Capture remnant").clicked() {
+        if ui
+            .add_enabled(layouts_len > 0, egui::Button::new("Capture remnant"))
+            .on_disabled_hover_text("Run Nest first to compute leftover remnant geometry")
+            .clicked()
+        {
             action = Some(NestOrdersReportAction::CaptureRemnant);
         }
         if ui
             .add_enabled(layouts_len > 0, egui::Button::new("Export Summary PDF"))
+            .on_disabled_hover_text("Run Nest first to generate a summary PDF")
             .clicked()
         {
             action = Some(NestOrdersReportAction::ExportNestSummaryPdf);
@@ -1767,6 +1795,7 @@ pub fn show_nest_tab(
         if ui
             .add_enabled(layouts_len > 0, egui::Button::new("Export All Sheets"))
             .on_hover_text("Export every nested sheet layout (DXF / SVG / PDF)")
+            .on_disabled_hover_text("Run Nest first to export sheet layouts")
             .clicked()
         {
             ctrl.pending_extra_action = Some(NestExtraAction::ExportAllSheets);
@@ -1799,14 +1828,15 @@ pub fn show_nest_tab(
                 })
                 .collect();
             egui::Frame::group(ui.style())
-                .fill(Color32::from_rgb(0x4A, 0x32, 0x06))
+                .fill(tokens.warning_fill)
+                .stroke(Stroke::new(1.0, tokens.warning))
                 .show(ui, |ui| {
                     ui.label(
                         RichText::new(format!(
                             "Warning: {total_unplaced} part(s) could not be placed ({})",
                             names.join(", ")
                         ))
-                        .color(Color32::from_rgb(0xFF, 0xB7, 0x4D))
+                        .color(tokens.on_warning)
                         .strong(),
                     );
                 });
@@ -1912,17 +1942,38 @@ fn show_nest_parts_section(
     nest_job: &mut NestJob,
 ) -> Option<NestOrdersReportAction> {
     let mut action = None;
+    let tokens = ThemeTokens::for_theme(current_theme_from_ctx(ui.ctx()));
     ui.horizontal(|ui| {
         ui.strong(format!("Parts ({})", nest_job.parts.len()));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui
                 .add_enabled(!nest_job.parts.is_empty(), egui::Button::new("Clear All"))
+                .on_disabled_hover_text("Part list is already empty")
                 .clicked()
             {
                 action = Some(NestOrdersReportAction::ClearNestParts);
             }
         });
     });
+
+    if nest_job.parts.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("No parts loaded — import DXF/SVG or add from Design.")
+                    .weak()
+                    .italics(),
+            );
+            if ui.small_button("Add parts from Design").clicked() {
+                action = Some(NestOrdersReportAction::AddFromDesign {
+                    only_selected: false,
+                });
+            }
+            if ui.small_button("Import CAD").clicked() {
+                action = Some(NestOrdersReportAction::ImportNestFiles);
+            }
+        });
+        return action;
+    }
 
     egui::ScrollArea::horizontal()
         .id_salt("nest_parts_hscroll")
@@ -2004,11 +2055,7 @@ fn show_nest_parts_section(
                                     ctrl.selected_part_row = Some(idx);
                                 }
                                 if let Some(b) = badge {
-                                    ui.label(
-                                        RichText::new(b)
-                                            .small()
-                                            .color(Color32::from_rgb(0x56, 0xB4, 0xE9)),
-                                    );
+                                    ui.label(RichText::new(b).small().color(tokens.info));
                                 }
                             });
 
@@ -2023,11 +2070,12 @@ fn show_nest_parts_section(
                                     .monospace()
                                     .small(),
                                 );
-                                ui.label(
-                                    RichText::new(format!("{:.0} mm² · {holes}h", area))
-                                        .small()
-                                        .weak(),
-                                );
+                                let area_txt = if len_unit == "in" {
+                                    format!("{:.2} in² · {holes}h", area * len_mul * len_mul)
+                                } else {
+                                    format!("{:.0} mm² · {holes}h", area)
+                                };
+                                ui.label(RichText::new(area_txt).small().weak());
                             });
 
                             // Qty
@@ -2125,7 +2173,7 @@ fn show_nest_parts_section(
                                 ui.label(
                                     RichText::new(format!("{placed} ok · {unplaced} miss"))
                                         .small()
-                                        .color(Color32::from_rgb(0xFF, 0xB7, 0x4D)),
+                                        .color(tokens.warning),
                                 );
                             } else {
                                 ui.label(
@@ -2242,10 +2290,12 @@ fn show_nest_stock_section(
                                 ctrl.dirty = true;
                             }
                             if is_irregular {
+                                let tokens =
+                                    ThemeTokens::for_theme(current_theme_from_ctx(ui.ctx()));
                                 ui.label(
                                     RichText::new(format!("Remnant ({}h)", sh.holes.len()))
                                         .small()
-                                        .color(Color32::from_rgb(0x56, 0xB4, 0xE9)),
+                                        .color(tokens.info),
                                 );
                             } else {
                                 ui.label(RichText::new("Rect").small().weak());
@@ -2392,20 +2442,36 @@ fn show_nest_stock_section(
                     });
                     ui.end_row();
 
+                    let (len_mul, len_unit) = nest_len_factor_unit(&ctrl.units);
+                    let len_suffix = format!(" {len_unit}");
                     ui.label("Spacing");
-                    ui.add(
-                        egui::DragValue::new(&mut ctrl.exec_config.options.spacing_mm)
-                            .range(0.0..=100.0)
-                            .speed(0.1)
-                            .suffix(" mm"),
-                    );
+                    let mut disp_spacing = ctrl.exec_config.options.spacing_mm * len_mul;
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut disp_spacing)
+                                .range(0.0..=(100.0 * len_mul))
+                                .speed(0.1 * len_mul)
+                                .suffix(len_suffix.as_str()),
+                        )
+                        .changed()
+                    {
+                        ctrl.exec_config.options.spacing_mm =
+                            (disp_spacing / len_mul).clamp(0.0, 100.0);
+                    }
                     ui.label("Margin");
-                    ui.add(
-                        egui::DragValue::new(&mut ctrl.exec_config.options.margin_mm)
-                            .range(0.0..=500.0)
-                            .speed(0.5)
-                            .suffix(" mm"),
-                    );
+                    let mut disp_margin = ctrl.exec_config.options.margin_mm * len_mul;
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut disp_margin)
+                                .range(0.0..=(500.0 * len_mul))
+                                .speed(0.5 * len_mul)
+                                .suffix(len_suffix.as_str()),
+                        )
+                        .changed()
+                    {
+                        ctrl.exec_config.options.margin_mm =
+                            (disp_margin / len_mul).clamp(0.0, 500.0);
+                    }
                     ui.end_row();
 
                     ui.label("Time limit");
@@ -2437,13 +2503,19 @@ fn show_nest_stock_section(
                     ui.end_row();
 
                     ui.checkbox(&mut ctrl.exec_config.common_line, "Common-line");
-                    ui.add(
-                        egui::DragValue::new(&mut ctrl.exec_config.kerf_mm)
-                            .range(0.0..=5.0)
-                            .speed(0.05)
-                            .prefix("Kerf ")
-                            .suffix(" mm"),
-                    );
+                    let mut disp_kerf = ctrl.exec_config.kerf_mm * len_mul;
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut disp_kerf)
+                                .range(0.0..=(5.0 * len_mul))
+                                .speed(0.05 * len_mul)
+                                .prefix("Kerf ")
+                                .suffix(len_suffix.as_str()),
+                        )
+                        .changed()
+                    {
+                        ctrl.exec_config.kerf_mm = (disp_kerf / len_mul).clamp(0.0, 5.0);
+                    }
                     ui.label("Skeleton cut");
                     let scrap_cb = egui::ComboBox::from_id_salt("nest_scrap_cb")
                         .selected_text(format!("{:?}", ctrl.exec_config.scrap_cut))
@@ -2470,18 +2542,32 @@ fn show_nest_stock_section(
                     ui.end_row();
 
                     ui.checkbox(&mut ctrl.exec_config.remnant_cut, "Remnant cut");
-                    ui.add(
-                        egui::DragValue::new(&mut ctrl.exec_config.remnant_min_width_mm)
-                            .range(10.0..=2000.0)
-                            .prefix("Min W ")
-                            .suffix(" mm"),
-                    );
+                    let mut disp_rem_w = ctrl.exec_config.remnant_min_width_mm * len_mul;
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut disp_rem_w)
+                                .range((10.0 * len_mul)..=(2000.0 * len_mul))
+                                .prefix("Min W ")
+                                .suffix(len_suffix.as_str()),
+                        )
+                        .changed()
+                    {
+                        ctrl.exec_config.remnant_min_width_mm =
+                            (disp_rem_w / len_mul).clamp(10.0, 2000.0);
+                    }
                     ui.label("Scrap pitch");
-                    ui.add(
-                        egui::DragValue::new(&mut ctrl.exec_config.scrap_pitch_mm)
-                            .range(10.0..=2000.0)
-                            .suffix(" mm"),
-                    );
+                    let mut disp_pitch = ctrl.exec_config.scrap_pitch_mm * len_mul;
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut disp_pitch)
+                                .range((10.0 * len_mul)..=(2000.0 * len_mul))
+                                .suffix(len_suffix.as_str()),
+                        )
+                        .changed()
+                    {
+                        ctrl.exec_config.scrap_pitch_mm =
+                            (disp_pitch / len_mul).clamp(10.0, 2000.0);
+                    }
                     ui.end_row();
                 });
         });
@@ -2735,6 +2821,7 @@ pub fn paint_true_shape_nest_sheet_interactive(
         mutated = true;
     }
     if mutated {
+        ctrl.last_report = None;
         ctrl.sync_sheet_view(nest_job, sheet_view);
     }
     clicked
@@ -3213,6 +3300,7 @@ pub fn show_orders_tab(
                 !orders.selected_ids.is_empty(),
                 egui::Button::new("Remove Selected"),
             )
+            .on_disabled_hover_text("Select one or more order rows first")
             .clicked()
         {
             action = Some(NestOrdersReportAction::RemoveSelectedOrders);
@@ -3275,6 +3363,7 @@ pub fn show_orders_tab(
                     can_send,
                     egui::Button::new(RichText::new("Send to Nest").strong()),
                 )
+                .on_disabled_hover_text("Add or import at least one order line with geometry")
                 .clicked()
             {
                 action = Some(NestOrdersReportAction::SendOrdersToNest);
@@ -3285,15 +3374,12 @@ pub fn show_orders_tab(
     ui.separator();
 
     if !orders.parse_errors.is_empty() {
+        let tokens = ThemeTokens::for_theme(current_theme_from_ctx(ui.ctx()));
         egui::Frame::group(ui.style())
-            .fill(Color32::from_rgb(0x4A, 0x22, 0x22))
+            .fill(tokens.danger_fill)
             .show(ui, |ui| {
                 for err in orders.parse_errors.iter().take(5) {
-                    ui.label(
-                        RichText::new(err)
-                            .small()
-                            .color(Color32::from_rgb(0xFF, 0x8A, 0x80)),
-                    );
+                    ui.label(RichText::new(err).small().color(tokens.on_danger));
                 }
             });
     }
@@ -3665,6 +3751,7 @@ pub fn show_approval_panel(
         let can_act = selected_id.is_some();
         if ui
             .add_enabled(can_act, egui::Button::new("Approve"))
+            .on_disabled_hover_text("Select a pending approval item first")
             .clicked()
             && let Some(id) = selected_id.clone()
         {
@@ -3672,6 +3759,7 @@ pub fn show_approval_panel(
         }
         if ui
             .add_enabled(can_act, egui::Button::new("Reject"))
+            .on_disabled_hover_text("Select a pending approval item first")
             .clicked()
             && let Some(id) = selected_id.clone()
         {
@@ -3679,6 +3767,7 @@ pub fn show_approval_panel(
         }
         if ui
             .add_enabled(can_act, egui::Button::new("Open in Design"))
+            .on_disabled_hover_text("Select a pending approval item first")
             .clicked()
             && let Some(id) = selected_id
         {
@@ -3872,14 +3961,11 @@ pub fn show_remnants_tab(
                             );
                             ui.label(RichText::new(format!("{holes}")).monospace());
                             ui.label(&rem.location);
+                            let tokens = ThemeTokens::for_theme(current_theme_from_ctx(ui.ctx()));
                             let (st_text, st_col) = match rem.status {
-                                RemnantStatus::Available => {
-                                    ("Available", Color32::from_rgb(0x66, 0xBB, 0x6A))
-                                }
-                                RemnantStatus::Reserved => {
-                                    ("Reserved", Color32::from_rgb(0xFF, 0xB7, 0x4D))
-                                }
-                                RemnantStatus::Used => ("Used", Color32::from_gray(150)),
+                                RemnantStatus::Available => ("Available", tokens.success),
+                                RemnantStatus::Reserved => ("Reserved", tokens.warning),
+                                RemnantStatus::Used => ("Used", tokens.muted),
                             };
                             ui.label(RichText::new(st_text).color(st_col));
                             ui.horizontal(|ui| {
@@ -3993,176 +4079,182 @@ pub fn show_report_workspace_full(
         report.recompute(*real_sources_only, *period_days, day_chart);
     }
 
-    let mut filter_changed = false;
-    ui.horizontal_wrapped(|ui| {
-        if ui.checkbox(real_sources_only, "Production only").changed() {
-            filter_changed = true;
-        }
-        ui.separator();
-        for (days, lbl) in [
-            (1usize, "Today"),
-            (7, "7d"),
-            (30, "30d"),
-            (90, "90d"),
-            (0, "All"),
-        ] {
-            if ui.selectable_label(*period_days == days, lbl).clicked() {
-                *period_days = days;
-                filter_changed = true;
-            }
-        }
-        ui.separator();
-        ui.label("Material:");
-        let cur_mat = if report.material_filter.is_empty() {
-            "All materials"
-        } else {
-            report.material_filter.as_str()
-        };
-        let mats = report.available_materials.clone();
-        let mat_cb = egui::ComboBox::from_id_salt("report_material_cb")
-            .width(120.0)
-            .selected_text(cur_mat)
-            .show_ui(ui, |ui| {
-                if ui
-                    .selectable_label(report.material_filter.is_empty(), "All materials")
-                    .clicked()
-                {
-                    report.material_filter.clear();
+    egui::ScrollArea::vertical()
+        .id_salt("report_ws_scroll")
+        .show(ui, |ui| {
+            let mut filter_changed = false;
+            ui.horizontal_wrapped(|ui| {
+                if ui.checkbox(real_sources_only, "Production only").changed() {
                     filter_changed = true;
                 }
-                for m in &mats {
-                    if ui
-                        .selectable_label(report.material_filter == *m, m)
-                        .clicked()
-                    {
-                        report.material_filter = m.clone();
+                ui.separator();
+                for (days, lbl) in [
+                    (1usize, "Today"),
+                    (7, "7d"),
+                    (30, "30d"),
+                    (90, "90d"),
+                    (0, "All"),
+                ] {
+                    if ui.selectable_label(*period_days == days, lbl).clicked() {
+                        *period_days = days;
                         filter_changed = true;
                     }
                 }
-            });
-        mat_cb
-            .response
-            .widget_info(|| WidgetInfo::labeled(Role::ComboBox, true, "Report material filter"));
-        if ui.button("Refresh").clicked() {
-            report.recompute(*real_sources_only, *period_days, day_chart);
-            action = Some(NestOrdersReportAction::RefreshReport);
-        }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.button("Export A4 PDF").clicked() {
-                action = Some(NestOrdersReportAction::ExportReportPdf);
-            }
-            if ui.button("Export CSV").clicked() {
-                action = Some(NestOrdersReportAction::ExportReportCsv);
-            }
-        });
-    });
-
-    if filter_changed {
-        report.recompute(*real_sources_only, *period_days, day_chart);
-        action = Some(NestOrdersReportAction::ReportFilterChanged);
-    }
-
-    ui.separator();
-
-    // 8 computed KPI tiles (all zeroed when ledger is empty — ZERO hardcoded demo literals)
-    let sr = &report.summary;
-    let cur = if sr.currency.is_empty() {
-        report.rates.currency.as_str()
-    } else {
-        sr.currency.as_str()
-    };
-    let kpis = [
-        ("Jobs", format!("{} / {}", sr.ok_jobs, sr.total_jobs)),
-        ("Cut length", format!("{:.1} m", sr.total_cut_m)),
-        ("Cutting time", format_duration_hms(sr.laser_on_s)),
-        (
-            "Avg utilisation",
-            format!("{:.1} %", sr.utilisation * 100.0),
-        ),
-        ("Total cost", format!("{:.2} {cur}", sr.total_cost)),
-        ("Pierces", format!("{}", sr.total_pierces)),
-        (
-            "Sheets / Parts",
-            format!("{} / {}", sr.sheets_cut, sr.parts_produced),
-        ),
-        (
-            "Alarms",
-            format!(
-                "{} alarms ({})",
-                sr.alarms_count,
-                format_duration_hms(sr.alarms_duration_s)
-            ),
-        ),
-    ];
-    egui::Grid::new("report_kpi_grid")
-        .num_columns(4)
-        .spacing(vec2(10.0, 8.0))
-        .show(ui, |ui| {
-            for (i, (label, val)) in kpis.iter().enumerate() {
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.set_min_width(145.0);
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new(*label).small().weak());
-                        ui.label(RichText::new(val).strong().size(17.0));
+                ui.separator();
+                ui.label("Material:");
+                let cur_mat = if report.material_filter.is_empty() {
+                    "All materials"
+                } else {
+                    report.material_filter.as_str()
+                };
+                let mats = report.available_materials.clone();
+                let mat_cb = egui::ComboBox::from_id_salt("report_material_cb")
+                    .width(120.0)
+                    .selected_text(cur_mat)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(report.material_filter.is_empty(), "All materials")
+                            .clicked()
+                        {
+                            report.material_filter.clear();
+                            filter_changed = true;
+                        }
+                        for m in &mats {
+                            if ui
+                                .selectable_label(report.material_filter == *m, m)
+                                .clicked()
+                            {
+                                report.material_filter = m.clone();
+                                filter_changed = true;
+                            }
+                        }
                     });
+                mat_cb.response.widget_info(|| {
+                    WidgetInfo::labeled(Role::ComboBox, true, "Report material filter")
                 });
-                if i == 3 {
-                    ui.end_row();
+                if ui.button("Refresh").clicked() {
+                    report.recompute(*real_sources_only, *period_days, day_chart);
+                    action = Some(NestOrdersReportAction::RefreshReport);
                 }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("Export A4 PDF").clicked() {
+                        action = Some(NestOrdersReportAction::ExportReportPdf);
+                    }
+                    if ui.button("Export CSV").clicked() {
+                        action = Some(NestOrdersReportAction::ExportReportCsv);
+                    }
+                });
+            });
+
+            if filter_changed {
+                report.recompute(*real_sources_only, *period_days, day_chart);
+                action = Some(NestOrdersReportAction::ReportFilterChanged);
+            }
+
+            ui.separator();
+
+            // 8 computed KPI tiles (all zeroed when ledger is empty — ZERO hardcoded demo literals)
+            let sr = &report.summary;
+            let cur = if sr.currency.is_empty() {
+                report.rates.currency.as_str()
+            } else {
+                sr.currency.as_str()
+            };
+            let kpis = [
+                ("Jobs", format!("{} / {}", sr.ok_jobs, sr.total_jobs)),
+                ("Cut length", format!("{:.1} m", sr.total_cut_m)),
+                ("Cutting time", format_duration_hms(sr.laser_on_s)),
+                (
+                    "Avg utilisation",
+                    format!("{:.1} %", sr.utilisation * 100.0),
+                ),
+                ("Total cost", format!("{:.2} {cur}", sr.total_cost)),
+                ("Pierces", format!("{}", sr.total_pierces)),
+                (
+                    "Sheets / Parts",
+                    format!("{} / {}", sr.sheets_cut, sr.parts_produced),
+                ),
+                (
+                    "Alarms",
+                    format!(
+                        "{} alarms ({})",
+                        sr.alarms_count,
+                        format_duration_hms(sr.alarms_duration_s)
+                    ),
+                ),
+            ];
+            let kpi_cols = if ui.available_width() < 700.0 { 2 } else { 4 };
+            egui::Grid::new("report_kpi_grid")
+                .num_columns(kpi_cols)
+                .spacing(vec2(10.0, 8.0))
+                .show(ui, |ui| {
+                    for (i, (label, val)) in kpis.iter().enumerate() {
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                            ui.set_min_width(if kpi_cols == 2 { 130.0 } else { 145.0 });
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(*label).small().weak());
+                                ui.label(RichText::new(val).strong().monospace().size(17.0));
+                            });
+                        });
+                        if (i + 1) % kpi_cols == 0 {
+                            ui.end_row();
+                        }
+                    }
+                });
+
+            ui.add_space(4.0);
+            // DeviceRunInfo hardware uptime counters (registers 1050..1052)
+            let dri = report.device_run_info;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Device counters — Power-on: {} · Comm: {} · Laser-on: {}",
+                        format_duration_hms(dri.power_on_s as f64),
+                        format_duration_hms(dri.communication_s as f64),
+                        format_duration_hms(dri.laser_on_s as f64),
+                    ))
+                    .small()
+                    .weak()
+                    .monospace(),
+                );
+            });
+
+            ui.separator();
+            if day_chart.bars.is_empty() {
+                ui.label(RichText::new("No production recorded in selected period.").weak());
+            } else {
+                day_chart.show(ui);
+            }
+
+            ui.separator();
+            ui.horizontal(|ui| {
+                for (idx, lbl) in ["Jobs", "Days", "Costs", "Alarms"].iter().enumerate() {
+                    if ui.selectable_label(report.sub_tab == idx, *lbl).clicked() {
+                        report.sub_tab = idx;
+                    }
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if report.sub_tab == 1 && ui.small_button("Export Days CSV").clicked() {
+                        action = Some(NestOrdersReportAction::ExportReportDaysCsv);
+                    } else if report.sub_tab == 3 && ui.small_button("Export Alarms CSV").clicked()
+                    {
+                        action = Some(NestOrdersReportAction::ExportReportAlarmsCsv);
+                    }
+                });
+            });
+            ui.separator();
+
+            match report.sub_tab {
+                0 => show_report_jobs_table(ui, &report.filtered_jobs),
+                1 => show_report_days_table(ui, &report.days),
+                2 => show_report_costs_table(ui, &report.summary),
+                _ => show_report_alarms_table(ui, &report.filtered_alarms),
+            }
+
+            if !report.status_message.is_empty() {
+                ui.label(RichText::new(&report.status_message).small().weak());
             }
         });
-
-    ui.add_space(4.0);
-    // DeviceRunInfo hardware uptime counters (registers 1050..1052)
-    let dri = report.device_run_info;
-    ui.horizontal_wrapped(|ui| {
-        ui.label(
-            RichText::new(format!(
-                "Device counters — Power-on: {} · Comm: {} · Laser-on: {}",
-                format_duration_hms(dri.power_on_s as f64),
-                format_duration_hms(dri.communication_s as f64),
-                format_duration_hms(dri.laser_on_s as f64),
-            ))
-            .small()
-            .weak()
-            .monospace(),
-        );
-    });
-
-    ui.separator();
-    if day_chart.bars.is_empty() {
-        ui.label(RichText::new("No production recorded in selected period.").weak());
-    } else {
-        day_chart.show(ui);
-    }
-
-    ui.separator();
-    ui.horizontal(|ui| {
-        for (idx, lbl) in ["Jobs", "Days", "Costs", "Alarms"].iter().enumerate() {
-            if ui.selectable_label(report.sub_tab == idx, *lbl).clicked() {
-                report.sub_tab = idx;
-            }
-        }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if report.sub_tab == 1 && ui.small_button("Export Days CSV").clicked() {
-                action = Some(NestOrdersReportAction::ExportReportDaysCsv);
-            } else if report.sub_tab == 3 && ui.small_button("Export Alarms CSV").clicked() {
-                action = Some(NestOrdersReportAction::ExportReportAlarmsCsv);
-            }
-        });
-    });
-    ui.separator();
-
-    match report.sub_tab {
-        0 => show_report_jobs_table(ui, &report.filtered_jobs),
-        1 => show_report_days_table(ui, &report.days),
-        2 => show_report_costs_table(ui, &report.summary),
-        _ => show_report_alarms_table(ui, &report.filtered_alarms),
-    }
-
-    if !report.status_message.is_empty() {
-        ui.label(RichText::new(&report.status_message).small().weak());
-    }
     action
 }
 

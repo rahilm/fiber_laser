@@ -47,13 +47,71 @@ pub fn translate(doc: &mut Document, indices: &[usize], dx: f64, dy: f64) {
 
 pub fn scale(doc: &mut Document, indices: &[usize], sx: f64, sy: f64, origin: Point) {
     let flip = (sx * sy) < 0.0;
+    let uniform = (sx.abs() - sy.abs()).abs() <= 1e-9;
+    let scale_pt = |p: Point| {
+        Point::new(
+            origin.x + (p.x - origin.x) * sx,
+            origin.y + (p.y - origin.y) * sy,
+        )
+    };
+    if uniform {
+        let s = sx.abs();
+        for &idx in indices {
+            map_part(doc, idx, flip, scale_pt);
+            if let Some(part) = doc.parts.get_mut(idx) {
+                for mj in &mut part.craft.micro_joints {
+                    mj.position *= s;
+                    mj.width *= s;
+                }
+                if let Some(ref mut jw) = part.craft.joint_width {
+                    *jw *= s;
+                }
+                for c in &mut part.contours {
+                    if let Some(ref mut cr) = c.craft {
+                        for mj in &mut cr.micro_joints {
+                            mj.position *= s;
+                            mj.width *= s;
+                        }
+                        if let Some(ref mut jw) = cr.joint_width {
+                            *jw *= s;
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
     for &idx in indices {
-        map_part(doc, idx, flip, |p| {
-            Point::new(
-                origin.x + (p.x - origin.x) * sx,
-                origin.y + (p.y - origin.y) * sy,
-            )
-        });
+        let Some(part) = doc.parts.get_mut(idx) else {
+            continue;
+        };
+        for c in &mut part.contours {
+            let mut new_segs = Vec::with_capacity(c.segments.len());
+            for &seg in &c.segments {
+                match seg {
+                    Segment::Line(l) => {
+                        new_segs.push(Segment::Line(Line::new(scale_pt(l.start), scale_pt(l.end))));
+                    }
+                    Segment::Arc(a) => {
+                        let est_len = a.length() * sx.abs().max(sy.abs());
+                        let steps = ((est_len / 0.5).ceil() as usize).clamp(8, 256);
+                        let mut prev = scale_pt(a.start);
+                        for k in 1..=steps {
+                            let p = if k == steps {
+                                scale_pt(a.end)
+                            } else {
+                                scale_pt(a.point_at(k as f64 / steps as f64))
+                            };
+                            if prev.dist_to(p) > 1e-12 {
+                                new_segs.push(Segment::Line(Line::new(prev, p)));
+                                prev = p;
+                            }
+                        }
+                    }
+                }
+            }
+            c.segments = new_segs;
+        }
     }
 }
 

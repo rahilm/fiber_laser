@@ -53,6 +53,9 @@ pub fn plan_ruckig_1d(req: &Ruckig1DRequest) -> Result<Ruckig1DResult, String> {
     }
 
     let duration = traj.get_duration();
+    if !duration.is_finite() || duration < 0.0 {
+        return Err(format!("rsruckig returned invalid duration: {duration}"));
+    }
     let mut positions = Vec::new();
     let mut velocities = Vec::new();
     let mut accelerations = Vec::new();
@@ -62,7 +65,11 @@ pub fn plan_ruckig_1d(req: &Ruckig1DRequest) -> Result<Ruckig1DResult, String> {
         positions.push(st.position[0]);
         velocities.push(st.velocity[0]);
         accelerations.push(st.acceleration[0]);
-        t += req.delta_time;
+        let next_t = t + req.delta_time;
+        if !(next_t > t) {
+            break;
+        }
+        t = next_t;
     }
     let end = traj.state_at(duration);
     positions.push(end.position[0]);

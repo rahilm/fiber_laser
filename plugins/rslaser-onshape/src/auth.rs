@@ -18,6 +18,7 @@ pub const SECRET_ACCESS_KEY: &str = "access_key";
 pub const SECRET_SECRET_KEY: &str = "secret_key";
 pub const CFG_SESSION_KEY: &str = "plugin.onshape.session";
 pub const HOST_NOW_UNIX_SECS_KEY: &str = "__host.now_unix_secs";
+pub const HOST_RANDOM_HEX_KEY: &str = "__host.random_hex";
 
 static NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -225,12 +226,14 @@ pub fn load_saved_credentials(
         .get_secret(SECRET_ACCESS_KEY)
         .ok()
         .flatten()
-        .filter(|s| !s.trim().is_empty())?;
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())?;
     let sk = secrets
         .get_secret(SECRET_SECRET_KEY)
         .ok()
         .flatten()
-        .filter(|s| !s.trim().is_empty())?;
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())?;
     let meta: StoredSessionMeta = config
         .get_setting(CFG_SESSION_KEY)
         .ok()
@@ -301,12 +304,26 @@ pub fn clear_credentials(
     secrets: &dyn KeyValueSecrets,
     config: &dyn KeyValueConfig,
 ) -> Result<(), OnshapeAuthError> {
-    let _ = secrets.set_secret(SECRET_ACCESS_KEY, "");
-    let _ = secrets.set_secret(SECRET_SECRET_KEY, "");
+    secrets
+        .set_secret(SECRET_ACCESS_KEY, "")
+        .map_err(OnshapeAuthError::Secret)?;
+    secrets
+        .set_secret(SECRET_SECRET_KEY, "")
+        .map_err(OnshapeAuthError::Secret)?;
     config
         .set_plugin_setting(CFG_SESSION_KEY, "null")
         .map_err(OnshapeAuthError::Config)?;
     Ok(())
+}
+
+/// Read optional host-supplied hex entropy (`__host.random_hex`) for zero-WASI nonce seeding.
+pub fn host_entropy_seed(config: &dyn KeyValueConfig) -> String {
+    config
+        .get_setting(HOST_RANDOM_HEX_KEY)
+        .ok()
+        .flatten()
+        .map(|s| s.trim().trim_matches('"').to_string())
+        .unwrap_or_default()
 }
 
 /// Read UTC Unix epoch seconds from `host-config` (`__host.now_unix_secs`), with native fallback.
@@ -338,12 +355,28 @@ pub fn current_unix_secs(config: &dyn KeyValueConfig) -> u64 {
 
 /// Generate a 25-character alphanumeric Onshape `On-Nonce` (zero-WASI safe).
 pub fn generate_nonce(now_unix_secs: u64, context: &str) -> String {
+    generate_nonce_seeded(now_unix_secs, context, "", "")
+}
+
+/// Generate a 25-character alphanumeric Onshape `On-Nonce` mixing in `access_key` and
+/// optional host-supplied `entropy_seed` so `wasm32` restarts never repeat nonces.
+pub fn generate_nonce_seeded(
+    now_unix_secs: u64,
+    context: &str,
+    access_key: &str,
+    entropy_seed: &str,
+) -> String {
     const ALPHABET: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
     let mut hasher = Sha256::new();
     let seq = NONCE_COUNTER.fetch_add(1, Ordering::Relaxed);
     hasher.update(seq.to_le_bytes());
     hasher.update(now_unix_secs.to_le_bytes());
+    hasher.update((context.len() as u64).to_le_bytes());
     hasher.update(context.as_bytes());
+    hasher.update((access_key.len() as u64).to_le_bytes());
+    hasher.update(access_key.as_bytes());
+    hasher.update((entropy_seed.len() as u64).to_le_bytes());
+    hasher.update(entropy_seed.as_bytes());
     #[cfg(not(target_arch = "wasm32"))]
     {
         use std::collections::hash_map::RandomState;
@@ -426,10 +459,24 @@ pub fn build_auth_headers(
     content_type: &str,
     now_unix_secs: u64,
 ) -> Vec<(String, String)> {
+    build_auth_headers_with_seed(creds, method, path, query, content_type, now_unix_secs, "")
+}
+
+/// Build HTTP authentication headers using an explicit UTC epoch timestamp and optional
+/// host-supplied nonce entropy seed (zero-WASI safe).
+pub fn build_auth_headers_with_seed(
+    creds: &OnshapeCredentials,
+    method: &str,
+    path: &str,
+    query: &str,
+    content_type: &str,
+    now_unix_secs: u64,
+    entropy_seed: &str,
+) -> Vec<(String, String)> {
     match creds.auth_mode {
         OnshapeAuthMode::HmacSha256 => {
             let ctx = format!("{method}:{path}?{query}");
-            let nonce = generate_nonce(now_unix_secs, &ctx);
+            let nonce = generate_nonce_seeded(now_unix_secs, &ctx, &creds.access_key, entropy_seed);
             let date = format_rfc2822_utc_secs(now_unix_secs);
             let auth = sign_onshape_hmac(creds, method, path, query, content_type, &nonce, &date);
             let mut headers = vec![

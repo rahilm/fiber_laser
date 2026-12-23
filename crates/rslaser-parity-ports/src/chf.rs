@@ -256,7 +256,30 @@ pub mod scio {
             Ok([x, y])
         }
 
+        pub(crate) fn remaining_lines(&self) -> usize {
+            self.lines.len().saturating_sub(self.cursor)
+        }
+
+        pub(crate) fn read_count(&mut self) -> Result<usize, ChfError> {
+            let pos = self.cursor + 1;
+            let n = self.read_int()?;
+            if n < 0 {
+                return Err(ChfError::Format(format!("line {pos}: negative count {n}")));
+            }
+            let n = n as usize;
+            let rem = self.remaining_lines();
+            if n > rem {
+                return Err(ChfError::Format(format!(
+                    "line {pos}: count {n} exceeds remaining {rem} lines"
+                )));
+            }
+            Ok(n)
+        }
+
         pub(crate) fn skip(&mut self, n: usize) -> Result<Vec<BString>, ChfError> {
+            if n > self.remaining_lines() {
+                return Err(ChfError::Format("unexpected end of file".to_string()));
+            }
             let mut out = Vec::with_capacity(n);
             for _ in 0..n {
                 out.push(BString::from(self.raw()?));
@@ -583,7 +606,16 @@ impl FullGraph {
     fn set_contours(&mut self, cs: Vec<ContourRec>) {
         match self {
             FullGraph::Contour(c) => {
-                if let Some(first) = cs.into_iter().next() {
+                if cs.len() > 1 {
+                    let mut grp = GroupRec {
+                        elems: cs,
+                        layer: c.layer,
+                        flag88: c.flag88,
+                        ..Default::default()
+                    };
+                    refresh_group(&mut grp);
+                    *self = FullGraph::Group(grp);
+                } else if let Some(first) = cs.into_iter().next() {
                     *c = first;
                 }
             }
@@ -746,9 +778,17 @@ impl<'a> BinR<'a> {
     fn pt(&mut self) -> Option<[f64; 2]> {
         Some([self.f64()?, self.f64()?])
     }
+    fn read_cap(&mut self, elem_min_bytes: usize) -> Option<usize> {
+        let n = self.u32()? as usize;
+        let rem = self.data.len().saturating_sub(self.pos);
+        if n > rem / elem_min_bytes.max(1) {
+            return None;
+        }
+        Some(n)
+    }
     fn bytes(&mut self) -> Option<BString> {
         let len = self.u32()? as usize;
-        if self.pos + len > self.data.len() {
+        if len > self.data.len().saturating_sub(self.pos) {
             return None;
         }
         let out = BString::from(&self.data[self.pos..self.pos + len]);
@@ -756,7 +796,7 @@ impl<'a> BinR<'a> {
         Some(out)
     }
     fn lines(&mut self) -> Option<Vec<BString>> {
-        let n = self.u32()? as usize;
+        let n = self.read_cap(4)?;
         let mut out = Vec::with_capacity(n);
         for _ in 0..n {
             out.push(self.bytes()?);
@@ -851,7 +891,7 @@ fn dec_gly(r: &mut BinR<'_>) -> Option<GlyRec> {
         GLY_SEGMENT => {
             let start = r.pt()?;
             let end = r.pt()?;
-            let n = r.u32()? as usize;
+            let n = r.read_cap(32)?;
             let mut tabs = Vec::with_capacity(n);
             for _ in 0..n {
                 tabs.push((r.pt()?, r.pt()?));
@@ -877,7 +917,7 @@ fn dec_gly(r: &mut BinR<'_>) -> Option<GlyRec> {
         },
         GLY_LWPOLY => {
             let flag = r.i32()?;
-            let n = r.u32()? as usize;
+            let n = r.read_cap(24)?;
             let mut verts = Vec::with_capacity(n);
             for _ in 0..n {
                 verts.push((r.pt()?, r.f64()?));
@@ -887,12 +927,12 @@ fn dec_gly(r: &mut BinR<'_>) -> Option<GlyRec> {
         GLY_SPLINE => {
             let u0 = r.i64()?;
             let u1 = r.i64()?;
-            let nc = r.u32()? as usize;
+            let nc = r.read_cap(16)?;
             let mut ctrl = Vec::with_capacity(nc);
             for _ in 0..nc {
                 ctrl.push(r.pt()?);
             }
-            let nk = r.u32()? as usize;
+            let nk = r.read_cap(8)?;
             let mut knots = Vec::with_capacity(nk);
             for _ in 0..nk {
                 knots.push(r.f64()?);
@@ -972,13 +1012,13 @@ fn dec_contour(r: &mut BinR<'_>) -> Option<ContourRec> {
     let bbox_max = r.pt()?;
     let start = r.pt()?;
     let end = r.pt()?;
-    let ng = r.u32()? as usize;
+    let ng = r.read_cap(12)?;
     let mut glys = Vec::with_capacity(ng);
     for _ in 0..ng {
         glys.push(dec_gly(r)?);
     }
     let seg_kind = r.i32()?;
-    let ns = r.u32()? as usize;
+    let ns = r.read_cap(10)?;
     let mut seg_table = Vec::with_capacity(ns);
     for _ in 0..ns {
         seg_table.push((r.f64()?, r.bool()?, r.bool()?));
@@ -989,12 +1029,12 @@ fn dec_contour(r: &mut BinR<'_>) -> Option<ContourRec> {
     let kerf_side = r.i32()?;
     let kerf_width = r.f64()?;
     let pwm_mode = r.i32()?;
-    let np = r.u32()? as usize;
+    let np = r.read_cap(16)?;
     let mut pwm_pairs = Vec::with_capacity(np);
     for _ in 0..np {
         pwm_pairs.push((r.f64()?, r.f64()?));
     }
-    let nw = r.u32()? as usize;
+    let nw = r.read_cap(8)?;
     let mut pwm_switch = Vec::with_capacity(nw);
     for _ in 0..nw {
         pwm_switch.push(r.f64()?);
@@ -1014,7 +1054,7 @@ fn dec_contour(r: &mut BinR<'_>) -> Option<ContourRec> {
         radius: r.f64()?,
     };
     let lead_corner = r.bool()?;
-    let nc = r.u32()? as usize;
+    let nc = r.read_cap(8)?;
     let mut cool_pos = Vec::with_capacity(nc);
     for _ in 0..nc {
         cool_pos.push(r.f64()?);
@@ -1071,7 +1111,7 @@ fn dec_group(r: &mut BinR<'_>) -> Option<GroupRec> {
     let bbox_max = r.pt()?;
     let start = r.pt()?;
     let end = r.pt()?;
-    let n = r.u32()? as usize;
+    let n = r.read_cap(64)?;
     let mut elems = Vec::with_capacity(n);
     for _ in 0..n {
         elems.push(dec_contour(r)?);
@@ -1207,7 +1247,7 @@ fn dec_graph(r: &mut BinR<'_>) -> Option<FullGraph> {
         }
         G_SCAN => {
             let group = dec_group(r)?;
-            let np = r.u32()? as usize;
+            let np = r.read_cap(64)?;
             let mut paths = Vec::with_capacity(np);
             for _ in 0..np {
                 paths.push(dec_contour(r)?);
@@ -1223,7 +1263,7 @@ fn dec_graph(r: &mut BinR<'_>) -> Option<FullGraph> {
         }
         G_CONTOUREX => {
             let group = dec_group(r)?;
-            let nl = r.u32()? as usize;
+            let nl = r.read_cap(40)?;
             let mut links = Vec::with_capacity(nl);
             for _ in 0..nl {
                 let a = r.i32()?;
@@ -1310,12 +1350,12 @@ fn dec_craft_snap(r: &mut BinR<'_>) -> Option<CraftSnapshot> {
         radius: r.f64()?,
         at_corner: r.bool()?,
     };
-    let nj = r.u32()? as usize;
+    let nj = r.read_cap(16)?;
     let mut micro_joints = Vec::with_capacity(nj);
     for _ in 0..nj {
         micro_joints.push(MicroJoint::new(r.f64()?, r.f64()?));
     }
-    let nc = r.u32()? as usize;
+    let nc = r.read_cap(9)?;
     let mut cool_points = Vec::with_capacity(nc);
     for _ in 0..nc {
         if r.u8()? == 0 {
@@ -1366,7 +1406,7 @@ fn enc_seg_key(w: &mut BinW, key: &SegmentKey) {
 }
 
 fn dec_seg_key(r: &mut BinR<'_>) -> Option<SegmentKey> {
-    let n = r.u32()? as usize;
+    let n = r.read_cap(33)?;
     let mut items = Vec::with_capacity(n);
     for _ in 0..n {
         if r.u8()? == 0 {
@@ -1409,7 +1449,7 @@ fn encode_doc_meta(meta: &DocMeta) -> Vec<u8> {
 fn decode_doc_meta(bytes: &[u8]) -> Option<DocMeta> {
     let mut r = BinR::new(bytes, SNAP_DOC_MAGIC)?;
     let graphs_skipped = r.lines()?;
-    let nv = r.u32()? as usize;
+    let nv = r.read_cap(4)?;
     let mut vision_graphs = Vec::with_capacity(nv);
     for _ in 0..nv {
         vision_graphs.push(r.i32()?);
@@ -1443,7 +1483,7 @@ fn decode_part_snap(bytes: &[u8]) -> Option<PartSnapshot> {
     let mut r = BinR::new(bytes, SNAP_PART_MAGIC)?;
     let graph = dec_graph(&mut r)?;
     let craft = dec_craft_snap(&mut r)?;
-    let nk = r.u32()? as usize;
+    let nk = r.read_cap(4)?;
     let mut seg_keys = Vec::with_capacity(nk);
     for _ in 0..nk {
         seg_keys.push(dec_seg_key(&mut r)?);
@@ -1654,7 +1694,7 @@ fn read_gly(r: &mut ScFile, kind: i32, v: i32) -> Result<GlyData, ChfError> {
             let end = r.read_point()?;
             let mut tabs = Vec::new();
             if v > 6 {
-                let n = r.read_int()? as usize;
+                let n = r.read_count()?;
                 for _ in 0..n {
                     tabs.push((r.read_point()?, r.read_point()?));
                 }
@@ -1680,7 +1720,7 @@ fn read_gly(r: &mut ScFile, kind: i32, v: i32) -> Result<GlyData, ChfError> {
         }),
         GLY_LWPOLY => {
             let flag = r.read_int()?;
-            let n = r.read_int()? as usize;
+            let n = r.read_count()?;
             let mut verts = Vec::with_capacity(n);
             for _ in 0..n {
                 verts.push((r.read_point()?, r.read_double()?));
@@ -1690,12 +1730,12 @@ fn read_gly(r: &mut ScFile, kind: i32, v: i32) -> Result<GlyData, ChfError> {
         GLY_SPLINE => {
             let u0 = r.read_i64()?;
             let u1 = r.read_i64()?;
-            let n = r.read_int()? as usize;
+            let n = r.read_count()?;
             let mut ctrl = Vec::with_capacity(n);
             for _ in 0..n {
                 ctrl.push(r.read_point()?);
             }
-            let m = r.read_int()? as usize;
+            let m = r.read_count()?;
             let mut knots = Vec::with_capacity(m);
             for _ in 0..m {
                 knots.push(r.read_double()?);
@@ -1728,7 +1768,7 @@ fn read_contour(r: &mut ScFile, v: i32) -> Result<ContourRec, ChfError> {
     c.bbox_max = r.read_point()?;
     c.start = r.read_point()?;
     c.end = r.read_point()?;
-    let n = r.read_int()? as usize;
+    let n = r.read_count()?;
     c.glys.reserve(n);
     for _ in 0..n {
         r.tag(None)?;
@@ -1745,7 +1785,7 @@ fn read_contour(r: &mut ScFile, v: i32) -> Result<ContourRec, ChfError> {
     }
     if v > 6 {
         c.seg_kind = r.read_int()?;
-        let m = r.read_int()? as usize;
+        let m = r.read_count()?;
         c.seg_table.reserve(m);
         for _ in 0..m {
             c.seg_table
@@ -1768,12 +1808,12 @@ fn read_contour(r: &mut ScFile, v: i32) -> Result<ContourRec, ChfError> {
     c.kerf_width = r.read_double()?;
     r.tag(Some("<PWM Control>"))?;
     c.pwm_mode = r.read_int()?;
-    let np = r.read_int()? as usize;
+    let np = r.read_count()?;
     c.pwm_pairs.reserve(np);
     for _ in 0..np {
         c.pwm_pairs.push((r.read_double()?, r.read_double()?));
     }
-    let nw = r.read_int()? as usize;
+    let nw = r.read_count()?;
     c.pwm_switch.reserve(nw);
     for _ in 0..nw {
         c.pwm_switch.push(r.read_double()?);
@@ -1806,7 +1846,7 @@ fn read_contour(r: &mut ScFile, v: i32) -> Result<ContourRec, ChfError> {
     r.tag(Some("<End GuideCurve Para>"))?;
     if v > 2 {
         r.tag(Some("<coolPos Para>"))?;
-        let nc = r.read_int()? as usize;
+        let nc = r.read_count()?;
         c.cool_pos.reserve(nc);
         for _ in 0..nc {
             c.cool_pos.push(r.read_double()?);
@@ -1827,7 +1867,7 @@ fn read_group_body(r: &mut ScFile, v: i32) -> Result<GroupRec, ChfError> {
     g.bbox_max = r.read_point()?;
     g.start = r.read_point()?;
     g.end = r.read_point()?;
-    let n = r.read_int()? as usize;
+    let n = r.read_count()?;
     g.elems.reserve(n);
     for _ in 0..n {
         r.tag(None)?;
@@ -1846,7 +1886,7 @@ fn read_graph(r: &mut ScFile, gtype: i32, v: i32) -> Result<FullGraph, ChfError>
             let group = read_group_body(r, v)?;
             r.tag(Some("<Scan path>"))?;
             let skipped = if old_ver(v) { r.skip(5)? } else { Vec::new() };
-            let n = r.read_int()? as usize;
+            let n = r.read_count()?;
             let mut paths = Vec::with_capacity(n);
             for _ in 0..n {
                 r.tag(None)?;
@@ -1913,7 +1953,7 @@ fn read_graph(r: &mut ScFile, gtype: i32, v: i32) -> Result<FullGraph, ChfError>
         }
         G_CONTOUREX => {
             let group = read_group_body(r, v)?;
-            let n = r.read_int()? as usize;
+            let n = r.read_count()?;
             let mut links = Vec::with_capacity(n);
             for _ in 0..n {
                 r.tag(None)?;
@@ -2560,16 +2600,14 @@ fn apply_craft(c: &mut ContourRec, cr: &Craft) {
             .map(|m| (m.position / len, m.width))
             .collect();
     }
-    if !cr.cool_points.is_empty() {
-        c.cool_pos = cr
-            .cool_points
-            .iter()
-            .filter_map(|cp| match cp {
-                CoolPoint::ArcLength(s) => Some(*s),
-                CoolPoint::Point(_) => None,
-            })
-            .collect();
-    }
+    c.cool_pos = cr
+        .cool_points
+        .iter()
+        .filter_map(|cp| match cp {
+            CoolPoint::ArcLength(s) => Some(*s),
+            CoolPoint::Point(_) => None,
+        })
+        .collect();
     if let Some(sp) = cr.start_param {
         c.start_param = sp;
     }
@@ -2686,7 +2724,7 @@ pub fn loads_chf(data: &[u8]) -> Result<Document, ChfError> {
     if old_ver(version) {
         meta.graphs_skipped = r.skip(5)?;
     }
-    let n = r.read_int()? as usize;
+    let n = r.read_count()?;
     let mut graphs = Vec::with_capacity(n);
     for _ in 0..n {
         r.tag(None)?;
@@ -2696,7 +2734,7 @@ pub fn loads_chf(data: &[u8]) -> Result<Document, ChfError> {
     r.tag(Some("<End Graphs>"))?;
     if version > 7 {
         r.tag(Some("<Begin Vision>"))?;
-        let m = r.read_int()? as usize;
+        let m = r.read_count()?;
         meta.vision_graphs.reserve(m);
         for _ in 0..m {
             meta.vision_graphs.push(r.read_int()?);

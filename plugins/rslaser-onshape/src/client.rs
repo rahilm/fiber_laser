@@ -3,7 +3,7 @@
 //! zero-WASI `wasm32-unknown-unknown` (`host-http`) and native Rust (`UreqTransport` / mocks).
 
 use crate::auth::{
-    OnshapeCredentials, OnshapeSessionInfo, build_auth_headers, normalize_api_version,
+    OnshapeCredentials, OnshapeSessionInfo, build_auth_headers_with_seed, normalize_api_version,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -321,29 +321,107 @@ fn split_host_port(authority: &str) -> (&str, Option<&str>) {
     }
 }
 
+fn strip_scheme_ci(s: &str) -> Option<(&'static str, &str)> {
+    if s.get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
+        Some(("https", &s[8..]))
+    } else if s
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+    {
+        Some(("http", &s[7..]))
+    } else {
+        None
+    }
+}
+
+fn is_api_base_suffix(path_trimmed: &str) -> bool {
+    if path_trimmed.eq_ignore_ascii_case("/api") {
+        return true;
+    }
+    if let Some(after_api) = path_trimmed
+        .get(..5)
+        .filter(|p| p.eq_ignore_ascii_case("/api/"))
+        .map(|_| &path_trimmed[5..])
+    {
+        return after_api.len() >= 2
+            && after_api
+                .as_bytes()
+                .first()
+                .is_some_and(|b| matches!(b, b'v' | b'V'))
+            && after_api[1..].bytes().all(|b| b.is_ascii_alphanumeric());
+    }
+    false
+}
+
+fn normalize_relative_path(base_dir: &str, rel_path: &str) -> String {
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in base_dir.split('/').chain(rel_path.split('/')) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop();
+            }
+            other => stack.push(other),
+        }
+    }
+    if stack.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", stack.join("/"))
+    }
+}
+
 pub fn validate_and_normalize_base_url(
     raw: &str,
     allow_localhost: bool,
 ) -> Result<String, OnshapeClientError> {
     let trimmed = raw.trim().trim_end_matches('/');
-    let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
-        ("https", r)
-    } else if allow_localhost && let Some(r) = trimmed.strip_prefix("http://") {
-        ("http", r)
-    } else {
-        return Err(OnshapeClientError::InsecureUrl(raw.to_string()));
+    let (scheme, rest) = match strip_scheme_ci(trimmed) {
+        Some(("https", r)) => ("https", r),
+        Some(("http", r)) if allow_localhost => ("http", r),
+        Some(("http", _)) => return Err(OnshapeClientError::InsecureUrl(raw.to_string())),
+        Some((_, _)) => return Err(OnshapeClientError::InsecureUrl(raw.to_string())),
+        None if !trimmed.contains("://") && !trimmed.is_empty() => ("https", trimmed),
+        None => return Err(OnshapeClientError::InsecureUrl(raw.to_string())),
     };
-    if rest.is_empty() || rest.contains('@') || rest.contains('?') || rest.contains('#') {
+    let (authority, path_raw) = match rest.split_once('/') {
+        Some((a, p)) => (a, Some(p)),
+        None => (rest, None),
+    };
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('?')
+        || authority.contains('#')
+    {
         return Err(OnshapeClientError::InsecureUrl(format!(
             "invalid base URL: {raw}"
         )));
     }
-    if rest.contains('/') {
-        return Err(OnshapeClientError::InsecureUrl(format!(
-            "base URL must not contain a path: {raw}"
-        )));
+    if let Some(p) = path_raw {
+        let p_no_frag = p.split('#').next().unwrap_or(p);
+        let (p_only, p_query) = p_no_frag.split_once('?').unwrap_or((p_no_frag, ""));
+        let path_trimmed = format!("/{}", p_only.trim_end_matches('/'));
+        if path_trimmed != "/" {
+            if !p_query.is_empty() || !is_api_base_suffix(&path_trimmed) {
+                let lower = path_trimmed.to_ascii_lowercase();
+                if lower.starts_with("/documents") || lower.contains("/documents/") {
+                    return Err(OnshapeClientError::InsecureUrl(format!(
+                        "base URL must be the Onshape server root (e.g. https://cad.onshape.com); paste document links into the Paste Onshape URL field instead: {raw}"
+                    )));
+                }
+                return Err(OnshapeClientError::InsecureUrl(format!(
+                    "base URL must not contain a path (paste document links into the Paste Onshape URL field instead): {raw}"
+                )));
+            }
+        } else if !p_query.is_empty() || p.contains('#') {
+            return Err(OnshapeClientError::InsecureUrl(format!(
+                "invalid base URL: {raw}"
+            )));
+        }
     }
-    let (host_raw, port_opt) = split_host_port(rest);
+    let (host_raw, port_opt) = split_host_port(authority);
     let host = host_raw.to_ascii_lowercase();
     if host.is_empty() || host.contains("..") || host.chars().any(char::is_whitespace) {
         return Err(OnshapeClientError::InsecureUrl(format!(
@@ -379,36 +457,66 @@ pub fn validate_and_normalize_base_url(
 fn validate_redirect(
     location: &str,
     current_origin: &str,
+    current_path: &str,
     allow_localhost: bool,
 ) -> Result<(String, String, String), OnshapeClientError> {
-    if location.starts_with('/') {
-        let (path, query) = location.split_once('?').unwrap_or((location, ""));
+    let loc = location.trim();
+    let no_frag = loc.split('#').next().unwrap_or(loc);
+    if no_frag.starts_with("//") {
+        let current_scheme = current_origin
+            .split_once("://")
+            .map(|(s, _)| s)
+            .unwrap_or("https");
+        let abs = format!("{current_scheme}:{no_frag}");
+        return validate_redirect(&abs, current_origin, current_path, allow_localhost);
+    }
+    if no_frag.starts_with('/') {
+        let (path, query) = no_frag.split_once('?').unwrap_or((no_frag, ""));
         return Ok((
             current_origin.to_string(),
             path.to_string(),
             query.to_string(),
         ));
     }
-    let (scheme, rest) = if let Some(r) = location.strip_prefix("https://") {
-        ("https", r)
-    } else if allow_localhost && let Some(r) = location.strip_prefix("http://") {
-        ("http", r)
-    } else {
+    if let Some(query) = no_frag.strip_prefix('?') {
+        return Ok((
+            current_origin.to_string(),
+            current_path.to_string(),
+            query.to_string(),
+        ));
+    }
+    if no_frag.contains("://") {
+        let (scheme, rest) = match strip_scheme_ci(no_frag) {
+            Some(("https", r)) => ("https", r),
+            Some(("http", r)) if allow_localhost => ("http", r),
+            _ => {
+                return Err(OnshapeClientError::InsecureUrl(format!(
+                    "disallowed redirect target: {location}"
+                )));
+            }
+        };
+        let (authority, path_and_query) = rest.split_once('/').unwrap_or((rest, ""));
+        let origin =
+            validate_and_normalize_base_url(&format!("{scheme}://{authority}"), allow_localhost)?;
+        let (raw_path, query) = path_and_query
+            .split_once('?')
+            .unwrap_or((path_and_query, ""));
+        let path = if raw_path.starts_with('/') {
+            raw_path.to_string()
+        } else {
+            format!("/{raw_path}")
+        };
+        return Ok((origin, path, query.to_string()));
+    }
+    if no_frag.is_empty() {
         return Err(OnshapeClientError::InsecureUrl(format!(
-            "disallowed redirect target: {location}"
+            "empty redirect target: {location}"
         )));
-    };
-    let (authority, path_and_query) = rest.split_once('/').unwrap_or((rest, ""));
-    let origin =
-        validate_and_normalize_base_url(&format!("{scheme}://{authority}"), allow_localhost)?;
-    let no_frag = path_and_query.split('#').next().unwrap_or(path_and_query);
-    let (raw_path, query) = no_frag.split_once('?').unwrap_or((no_frag, ""));
-    let path = if raw_path.starts_with('/') {
-        raw_path.to_string()
-    } else {
-        format!("/{raw_path}")
-    };
-    Ok((origin, path, query.to_string()))
+    }
+    let (rel_path, query) = no_frag.split_once('?').unwrap_or((no_frag, ""));
+    let base_dir = current_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+    let path = normalize_relative_path(base_dir, rel_path);
+    Ok((current_origin.to_string(), path, query.to_string()))
 }
 
 fn percent_encode_segment(s: &str) -> String {
@@ -595,6 +703,7 @@ pub struct OnshapeClient<'a, T: HttpTransport + ?Sized> {
     transport: &'a T,
     allow_localhost: bool,
     now_unix_secs: u64,
+    entropy_seed: String,
 }
 
 impl<'a, T: HttpTransport + ?Sized> OnshapeClient<'a, T> {
@@ -611,7 +720,14 @@ impl<'a, T: HttpTransport + ?Sized> OnshapeClient<'a, T> {
             transport,
             allow_localhost,
             now_unix_secs,
+            entropy_seed: String::new(),
         })
+    }
+
+    /// Attach optional host-supplied entropy (`__host.random_hex`) for `On-Nonce` seeding.
+    pub fn with_entropy_seed(mut self, seed: impl Into<String>) -> Self {
+        self.entropy_seed = seed.into();
+        self
     }
 
     pub fn base_url(&self) -> &str {
@@ -627,6 +743,27 @@ impl<'a, T: HttpTransport + ?Sized> OnshapeClient<'a, T> {
         rel_path: &str,
         params: &[(&str, &str)],
     ) -> Result<Value, OnshapeClientError> {
+        self.get_json_inner(rel_path, params, false)?
+            .ok_or_else(|| OnshapeClientError::Http {
+                status: 200,
+                message: format!("unexpected empty JSON response from {rel_path}"),
+            })
+    }
+
+    fn get_json_optional(
+        &self,
+        rel_path: &str,
+        params: &[(&str, &str)],
+    ) -> Result<Option<Value>, OnshapeClientError> {
+        self.get_json_inner(rel_path, params, true)
+    }
+
+    fn get_json_inner(
+        &self,
+        rel_path: &str,
+        params: &[(&str, &str)],
+        allow_empty: bool,
+    ) -> Result<Option<Value>, OnshapeClientError> {
         let mut origin = self.creds.base_url.clone();
         let mut path = format!("{}{}", self.api_prefix(), rel_path);
         let mut query = encode_query(params);
@@ -638,29 +775,35 @@ impl<'a, T: HttpTransport + ?Sized> OnshapeClient<'a, T> {
                 format!("{origin}{path}?{query}")
             };
             let content_type = "application/json";
-            let mut headers = build_auth_headers(
+            let mut headers = build_auth_headers_with_seed(
                 &self.creds,
                 "GET",
                 &path,
                 &query,
                 content_type,
                 self.now_unix_secs,
+                &self.entropy_seed,
             );
             headers.push(("Accept".to_string(), "application/json".to_string()));
+            headers.push(("X-Rslaser-Manual-Redirect".to_string(), "1".to_string()));
             let resp = self
                 .transport
                 .request("GET", &url, &headers, None)
                 .map_err(OnshapeClientError::Network)?;
 
-            if matches!(resp.status, 301 | 302 | 303 | 307 | 308)
-                && let Some(loc) = resp.header("location")
-            {
-                let (next_origin, next_path, next_query) =
-                    validate_redirect(loc, &origin, self.allow_localhost)?;
-                origin = next_origin;
-                path = next_path;
-                query = next_query;
-                continue;
+            if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
+                if let Some(loc) = resp.header("location") {
+                    let (next_origin, next_path, next_query) =
+                        validate_redirect(loc, &origin, &path, self.allow_localhost)?;
+                    origin = next_origin;
+                    path = next_path;
+                    query = next_query;
+                    continue;
+                }
+                return Err(OnshapeClientError::Http {
+                    status: resp.status,
+                    message: format!("redirect response missing Location header from {rel_path}"),
+                });
             }
 
             let body_text = resp.text();
@@ -678,7 +821,34 @@ impl<'a, T: HttpTransport + ?Sized> OnshapeClient<'a, T> {
                     status: s,
                     message: parse_error_message(&body_text),
                 }),
-                _ => Ok(serde_json::from_str(&body_text)?),
+                s => {
+                    let trimmed = body_text.trim();
+                    if matches!(s, 204 | 205) || trimmed.is_empty() {
+                        if allow_empty {
+                            return Ok(None);
+                        }
+                        return Err(OnshapeClientError::Http {
+                            status: s,
+                            message: format!(
+                                "expected JSON body from {rel_path}, received empty response (HTTP {s})"
+                            ),
+                        });
+                    }
+                    let is_html = resp
+                        .header("content-type")
+                        .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/html"))
+                        || trimmed.starts_with('<');
+                    if is_html {
+                        let snippet: String = trimmed.chars().take(120).collect();
+                        return Err(OnshapeClientError::Http {
+                            status: s,
+                            message: format!(
+                                "expected JSON from {rel_path}, received HTML instead: {snippet}"
+                            ),
+                        });
+                    }
+                    Ok(Some(serde_json::from_str(&body_text)?))
+                }
             };
         }
         Err(OnshapeClientError::Http {
@@ -688,8 +858,18 @@ impl<'a, T: HttpTransport + ?Sized> OnshapeClient<'a, T> {
     }
 
     pub fn verify_session(&self) -> Result<OnshapeSessionInfo, OnshapeClientError> {
-        let val = self.get_json("/users/sessioninfo", &[])?;
-        Ok(OnshapeSessionInfo::from_json(&val))
+        // Verify API keys authoritatively against /documents?limit=1 (returns 401/403 on bad
+        // keys and 200 JSON on valid keys). Onshape API keys without a browser session cookie
+        // return 204 No Content on /users/sessioninfo.
+        let _ = self.get_json("/documents", &[("limit", "1")])?;
+        match self.get_json_optional("/users/sessioninfo", &[]) {
+            Ok(Some(val)) if val.is_object() => Ok(OnshapeSessionInfo::from_json(&val)),
+            Ok(Some(_)) | Ok(None) => Ok(OnshapeSessionInfo::default()),
+            Err(OnshapeClientError::Auth { .. } | OnshapeClientError::NotFound(_)) => {
+                Ok(OnshapeSessionInfo::default())
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub fn list_documents(
@@ -1110,51 +1290,53 @@ impl<'a, T: HttpTransport + ?Sized> OnshapeClient<'a, T> {
         sorted.sort();
         let chord_m = format!("{:.8}", chord_tol_mm.max(1e-4) / 1000.0);
         let path = self.part_path(res, part_id, "tessellatededges");
-        let mut params: Vec<(&str, &str)> = vec![("chordTolerance", &chord_m)];
-        for eid in &sorted {
-            params.push(("edgeId", eid.as_str()));
-        }
-        if !res.configuration.is_empty() {
-            params.push(("configuration", res.configuration.as_str()));
-        }
-        if !res.link_document_id.is_empty() {
-            params.push(("linkDocumentId", res.link_document_id.as_str()));
-        }
-        let val = self.get_json(&path, &params)?;
         let mut map = BTreeMap::new();
-        if let Some(bodies) = val.get("bodies").and_then(Value::as_array) {
-            for b in bodies {
-                if let Some(edges) = b.get("edges").and_then(Value::as_array) {
-                    for e in edges {
-                        let Some(eid) = e.get("id").and_then(Value::as_str) else {
-                            continue;
-                        };
-                        let pts: Vec<[f64; 3]> = e
-                            .get("vertices")
-                            .and_then(Value::as_array)
-                            .map(|vs| {
-                                vs.iter()
-                                    .filter_map(|v| {
-                                        if let Some(obj) = v.as_object() {
-                                            Some([
-                                                obj.get("x")?.as_f64()?,
-                                                obj.get("y")?.as_f64()?,
-                                                obj.get("z")?.as_f64()?,
-                                            ])
-                                        } else {
-                                            let a = v.as_array()?;
-                                            Some([
-                                                a.first()?.as_f64()?,
-                                                a.get(1)?.as_f64()?,
-                                                a.get(2)?.as_f64()?,
-                                            ])
-                                        }
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        if pts.len() >= 2 {
-                            map.insert(eid.to_string(), pts);
+        for chunk in sorted.chunks(64) {
+            let mut params: Vec<(&str, &str)> = vec![("chordTolerance", &chord_m)];
+            for eid in chunk {
+                params.push(("edgeId", eid.as_str()));
+            }
+            if !res.configuration.is_empty() {
+                params.push(("configuration", res.configuration.as_str()));
+            }
+            if !res.link_document_id.is_empty() {
+                params.push(("linkDocumentId", res.link_document_id.as_str()));
+            }
+            let val = self.get_json(&path, &params)?;
+            if let Some(bodies) = val.get("bodies").and_then(Value::as_array) {
+                for b in bodies {
+                    if let Some(edges) = b.get("edges").and_then(Value::as_array) {
+                        for e in edges {
+                            let Some(eid) = e.get("id").and_then(Value::as_str) else {
+                                continue;
+                            };
+                            let pts: Vec<[f64; 3]> = e
+                                .get("vertices")
+                                .and_then(Value::as_array)
+                                .map(|vs| {
+                                    vs.iter()
+                                        .filter_map(|v| {
+                                            if let Some(obj) = v.as_object() {
+                                                Some([
+                                                    obj.get("x")?.as_f64()?,
+                                                    obj.get("y")?.as_f64()?,
+                                                    obj.get("z")?.as_f64()?,
+                                                ])
+                                            } else {
+                                                let a = v.as_array()?;
+                                                Some([
+                                                    a.first()?.as_f64()?,
+                                                    a.get(1)?.as_f64()?,
+                                                    a.get(2)?.as_f64()?,
+                                                ])
+                                            }
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            if pts.len() >= 2 {
+                                map.insert(eid.to_string(), pts);
+                            }
                         }
                     }
                 }
@@ -1221,10 +1403,13 @@ impl Default for UreqTransport {
 #[cfg(not(target_arch = "wasm32"))]
 impl UreqTransport {
     pub fn new(timeout: std::time::Duration) -> Self {
+        #[allow(deprecated)] // `ring` is retained over `aws-lc-rs` to avoid C/C++/CMake toolchains.
+        let crypto_provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
         let config = ureq::Agent::config_builder()
             .tls_config(
                 ureq::tls::TlsConfig::builder()
                     .provider(ureq::tls::TlsProvider::Rustls)
+                    .unversioned_rustls_crypto_provider(crypto_provider)
                     .build(),
             )
             .timeout_global(Some(timeout))

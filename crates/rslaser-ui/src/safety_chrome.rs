@@ -329,6 +329,7 @@ pub struct RunBar {
     pub progress: f32,
     pub eta_text: String,
     pub hide_duplicates_in_run_ws: bool,
+    pub active_mode_label: String,
 }
 
 impl RunBar {
@@ -356,6 +357,7 @@ impl RunBar {
         let tokens = ThemeTokens::for_theme(theme);
 
         let is_running = matches!(state, SafetyState::Running { .. });
+        let is_cutting = matches!(state, SafetyState::Running { armed: true });
         let is_paused = matches!(state, SafetyState::Paused { .. });
         let has_bp = matches!(
             state,
@@ -368,10 +370,20 @@ impl RunBar {
         let is_offline = matches!(state, SafetyState::Offline { .. });
         let is_armed = state.is_armed();
 
+        // Publish live safety state so sibling workspaces (e.g. Machine profile switcher)
+        // can reflect Armed/Running/Paused locks without changing public signatures.
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(egui::Id::unique("rslaser_live_safety_state"), state.clone());
+        });
+
+        let non_run_enabled = !is_offline && !is_fault && !is_cutting && !is_paused;
+        let start_enabled = !is_offline && !is_fault && !is_cutting;
         self.enabled_actions.clear();
-        if !is_offline && !is_fault && !is_running {
+        if non_run_enabled {
             self.enabled_actions.push(RunBarAction::Frame);
             self.enabled_actions.push(RunBarAction::DryRun);
+        }
+        if start_enabled {
             self.enabled_actions.push(RunBarAction::Start);
         }
         if is_running {
@@ -392,6 +404,28 @@ impl RunBar {
         }
         self.enabled_actions.push(RunBarAction::Stop);
 
+        let start_disabled_reason = if is_offline {
+            "Connect controller first"
+        } else if is_fault {
+            "Reset active fault first"
+        } else {
+            "Job is already running"
+        };
+        let non_run_disabled_reason = if is_offline {
+            "Connect controller first"
+        } else if is_fault {
+            "Reset active fault first"
+        } else if is_paused {
+            "Paused — click Resume or Stop first"
+        } else {
+            "Stop active job first"
+        };
+        let offline_or_fault_reason = if is_offline {
+            "Connect controller first"
+        } else {
+            "Reset active fault first"
+        };
+
         let mut clicked = None;
         let btn_h = RUN_BAR_HEIGHT_PX; // >= 56.0 px touch target on every RunBar button
 
@@ -408,18 +442,21 @@ impl RunBar {
                     let banner = StateBanner::from_safety_state(state);
                     let (bg, fg, _) = banner.palette_for_theme(theme);
                     let st_icon = icons::state_icon_name(banner.icon_key()).unwrap_or("circle-dot");
-                    icons::state_chip(
-                        ui,
-                        st_icon,
-                        &state.as_str().to_ascii_uppercase(),
-                        bg,
-                        fg,
-                        16.0,
-                    );
+                    let chip_text =
+                        if (is_running || is_paused) && !self.active_mode_label.is_empty() {
+                            self.active_mode_label.as_str().to_string()
+                        } else {
+                            state.as_str().to_ascii_uppercase()
+                        };
+                    icons::state_chip(ui, st_icon, &chip_text, bg, fg, 16.0);
 
                     if !in_run_workspace {
-                        let start_enabled = !is_offline && !is_fault;
                         let start_label = if is_paused { "Resume" } else { "Start" };
+                        let start_hover = if is_paused {
+                            "Resume paused job (F5)"
+                        } else {
+                            "Start job (F5)"
+                        };
                         let start_resp = ui
                             .add_enabled_ui(start_enabled, |ui| {
                                 icons::icon_text_button(
@@ -435,7 +472,8 @@ impl RunBar {
                                 )
                             })
                             .inner
-                            .on_hover_text("Start job (F5)");
+                            .on_hover_text(start_hover)
+                            .on_disabled_hover_text(start_disabled_reason);
                         if start_resp.clicked() {
                             clicked = Some(if has_bp {
                                 RunBarAction::ResumeBreakpoint
@@ -459,7 +497,10 @@ impl RunBar {
                                 )
                             })
                             .inner
-                            .on_hover_text("One-way Hold (Space)");
+                            .on_hover_text("One-way Hold (Space)")
+                            .on_disabled_hover_text(
+                                "Only available while a job or dry run is running",
+                            );
                         if hold_resp.clicked() {
                             clicked = Some(RunBarAction::Hold);
                         }
@@ -487,7 +528,6 @@ impl RunBar {
                     }
 
                     if !in_run_workspace {
-                        let non_run_enabled = !is_offline && !is_fault && !is_running;
                         let frame_resp = ui
                             .add_enabled_ui(non_run_enabled, |ui| {
                                 icons::icon_text_button(
@@ -503,7 +543,8 @@ impl RunBar {
                                 )
                             })
                             .inner
-                            .on_hover_text("Trace bounding box (F6)");
+                            .on_hover_text("Trace bounding box (F6)")
+                            .on_disabled_hover_text(non_run_disabled_reason);
                         if frame_resp.clicked() {
                             clicked = Some(RunBarAction::Frame);
                         }
@@ -524,7 +565,8 @@ impl RunBar {
                                 )
                             })
                             .inner
-                            .on_hover_text("Run job with laser locked off (Shift+F6)");
+                            .on_hover_text("Run job with laser locked off (Shift+F6)")
+                            .on_disabled_hover_text(non_run_disabled_reason);
                         if dry_resp.clicked() {
                             clicked = Some(RunBarAction::DryRun);
                         }
@@ -560,7 +602,13 @@ impl RunBar {
                                     )
                                 }
                             })
-                            .inner;
+                            .inner
+                            .on_hover_text(if is_armed {
+                                "Disarm laser output"
+                            } else {
+                                "Arm laser for live emission"
+                            })
+                            .on_disabled_hover_text(offline_or_fault_reason);
                         if arm_resp.clicked() {
                             clicked = Some(if is_armed {
                                 RunBarAction::Disarm
@@ -939,11 +987,32 @@ impl JogPad {
             ui.horizontal_wrapped(|ui| {
                 ui.checkbox(&mut self.fast_mode, "Fast");
                 ui.label("Speed:");
-                ui.add(
-                    egui::DragValue::new(&mut self.speed_mm_s)
-                        .range(1.0..=500.0)
-                        .suffix(" mm/s"),
+                let spd_unit = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<String>(egui::Id::unique("rslaser_live_speed_unit")))
+                    .unwrap_or_else(|| {
+                        if self.imperial {
+                            "in/min".to_string()
+                        } else {
+                            "mm/s".to_string()
+                        }
+                    });
+                let (spd_mul, spd_suffix) = if spd_unit.eq_ignore_ascii_case("mm/min") {
+                    (60.0_f64, " mm/min")
+                } else if spd_unit.eq_ignore_ascii_case("in/min") {
+                    (60.0 / 25.4, " in/min")
+                } else {
+                    (1.0_f64, " mm/s")
+                };
+                let mut disp_spd = self.speed_mm_s * spd_mul;
+                let resp = ui.add(
+                    egui::DragValue::new(&mut disp_spd)
+                        .range((1.0 * spd_mul)..=(500.0 * spd_mul))
+                        .suffix(spd_suffix),
                 );
+                if resp.changed() {
+                    self.speed_mm_s = (disp_spd / spd_mul).clamp(1.0, 500.0);
+                }
             });
         });
 
@@ -1091,13 +1160,16 @@ impl HoldToFireButton {
             ui.visuals().text_color()
         };
 
-        let resp = ui.add_enabled(
-            self.armed,
-            egui::Button::new(RichText::new(label).strong().color(fg))
-                .fill(fill)
-                .min_size(vec2(180.0, 48.0))
-                .sense(Sense::click_and_drag()),
-        );
+        let resp = ui
+            .add_enabled(
+                self.armed,
+                egui::Button::new(RichText::new(label).strong().color(fg))
+                    .fill(fill)
+                    .min_size(vec2(180.0, 48.0))
+                    .sense(Sense::click_and_drag()),
+            )
+            .on_hover_text("Hold continuously for 0.5 s while armed to emit a manual pulse")
+            .on_disabled_hover_text("Arm laser first before firing a manual pulse");
         resp.widget_info(|| {
             WidgetInfo::labeled(Role::Button, self.armed, "Hold to fire manual laser")
         });
@@ -1147,10 +1219,12 @@ pub struct SafetyChromeState {
 }
 
 impl SafetyChromeState {
-    /// Returns `true` when a job, active jog, or manual laser pulse is in progress.
+    /// Returns `true` when a job (running or paused), active jog, or manual laser pulse is in progress.
     pub fn is_motion_or_job_active(&self) -> bool {
-        matches!(self.safety_state, SafetyState::Running { .. })
-            || self.jog_pad.active_dir.is_some()
+        matches!(
+            self.safety_state,
+            SafetyState::Running { .. } | SafetyState::Paused { .. }
+        ) || self.jog_pad.active_dir.is_some()
             || self.hold_to_fire.firing
     }
 
@@ -1183,7 +1257,7 @@ impl SafetyChromeState {
         key: Key,
         pressed: bool,
         text_input_focused: bool,
-        _modal_open: bool,
+        modal_open: bool,
         job_or_motion_active: bool,
         shift: bool,
     ) -> Option<SafetyChromeEvent> {
@@ -1227,9 +1301,10 @@ impl SafetyChromeState {
             return None;
         }
 
-        if let Some(evt) =
-            self.motion_keys
-                .handle_key_with_shift(key, pressed, text_input_focused, shift)
+        if (!modal_open || !pressed)
+            && let Some(evt) =
+                self.motion_keys
+                    .handle_key_with_shift(key, pressed, text_input_focused, shift)
         {
             self.last_event = Some(evt.clone());
             return Some(evt);

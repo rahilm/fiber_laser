@@ -121,10 +121,18 @@ pub fn circular_array_parts(
                             )),
                         })
                         .collect();
-                    Contour::new(segs, c.closed)
+                    let mut nc = Contour::new(segs, c.closed);
+                    nc.layer = c.layer;
+                    nc.craft = c.craft.clone();
+                    nc.extra = c.extra.clone();
+                    nc
                 })
                 .collect();
-            out.push(Part::new(p.name.clone(), contours, p.craft.clone()));
+            let mut np = Part::new(p.name.clone(), contours, p.craft.clone());
+            np.layer = p.layer;
+            np.extra = p.extra.clone();
+            np.raster = p.raster.clone();
+            out.push(np);
         }
     }
     out

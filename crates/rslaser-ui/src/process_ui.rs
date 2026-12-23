@@ -7,11 +7,12 @@
 //!   Apply to Layer, JSON & 11-layer XML import/export), `Values / Changes / History` sub-tabs,
 //!   `RecipePickerDialog`, and side-by-side `TechCompareDialog`.
 
+use crate::shell::{ThemeTokens, current_theme_from_ctx};
 use crate::widgets::{
     LeadDiagram, N_LAYERS, TechForm, TechFormEvent, TechParamEntry, ValueSourceTag, layer_color,
     parse_param_str_to_json, show_source_tag_badge,
 };
-use egui::{Color32, CornerRadius, RichText, Role, Sense, WidgetInfo, vec2};
+use egui::{CornerRadius, RichText, Role, Sense, WidgetInfo, vec2};
 use indexmap::{IndexMap, IndexSet};
 use rslaser_cam_nc::cam::collision::{self, LeadCheckParams, LeadIssue};
 use rslaser_cam_nc::cam::tipping::{self, BedModel, TipPiece, TipStrategy};
@@ -290,6 +291,7 @@ impl RecipePickerDialog {
                     let can_apply = self.selected_id.is_some();
                     if ui
                         .add_enabled(can_apply, egui::Button::new("Assign"))
+                        .on_disabled_hover_text("Select a recipe from the list first")
                         .clicked()
                     {
                         if let Some(id) = self.selected_id.clone() {
@@ -467,8 +469,11 @@ impl TechCompareDialog {
                                                     .unwrap_or_else(|| "—".to_string()),
                                             )
                                         };
+                                        let tokens = ThemeTokens::for_theme(
+                                            current_theme_from_ctx(ui.ctx()),
+                                        );
                                         let col = if is_diff {
-                                            Color32::from_rgb(0xFF, 0xB3, 0x00)
+                                            tokens.warning
                                         } else {
                                             ui.visuals().text_color()
                                         };
@@ -1016,6 +1021,40 @@ fn show_process_drawing_tab(
     };
     let units_sig = hash_units(&state.units);
 
+    let tokens = ThemeTokens::for_theme(current_theme_from_ctx(ui.ctx()));
+    let len_is_in = state.units.length.eq_ignore_ascii_case("in");
+    let len_mul = if len_is_in { 1.0 / 25.4 } else { 1.0 };
+    let len_unit = if len_is_in { "in" } else { "mm" };
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            egui::Id::unique("rslaser_live_length_unit"),
+            state.units.length.clone(),
+        );
+    });
+
+    // 0. Empty-document guidance banner with 1-click CTA to Design
+    if doc.parts.is_empty() {
+        egui::Frame::new()
+            .fill(tokens.info_fill)
+            .stroke(egui::Stroke::new(1.0, tokens.info))
+            .corner_radius(CornerRadius::same(4))
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("No parts loaded yet — draw or import CAD geometry before fine-tuning layer parameters.")
+                            .color(tokens.on_info),
+                    );
+                    if ui.button("Go to Design").clicked() {
+                        actions.push(ProcessUiAction::RunStrategyCommand(
+                            "workspace.design".to_string(),
+                        ));
+                    }
+                });
+            });
+        ui.add_space(6.0);
+    }
+
     // 1. Cached Outdated Recipe Warning Banner (0 SQLite queries on unchanged frames)
     if let Some(st) = store {
         let out_key = hash_combine(doc_hash, store_sig, 0, 1);
@@ -1033,8 +1072,8 @@ fn show_process_drawing_tab(
         let outdated = state.cached_outdated.clone();
         if !outdated.is_empty() {
             egui::Frame::new()
-                .fill(Color32::from_rgb(0x4A, 0x34, 0x05))
-                .stroke(egui::Stroke::new(1.0, Color32::from_rgb(0xE6, 0x9F, 0x00)))
+                .fill(tokens.warning_fill)
+                .stroke(egui::Stroke::new(1.0, tokens.warning))
                 .corner_radius(CornerRadius::same(4))
                 .inner_margin(egui::Margin::symmetric(10, 6))
                 .show(ui, |ui| {
@@ -1048,11 +1087,7 @@ fn show_process_drawing_tab(
                                 outdated.len()
                             )
                         };
-                        ui.label(
-                            RichText::new(summary)
-                                .strong()
-                                .color(Color32::from_rgb(0xFF, 0xD5, 0x4F)),
-                        );
+                        ui.label(RichText::new(summary).strong().color(tokens.on_warning));
                         if outdated.len() == 1 {
                             if ui.button("Update").clicked() {
                                 actions.push(ProcessUiAction::UpdateOutdatedLayer(outdated[0].0));
@@ -1175,15 +1210,20 @@ fn show_process_drawing_tab(
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.set_width(left_w);
-                show_layer_inspector_panel(
-                    ui,
-                    *active_layer,
-                    target_part,
-                    target_contour,
-                    state,
-                    tech_form,
-                    actions,
-                );
+                egui::ScrollArea::vertical()
+                    .id_salt("process_left_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        show_layer_inspector_panel(
+                            ui,
+                            *active_layer,
+                            target_part,
+                            target_contour,
+                            state,
+                            tech_form,
+                            actions,
+                        );
+                    });
             });
             ui.separator();
             ui.vertical(|ui| {
@@ -1193,10 +1233,19 @@ fn show_process_drawing_tab(
                     .show(ui, |ui| {
                         ui.heading("Lead-in / Kerf Preview");
                         lead_diagram.show(ui);
-                        ui.add(
-                            egui::Slider::new(&mut lead_diagram.length_mm, 0.5..=10.0)
-                                .text("Lead len (mm)"),
-                        );
+                        let mut disp_lead = lead_diagram.length_mm * len_mul;
+                        if ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut disp_lead,
+                                    (0.5 * len_mul)..=(10.0 * len_mul),
+                                )
+                                .text(format!("Lead len ({len_unit})")),
+                            )
+                            .changed()
+                        {
+                            lead_diagram.length_mm = disp_lead / len_mul;
+                        }
                         ui.add(
                             egui::Slider::new(&mut lead_diagram.angle_deg, 10.0..=90.0)
                                 .text("Lead angle (°)"),
@@ -1359,25 +1408,45 @@ pub fn show_cutting_strategy_panel(
     doc: &Document,
     actions: &mut Vec<ProcessUiAction>,
 ) {
+    let tokens = ThemeTokens::for_theme(current_theme_from_ctx(ui.ctx()));
+    let len_unit = ui
+        .ctx()
+        .data(|d| d.get_temp::<String>(egui::Id::unique("rslaser_live_length_unit")))
+        .unwrap_or_else(|| "mm".to_string());
+    let len_is_in = len_unit.eq_ignore_ascii_case("in");
+    let len_mul = if len_is_in { 1.0 / 25.4 } else { 1.0 };
+    let len_suffix = if len_is_in { " in" } else { " mm" };
     ui.heading("Cutting Strategy");
     egui::Grid::new("cutting_strategy_opts")
         .num_columns(2)
         .spacing(vec2(8.0, 3.0))
         .show(ui, |ui| {
             ui.label("Lead clearance");
-            ui.add(
-                egui::DragValue::new(&mut state.lead_clearance_mm)
-                    .range(0.0..=50.0)
-                    .suffix(" mm"),
-            );
+            let mut disp_lc = state.lead_clearance_mm * len_mul;
+            if ui
+                .add(
+                    egui::DragValue::new(&mut disp_lc)
+                        .range(0.0..=(50.0 * len_mul))
+                        .suffix(len_suffix),
+                )
+                .changed()
+            {
+                state.lead_clearance_mm = disp_lc / len_mul;
+            }
             ui.end_row();
 
             ui.label("Edge clearance");
-            ui.add(
-                egui::DragValue::new(&mut state.edge_clearance_mm)
-                    .range(0.0..=50.0)
-                    .suffix(" mm"),
-            );
+            let mut disp_ec = state.edge_clearance_mm * len_mul;
+            if ui
+                .add(
+                    egui::DragValue::new(&mut disp_ec)
+                        .range(0.0..=(50.0 * len_mul))
+                        .suffix(len_suffix),
+                )
+                .changed()
+            {
+                state.edge_clearance_mm = disp_ec / len_mul;
+            }
             ui.end_row();
 
             ui.label("Lead placement");
@@ -1394,11 +1463,17 @@ pub fn show_cutting_strategy_panel(
             ui.end_row();
 
             ui.label("Slat pitch");
-            ui.add(
-                egui::DragValue::new(&mut state.slat_pitch_mm)
-                    .range(10.0..=300.0)
-                    .suffix(" mm"),
-            );
+            let mut disp_sp = state.slat_pitch_mm * len_mul;
+            if ui
+                .add(
+                    egui::DragValue::new(&mut disp_sp)
+                        .range((10.0 * len_mul)..=(300.0 * len_mul))
+                        .suffix(len_suffix),
+                )
+                .changed()
+            {
+                state.slat_pitch_mm = disp_sp / len_mul;
+            }
             ui.end_row();
 
             ui.label("Tipping strategy");
@@ -1464,14 +1539,14 @@ pub fn show_cutting_strategy_panel(
                     ui.label(
                         RichText::new(format!("• {}", iss.message()))
                             .small()
-                            .color(Color32::from_rgb(0xFF, 0xB3, 0x00)),
+                            .color(tokens.warning),
                     );
                 }
                 for tp in &state.tip_pieces {
                     ui.label(
                         RichText::new(format!("• {}", tp.message()))
                             .small()
-                            .color(Color32::from_rgb(0xEF, 0x53, 0x50)),
+                            .color(tokens.danger),
                     );
                 }
             });
@@ -1577,6 +1652,7 @@ fn show_process_library_tab(
         let has_sel = state.selected_library_id.is_some();
         if ui
             .add_enabled(has_sel, egui::Button::new("Duplicate"))
+            .on_disabled_hover_text("Select a recipe first")
             .clicked()
             && let Some(id) = state.selected_library_id.clone()
             && let Ok(Some(mut orig)) = store.get(&id)
@@ -1596,7 +1672,10 @@ fn show_process_library_tab(
             }
         }
 
-        if ui.add_enabled(has_sel, egui::Button::new("Save")).clicked()
+        if ui
+            .add_enabled(has_sel, egui::Button::new("Save"))
+            .on_disabled_hover_text("Select a recipe first")
+            .clicked()
             && let Some(id) = state.selected_library_id.clone()
             && let Ok(Some(mut tech)) = store.get(&id)
         {
@@ -1623,6 +1702,7 @@ fn show_process_library_tab(
 
         if ui
             .add_enabled(has_sel, egui::Button::new("Rename"))
+            .on_disabled_hover_text("Select a recipe first")
             .clicked()
             && let Some(id) = state.selected_library_id.clone()
         {
@@ -1647,6 +1727,7 @@ fn show_process_library_tab(
 
         if ui
             .add_enabled(has_sel, egui::Button::new("Delete"))
+            .on_disabled_hover_text("Select a recipe first")
             .clicked()
             && let Some(id) = state.selected_library_id.clone()
         {
@@ -1666,6 +1747,7 @@ fn show_process_library_tab(
         let can_restore = !deleted_recipes.is_empty();
         if ui
             .add_enabled(can_restore, egui::Button::new("Restore Deleted"))
+            .on_disabled_hover_text("No deleted recipes to restore")
             .clicked()
         {
             let target_id = state
@@ -1698,6 +1780,7 @@ fn show_process_library_tab(
                 has_sel,
                 egui::Button::new(format!("Apply to L{active_layer}")),
             )
+            .on_disabled_hover_text("Select a recipe first")
             .clicked()
             && let Some(id) = state.selected_library_id.clone()
         {
@@ -1851,11 +1934,12 @@ fn show_process_library_tab(
                         tech.key.material, tech.key.thickness_mm, tech.key.gas, tech.version
                     ));
                     if tech.is_example {
+                        let tokens = ThemeTokens::for_theme(current_theme_from_ctx(ui.ctx()));
                         ui.label(
                             RichText::new("EXAMPLE")
                                 .small()
                                 .strong()
-                                .color(Color32::from_rgb(0xFF, 0xB3, 0x00)),
+                                .color(tokens.warning),
                         )
                         .on_hover_text(EXAMPLE_NOTE);
                     }
@@ -2048,6 +2132,7 @@ fn show_diff_section(ui: &mut egui::Ui, title: &str, diff: Option<&TechnologyDif
             ui.strong("Current");
             ui.end_row();
             for item in &d.changed {
+                let tokens = ThemeTokens::for_theme(current_theme_from_ctx(ui.ctx()));
                 ui.label(RichText::new(&item.key).monospace().small());
                 ui.label(
                     RichText::new(fmt_json_compact(&item.baseline))
@@ -2058,7 +2143,7 @@ fn show_diff_section(ui: &mut egui::Ui, title: &str, diff: Option<&TechnologyDif
                     RichText::new(fmt_json_compact(&item.current))
                         .monospace()
                         .small()
-                        .color(Color32::from_rgb(0xFF, 0xB3, 0x00)),
+                        .color(tokens.warning),
                 );
                 ui.end_row();
             }

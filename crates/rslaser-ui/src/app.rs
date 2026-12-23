@@ -35,7 +35,7 @@ use crate::safety_chrome::{
     JogDirection, RunBar, RunBarAction, SafetyChromeEvent, SafetyChromeState, StateBanner,
     StateBannerAction,
 };
-use crate::shell::{AppTheme, ShellState, TopBarAction, apply_theme};
+use crate::shell::{AppTheme, ShellState, ThemeTokens, TopBarAction, apply_theme};
 use crate::widgets::{
     CurvePlot, DayChart, InheritedField, LeadDiagram, OutlineNode, OutlineView, PartList,
     PartListExtras, PartRow, RunCanvas, RunCanvasSceneData, SheetView, TechForm,
@@ -50,7 +50,7 @@ use rslaser_cam_nc::cam::collision::{LeadCheckParams, check_collisions, fix as f
 use rslaser_cam_nc::cam::commonedge::CommonEdgeParams;
 use rslaser_cam_nc::cam::corners::{auto_cool_points, fillet, unload_loop};
 use rslaser_cam_nc::cam::leadplace::place_leads;
-use rslaser_cam_nc::cam::microjoint::{auto_joints, split_by_joints};
+use rslaser_cam_nc::cam::microjoint::{auto_joints, joint_intervals, split_by_joints};
 use rslaser_cam_nc::cam::tipping::{SlatBed, TipStrategy, check_tipping_risks, fix_tipping_risks};
 use rslaser_canvas::{
     CadCanvasState, CanvasContour, CanvasEdit, CanvasMode, CanvasPart, CanvasScene, CanvasSegment,
@@ -78,7 +78,9 @@ use rslaser_i18n::{Translator, is_rtl_language};
 use rslaser_io::dxf_import::{DxfImportOptions, import_dxf};
 use rslaser_io::gcode::{export_gcode, import_gcode};
 use rslaser_io::svg_import::{SvgImportOptions, import_svg};
-use rslaser_machine::{DemoController, MachineApi, MachineEvent, SafetyState, SubscriptionId};
+use rslaser_machine::{
+    DemoController, FaultRecord, MachineApi, MachineEvent, SafetyState, SubscriptionId,
+};
 use rslaser_model::{
     Arc as ModelArc, Contour, CoolPoint, Craft, Document, LayerParams, LeadParams, Line,
     MicroJoint, Part, Point, Segment,
@@ -103,6 +105,7 @@ use rslaser_services::plugin_manager::{
 use rslaser_services::practice::practice_document;
 use rslaser_services::queue::{JobQueue, QueueEntry};
 use rslaser_services::repair::{RepairOptions, repair};
+use rslaser_services::resume_point::{ResumePointStore, SavedResumePoint};
 use rslaser_services::technology::{TechnologyKey, TechnologyStore};
 use rslaser_services::undo::{ReplaceDocument, UndoCommand, UndoStack};
 use rslaser_services::usermodes::{UserMode, UserModeService};
@@ -694,6 +697,14 @@ fn export_document_dxf(doc: &Document) -> String {
     out
 }
 
+/// Severity tone for the dismissible top-of-workspace toast notification banner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastTone {
+    Info,
+    Warning,
+    Error,
+}
+
 /// Pure-Rust `rslaser` operator GUI application state.
 pub struct RslaserApp {
     pub config: AppConfig,
@@ -792,6 +803,10 @@ pub struct RslaserApp {
     practice_cut_completed: bool,
     edge_seek_angle_deg: f64,
     manual_sort_snapshot: Option<Vec<Part>>,
+    toast: Option<(ToastTone, String, u64)>,
+    resume_points: ResumePointStore,
+    plugin_repaint_wired: bool,
+    last_ctrl_safety: SafetyState,
 }
 
 impl RslaserApp {
@@ -955,6 +970,21 @@ impl RslaserApp {
 
         let mut dialogs = DialogState::default();
         dialogs.settings.load_from(&app_settings);
+        dialogs.api_settings.enabled = app_settings.api.enabled;
+        dialogs.api_settings.bind_host = app_settings.api.bind_host.clone();
+        dialogs.api_settings.port = app_settings.api.port;
+        dialogs.notify_settings.webhook_url = app_settings.notify.webhook_url.clone();
+        dialogs.notify_settings.smtp_host = app_settings.notify.smtp_host.clone();
+        dialogs.notify_settings.smtp_port = app_settings.notify.smtp_port;
+        dialogs.notify_settings.smtp_from = app_settings.notify.smtp_from.clone();
+        dialogs.notify_settings.smtp_to = app_settings.notify.smtp_to.clone();
+        dialogs.notify_settings.on_sheet_done = app_settings.notify.on_job_done;
+        dialogs.notify_settings.on_alarm = app_settings.notify.on_fault;
+        let resume_points = config
+            .data_dir
+            .as_deref()
+            .map(ResumePointStore::open)
+            .unwrap_or_else(ResumePointStore::new);
 
         let canvas_theme = theme_to_canvas_mode(effective_theme);
         let mut canvas = CadCanvasState::new(canvas_theme);
@@ -1044,6 +1074,8 @@ impl RslaserApp {
             Document::default()
         };
 
+        let last_ctrl_safety = machine_controller.safety().state;
+        let api_enabled = app_settings.api.enabled;
         let mut app = Self {
             config,
             shell,
@@ -1076,7 +1108,7 @@ impl RslaserApp {
             last_jog_dir: None,
             last_process_layer: -1,
             last_tech_sig: 0,
-            api_enabled: false,
+            api_enabled,
             document: initial_doc,
             user_modes,
             pin_modal_target: None,
@@ -1142,6 +1174,10 @@ impl RslaserApp {
             practice_cut_completed: false,
             edge_seek_angle_deg: 0.0,
             manual_sort_snapshot: None,
+            toast: None,
+            resume_points,
+            plugin_repaint_wired: false,
+            last_ctrl_safety,
         };
 
         // Ensure SheetView starts at 0.0 utilisation with zero fake boxes.
@@ -1222,7 +1258,7 @@ impl RslaserApp {
             set.insert("show.bbox".to_string());
         }
         if opts.unclosed_red {
-            set.insert("show.unclosed".to_string());
+            set.insert("show.unclosed_red".to_string());
         }
         if self.shell.ribbon.visible {
             set.insert("shell.classic_ribbon".to_string());
@@ -1238,7 +1274,7 @@ impl RslaserApp {
                 set.insert("shell.theme_dark".to_string());
             }
             AppTheme::HighContrast => {
-                set.insert("shell.theme_hc".to_string());
+                set.insert("shell.theme_high_contrast".to_string());
             }
             AppTheme::System => {}
         }
@@ -1266,8 +1302,8 @@ impl RslaserApp {
             CanvasTool::Place { .. } => "draw.text",
             CanvasTool::Measure { .. } => "tool.measure",
             CanvasTool::EditPick { kind, .. } => match kind {
-                EditPickKind::Trim => "geom.trim",
-                EditPickKind::Extend => "geom.extend",
+                EditPickKind::Trim => "draw.trim",
+                EditPickKind::Extend => "draw.extend",
                 EditPickKind::Split => "geom.split",
             },
             CanvasTool::CraftPick { kind, .. } => match kind {
@@ -1275,8 +1311,8 @@ impl RslaserApp {
                 CraftPickKind::LeadManual => "craft.lead_manual",
                 CraftPickKind::Bridge => "tool.bridge",
                 CraftPickKind::MicroJointManual => "craft.mj_manual",
-                CraftPickKind::CoolPoint => "craft.cool_manual",
-                CraftPickKind::Segment => "craft.segment",
+                CraftPickKind::CoolPoint => "craft.cool_point",
+                CraftPickKind::Segment => "opt.segment",
                 CraftPickKind::HomeRef => "craft.home_ref",
             },
             CanvasTool::ManualSort { .. } => "sort.manual",
@@ -1680,6 +1716,68 @@ impl RslaserApp {
         }
     }
 
+    fn show_toast(&mut self, tone: ToastTone, msg: impl Into<String>) {
+        self.toast = Some((tone, msg.into(), self.now_ms));
+    }
+
+    fn drain_stale_machine_events(&mut self) {
+        while self.machine_event_rx.try_recv().is_ok() {}
+    }
+
+    fn preflight_refusal_message(&self, prefix: &str) -> Option<String> {
+        let rep = self.machine_controller.last_preflight()?;
+        let errs = rep.errors();
+        if !errs.is_empty() {
+            let joined = errs
+                .iter()
+                .map(|i| i.message.as_str())
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Some(format!("{prefix}: {joined}"));
+        }
+        let warns = rep.warnings();
+        if !warns.is_empty() {
+            let joined = warns
+                .iter()
+                .map(|i| i.message.as_str())
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Some(format!("{prefix}: {joined}"));
+        }
+        None
+    }
+
+    fn persist_stopped_resume_point(&mut self, emits: bool) {
+        let job_name = self
+            .current_file
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .map(str::to_string)
+            .or_else(|| {
+                self.document
+                    .parts
+                    .first()
+                    .map(|p| p.name.clone())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| "Untitled".to_string());
+        let job_path = self
+            .current_file
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        self.resume_points.save(SavedResumePoint {
+            job_name,
+            job_path,
+            wire_index: self.machine_controller.state().current_contour.max(0) as usize,
+            x_mm: self.head_xyz_mm[0],
+            y_mm: self.head_xyz_mm[1],
+            saved_at_s: now_unix_s(),
+            emits,
+        });
+    }
+
     fn drain_machine_events(&mut self, m_state: &rslaser_machine::MachineState) {
         let mut drained = Vec::new();
         while let Ok(ev) = self.machine_event_rx.try_recv() {
@@ -1700,13 +1798,35 @@ impl RslaserApp {
                 }
                 MachineEvent::AlarmRaised { alarms, .. } => {
                     if let Some(first) = alarms.first() {
-                        self.push_log(format!("Alarm raised: {first}"));
+                        let msg = format!("Alarm raised: {first}");
+                        self.push_log(msg.clone());
+                        if matches!(
+                            self.machine_controller.safety().state,
+                            SafetyState::Fault(_)
+                        ) {
+                            self.safety.safety_state = SafetyState::Fault(FaultRecord::new(first));
+                            self.safety.hold_to_fire.armed = false;
+                            self.run_canvas.laser_firing = false;
+                            self.run_cockpit.laser_firing = false;
+                            self.show_toast(ToastTone::Error, msg);
+                        }
                     }
                 }
                 MachineEvent::LinkLost { reason, .. } => {
-                    self.safety.safety_state = SafetyState::Offline {
-                        latched_fault: None,
+                    let latched_fault = match &self.safety.safety_state {
+                        SafetyState::Fault(f) => Some(f.clone()),
+                        SafetyState::Offline { latched_fault } => latched_fault.clone(),
+                        _ => self
+                            .machine_controller
+                            .safety()
+                            .state
+                            .fault_record()
+                            .cloned(),
                     };
+                    self.safety.safety_state = SafetyState::Offline { latched_fault };
+                    self.safety.hold_to_fire.armed = false;
+                    self.run_canvas.laser_firing = false;
+                    self.run_cockpit.laser_firing = false;
                     self.push_log(format!("Link lost: {reason}"));
                 }
                 MachineEvent::HomingDone { ok } => {
@@ -2092,6 +2212,21 @@ impl RslaserApp {
                         "Imported {n} parameter(s) from {}.",
                         xml_path.display()
                     ));
+                }
+            }
+            "nest.export_all" => {
+                if let Some(dir) = self.pop_file_dialog_path() {
+                    match self.export_all_nest_sheets(&dir) {
+                        Ok(n) => self.push_log(format!(
+                            "Exported {n} nested sheet(s) to {}.",
+                            dir.display()
+                        )),
+                        Err(e) => {
+                            let msg = format!("Export all sheets failed: {e}");
+                            self.show_toast(ToastTone::Error, msg.clone());
+                            self.push_log(msg);
+                        }
+                    }
                 }
             }
             "file.open_direct" => {
@@ -3317,7 +3452,15 @@ impl RslaserApp {
                         .filter(|p| p.selected)
                         .map(|p| p.uid)
                         .collect();
-                    if ids.is_empty() { None } else { Some(ids) }
+                    if ids.is_empty() {
+                        let msg =
+                            "No parts selected in Design — select parts first or uncheck 'Only selected'."
+                                .to_string();
+                        self.show_toast(ToastTone::Warning, msg.clone());
+                        self.push_log(msg);
+                        return;
+                    }
+                    Some(ids)
                 } else {
                     None
                 };
@@ -3448,6 +3591,8 @@ impl RslaserApp {
             }
             NestOrdersReportAction::RemoveNestPart { part_id } => {
                 self.nest_job.parts.retain(|p| p.id != part_id);
+                self.nest_ctrl
+                    .sync_sheet_view(&self.nest_job, &mut self.sheet_view);
             }
             NestOrdersReportAction::ClearNestParts => {
                 self.nest_job.parts.clear();
@@ -3913,13 +4058,30 @@ impl RslaserApp {
     fn trigger_emergency_halt(&mut self, source: &str) {
         self.close_modal();
         self.shell.palette.open = false;
-        self.safety.safety_state = SafetyState::Disarmed;
+        let was_emitting = matches!(
+            self.safety.safety_state,
+            SafetyState::Running { armed: true } | SafetyState::Paused { armed: true, .. }
+        );
+        let was_active = self.is_job_or_motion_active();
+        if !matches!(
+            self.safety.safety_state,
+            SafetyState::Fault(_) | SafetyState::Offline { .. }
+        ) {
+            self.safety.safety_state = SafetyState::Disarmed;
+        }
         self.safety.hold_to_fire.armed = false;
         self.run_canvas.laser_firing = false;
         self.run_cockpit.laser_firing = false;
         self.last_jog_dir = None;
         self.machine_controller.jog_stop(None);
         self.machine_controller.safe_halt(source);
+        self.drain_stale_machine_events();
+        if was_active {
+            self.persist_stopped_resume_point(was_emitting);
+        }
+        self.progress = 0.0;
+        self.run_cockpit.job_progress = 0.0;
+        self.run_bar.progress = 0.0;
         let status =
             build_pendant_machine_status(&self.safety.safety_state, &self.machine_controller);
         self.plugin_manager.push_machine_status(status.clone());
@@ -4012,7 +4174,21 @@ impl RslaserApp {
         self.dialogs.practice.open = matches!(modal, ActiveModal::Practice);
         self.dialogs.safety_io.open = matches!(modal, ActiveModal::SafetyIo);
         self.dialogs.api_settings.open = matches!(modal, ActiveModal::ApiSettings);
+        if self.dialogs.api_settings.open {
+            self.dialogs.api_settings.enabled = self.app_settings.api.enabled;
+            self.dialogs.api_settings.bind_host = self.app_settings.api.bind_host.clone();
+            self.dialogs.api_settings.port = self.app_settings.api.port;
+        }
         self.dialogs.notify_settings.open = matches!(modal, ActiveModal::NotifySettings);
+        if self.dialogs.notify_settings.open {
+            self.dialogs.notify_settings.webhook_url = self.app_settings.notify.webhook_url.clone();
+            self.dialogs.notify_settings.smtp_host = self.app_settings.notify.smtp_host.clone();
+            self.dialogs.notify_settings.smtp_port = self.app_settings.notify.smtp_port;
+            self.dialogs.notify_settings.smtp_from = self.app_settings.notify.smtp_from.clone();
+            self.dialogs.notify_settings.smtp_to = self.app_settings.notify.smtp_to.clone();
+            self.dialogs.notify_settings.on_sheet_done = self.app_settings.notify.on_job_done;
+            self.dialogs.notify_settings.on_alarm = self.app_settings.notify.on_fault;
+        }
         self.dialogs.diag_bundle.open = matches!(modal, ActiveModal::DiagBundle);
         self.dialogs.settings_import.open = matches!(modal, ActiveModal::SettingsImport);
         self.process_state.compare_dialog.open = matches!(modal, ActiveModal::TechCompare);
@@ -4077,12 +4253,35 @@ impl RslaserApp {
                 self.shell.palette.open = false;
                 return None;
             }
+            if self.pin_modal_target.is_some() {
+                self.pin_modal_target = None;
+                self.pin_input.clear();
+                self.pin_error = None;
+                return None;
+            }
+            if self.file_dialogs.is_modal_open() {
+                self.file_dialogs.modal.open = false;
+                self.file_dialogs.pending_tag = None;
+                return None;
+            }
+            if self.machine_tabs.params.show_diff_modal {
+                self.machine_tabs.params.show_diff_modal = false;
+                return None;
+            }
+            if self.process_state.recipe_picker.open {
+                self.process_state.recipe_picker.open = false;
+                return None;
+            }
             if self.dialogs.active_modal != ActiveModal::None {
                 self.close_modal();
                 return None;
             }
             if self.cad_dialogs.open_kind != CadPopoverKind::None {
                 self.cad_dialogs.open_kind = CadPopoverKind::None;
+                return None;
+            }
+            if self.canvas.show_shortcut_help {
+                self.canvas.show_shortcut_help = false;
                 return None;
             }
             if self.canvas.tools.active.is_some() {
@@ -4324,11 +4523,63 @@ impl RslaserApp {
                 part_index,
                 contour_index,
             } => {
-                self.push_log(format!(
-                    "Recut queued for part #{}, contour #{} (disarmed).",
-                    part_index + 1,
-                    contour_index + 1
-                ));
+                if matches!(
+                    self.safety.safety_state,
+                    SafetyState::Offline { .. } | SafetyState::Fault(_)
+                ) {
+                    let msg = "Cannot recut contour while offline or faulted.".to_string();
+                    self.show_toast(ToastTone::Error, msg.clone());
+                    self.push_log(msg);
+                } else {
+                    if self.machine_controller.job_active()
+                        && !matches!(
+                            self.safety.safety_state,
+                            SafetyState::Running { armed: true }
+                        )
+                    {
+                        self.machine_controller.stop(false);
+                        self.drain_stale_machine_events();
+                    }
+                    if self.machine_controller.recut_single_contour(
+                        &self.document,
+                        part_index,
+                        contour_index,
+                    ) || self.machine_controller.job_active()
+                    {
+                        let ctrl_state = self.machine_controller.safety().state;
+                        let armed = matches!(ctrl_state, SafetyState::Running { armed: true })
+                            && !self.laser_off;
+                        self.safety.safety_state =
+                            if matches!(ctrl_state, SafetyState::Running { .. }) {
+                                ctrl_state
+                            } else {
+                                SafetyState::Running { armed }
+                            };
+                        self.active_job_mode = if armed { "process" } else { "dry" }.to_string();
+                        self.active_job_is_cut = armed;
+                        self.progress = 0.0;
+                        self.run_cockpit.job_progress = 0.0;
+                        self.run_bar.progress = 0.0;
+                        self.push_log(format!(
+                            "Recut started for part #{}, contour #{} ({}).",
+                            part_index + 1,
+                            contour_index + 1,
+                            if armed { "armed" } else { "dry run" }
+                        ));
+                    } else {
+                        let msg = self
+                            .preflight_refusal_message("Recut refused")
+                            .unwrap_or_else(|| {
+                                format!(
+                                    "Could not recut part #{}, contour #{}.",
+                                    part_index + 1,
+                                    contour_index + 1
+                                )
+                            });
+                        self.show_toast(ToastTone::Warning, msg.clone());
+                        self.push_log(msg);
+                    }
+                }
             }
             RunMachineAction::ResumeHere {
                 part_index,
@@ -4336,13 +4587,49 @@ impl RslaserApp {
                 mode,
             } => {
                 let mode_str = mode.as_str();
-                self.machine_controller
-                    .resume(mode_str, Some(&self.document));
-                self.push_log(format!(
-                    "Resume ({mode_str}) at part #{}, contour #{}.",
-                    part_index + 1,
-                    contour_index + 1
-                ));
+                if matches!(
+                    self.safety.safety_state,
+                    SafetyState::Offline { .. } | SafetyState::Fault(_)
+                ) {
+                    let msg = "Cannot resume while offline or faulted.".to_string();
+                    self.show_toast(ToastTone::Error, msg.clone());
+                    self.push_log(msg);
+                } else if self.machine_controller.resume_at_contour(
+                    mode_str,
+                    &self.document,
+                    part_index,
+                    contour_index,
+                ) || self.machine_controller.job_active()
+                {
+                    let ctrl_state = self.machine_controller.safety().state;
+                    let armed = matches!(ctrl_state, SafetyState::Running { armed: true })
+                        && !self.laser_off;
+                    self.safety.safety_state = if matches!(ctrl_state, SafetyState::Running { .. })
+                    {
+                        ctrl_state
+                    } else {
+                        SafetyState::Running { armed }
+                    };
+                    self.active_job_mode = if armed { "process" } else { "dry" }.to_string();
+                    self.active_job_is_cut = armed;
+                    self.push_log(format!(
+                        "Resume ({mode_str}) at part #{}, contour #{}.",
+                        part_index + 1,
+                        contour_index + 1
+                    ));
+                } else {
+                    let msg = self
+                        .preflight_refusal_message("Resume refused")
+                        .unwrap_or_else(|| {
+                            format!(
+                                "Could not resume ({mode_str}) at part #{}, contour #{}.",
+                                part_index + 1,
+                                contour_index + 1
+                            )
+                        });
+                    self.show_toast(ToastTone::Warning, msg.clone());
+                    self.push_log(msg);
+                }
             }
             RunMachineAction::QueueMoveUp(id) => {
                 let _ = self.job_queue.move_up(&id);
@@ -4455,23 +4742,30 @@ impl RslaserApp {
     /// via real state transitions, document/CAM mutations, service calls, or dialog opens.
     /// There is NO generic `"Executed command: ..."` no-op stub.
     pub fn dispatch_command(&mut self, id: &str) -> bool {
+        // Resolve legacy command aliases while preserving explicit disarm, resume, and machine.arm semantics.
+        let resolved = match id {
+            "machine.disarm" | "run.disarm" => "run.disarm",
+            "machine.resume" | "run.resume" => "run.resume",
+            "machine.arm" => "machine.arm",
+            other => commands_catalog::resolve_command_alias(other),
+        };
         // Explicit first-class helper commands used by workspace buttons & tests.
-        let (is_helper, required_mode) = match id {
+        let (is_helper, required_mode) = match resolved {
             "nest.send_queue" => (true, UserMode::Engineer),
             "tech.export_json" | "tech.import_json" | "tech.export_xml" | "tech.import_xml" => {
                 (true, UserMode::Engineer)
             }
-            "machine.stop" | "safety.estop" | "safety.halt" | "machine.hold" | "machine.pause"
-            | "machine.arm" | "machine.disarm" | "machine.start" | "machine.resume"
-            | "machine.dry_run" | "machine.frame" => (true, UserMode::Operator),
-            "machine.home_all" => (true, UserMode::Operator),
+            "run.resume" | "run.disarm" | "machine.stop" | "safety.estop" | "safety.halt"
+            | "machine.hold" | "machine.pause" | "machine.arm" | "machine.disarm"
+            | "machine.start" | "machine.resume" | "machine.dry_run" | "machine.frame"
+            | "machine.home_all" => (true, UserMode::Operator),
             "bitmap.engrave" => (true, UserMode::Engineer),
             _ => (false, UserMode::Operator),
         };
 
         let min_mode = if is_helper {
             required_mode
-        } else if let Some(cmd) = commands_catalog::find_command(id) {
+        } else if let Some(cmd) = commands_catalog::find_command(resolved) {
             cmd.min_mode
         } else {
             self.push_log(format!("Unknown command: {id}"));
@@ -4479,23 +4773,44 @@ impl RslaserApp {
         };
 
         if !self.shell.user_mode.allows(min_mode) {
-            self.push_log(format!(
+            let msg = format!(
                 "Command '{id}' blocked: requires {} mode",
                 min_mode.as_str()
-            ));
+            );
+            self.show_toast(ToastTone::Warning, msg.clone());
+            self.push_log(msg);
             return false;
         }
         self.last_command_id = Some(id.to_string());
 
-        match id {
+        match resolved {
             // --- Run / Safety / Machine execution (canonical run.* + legacy aliases) ---
             "run.stop" | "machine.stop" | "safety.estop" | "safety.halt" => {
+                let was_emitting = matches!(
+                    self.safety.safety_state,
+                    SafetyState::Running { armed: true } | SafetyState::Paused { armed: true, .. }
+                );
+                let was_active = self.is_job_or_motion_active();
                 self.safety.halt_count += 1;
-                self.safety.safety_state = SafetyState::Disarmed;
+                if !matches!(
+                    self.safety.safety_state,
+                    SafetyState::Fault(_) | SafetyState::Offline { .. }
+                ) {
+                    self.safety.safety_state = SafetyState::Disarmed;
+                }
                 self.safety.hold_to_fire.armed = false;
                 self.run_canvas.laser_firing = false;
                 self.run_cockpit.laser_firing = false;
+                self.last_jog_dir = None;
+                self.machine_controller.jog_stop(None);
                 self.machine_controller.stop(false);
+                self.drain_stale_machine_events();
+                if was_active {
+                    self.persist_stopped_resume_point(was_emitting);
+                }
+                self.progress = 0.0;
+                self.run_cockpit.job_progress = 0.0;
+                self.run_bar.progress = 0.0;
                 self.push_log("Job STOPPED; laser disarmed.");
             }
             "run.hold" | "machine.hold" | "machine.pause" => {
@@ -4513,10 +4828,11 @@ impl RslaserApp {
                 self.push_log(format!("HOLD engaged ({evt:?})."));
             }
             "run.arm" | "machine.arm" => {
-                if self.safety.safety_state.is_armed() && id == "run.arm" {
+                if self.safety.safety_state.is_armed() && resolved == "run.arm" {
                     self.safety.safety_state = SafetyState::Disarmed;
                     self.safety.hold_to_fire.armed = false;
                     self.run_canvas.laser_firing = false;
+                    self.run_cockpit.laser_firing = false;
                     self.machine_controller.disarm("Operator toggle");
                     self.push_log("Laser DISARMED.");
                 } else if !self.laser_off
@@ -4525,47 +4841,237 @@ impl RslaserApp {
                         SafetyState::Offline { .. } | SafetyState::Fault(_)
                     )
                 {
-                    self.safety.safety_state = SafetyState::Armed {
-                        keep_after_next_job: false,
-                    };
-                    self.safety.hold_to_fire.armed = true;
-                    self.machine_controller.arm("Operator arm", "ui");
-                    self.push_log("Laser ARMED.");
+                    if self.machine_controller.job_active()
+                        && matches!(
+                            self.machine_controller.safety().state,
+                            SafetyState::Running { armed: false }
+                        )
+                    {
+                        self.machine_controller.stop(false);
+                        self.drain_stale_machine_events();
+                        self.progress = 0.0;
+                        self.run_cockpit.job_progress = 0.0;
+                        self.run_bar.progress = 0.0;
+                    }
+                    if self.machine_controller.arm("Operator arm", "ui") {
+                        self.safety.safety_state = SafetyState::Armed {
+                            keep_after_next_job: false,
+                        };
+                        self.safety.hold_to_fire.armed = true;
+                        self.push_log("Laser ARMED.");
+                    } else {
+                        let ctrl_state = self.machine_controller.safety().state;
+                        if matches!(
+                            ctrl_state,
+                            SafetyState::Fault(_) | SafetyState::Offline { .. }
+                        ) {
+                            self.safety.safety_state = ctrl_state;
+                        } else if self.safety.safety_state.is_armed() {
+                            self.safety.safety_state = SafetyState::Disarmed;
+                        }
+                        self.safety.hold_to_fire.armed = false;
+                        let msg = self
+                            .preflight_refusal_message("Arm refused")
+                            .unwrap_or_else(|| "Arm refused by controller.".to_string());
+                        self.show_toast(ToastTone::Warning, msg.clone());
+                        self.push_log(msg);
+                    }
                 } else {
-                    self.push_log("Arm suppressed (laser-off, offline, or faulted).");
+                    let msg = "Arm suppressed (laser-off, offline, or faulted).".to_string();
+                    self.show_toast(ToastTone::Warning, msg.clone());
+                    self.push_log(msg);
                 }
             }
-            "machine.disarm" => {
-                self.safety.safety_state = SafetyState::Disarmed;
+            "run.disarm" | "machine.disarm" => {
+                self.machine_controller.disarm("Operator disarm");
+                let ctrl_state = self.machine_controller.safety().state;
+                self.safety.safety_state = if matches!(
+                    ctrl_state,
+                    SafetyState::Fault(_) | SafetyState::Offline { .. }
+                ) {
+                    ctrl_state
+                } else if !matches!(
+                    self.safety.safety_state,
+                    SafetyState::Fault(_) | SafetyState::Offline { .. }
+                ) {
+                    SafetyState::Disarmed
+                } else {
+                    self.safety.safety_state.clone()
+                };
                 self.safety.hold_to_fire.armed = false;
                 self.run_canvas.laser_firing = false;
-                self.machine_controller.disarm("Operator disarm");
+                self.run_cockpit.laser_firing = false;
                 self.push_log("Laser DISARMED.");
             }
-            "run.dry_run" | "machine.dry_run" | "run.simulate" => {
-                if !matches!(
+            "run.resume" => {
+                if matches!(
                     self.safety.safety_state,
                     SafetyState::Offline { .. } | SafetyState::Fault(_)
                 ) {
-                    self.safety.safety_state = SafetyState::Running { armed: false };
-                    self.safety.hold_to_fire.armed = false;
-                    self.run_canvas.laser_firing = false;
-                    self.run_cockpit.laser_firing = false;
-                    self.active_job_is_cut = false;
-                    self.active_job_mode = "dry".to_string();
-                    self.active_job_started_s = now_unix_s();
-                    self.practice_dry_ran = true;
+                    let msg = "Cannot resume while offline or faulted.".to_string();
+                    self.show_toast(ToastTone::Error, msg.clone());
+                    self.push_log(msg);
+                } else if matches!(self.safety.safety_state, SafetyState::Paused { .. })
+                    || self.machine_controller.has_stopped_checkpoint()
+                {
+                    let was_armed = matches!(
+                        self.safety.safety_state,
+                        SafetyState::Paused { armed: true, .. }
+                    ) || (self.machine_controller.safety().armed
+                        && self.active_job_is_cut);
+                    self.machine_controller
+                        .resume("exact", Some(&self.document));
+                    let ctrl_state = self.machine_controller.safety().state;
+                    if self.machine_controller.job_active()
+                        || matches!(ctrl_state, SafetyState::Running { .. })
+                    {
+                        let armed = if matches!(ctrl_state, SafetyState::Running { .. }) {
+                            matches!(ctrl_state, SafetyState::Running { armed: true })
+                        } else {
+                            was_armed
+                        } && !self.laser_off;
+                        self.safety.safety_state = SafetyState::Running { armed };
+                        self.active_job_is_cut = armed;
+                        self.active_job_mode = if armed { "process" } else { "dry" }.to_string();
+                        self.push_log(if armed {
+                            "Job RESUMED (armed)."
+                        } else {
+                            "Dry run RESUMED (laser locked off)."
+                        });
+                    } else {
+                        self.safety.safety_state = ctrl_state;
+                        let msg = self
+                            .preflight_refusal_message("Resume refused")
+                            .unwrap_or_else(|| {
+                                "Cannot resume: controller declined resume.".to_string()
+                            });
+                        self.show_toast(ToastTone::Warning, msg.clone());
+                        self.push_log(msg);
+                    }
+                } else {
+                    let msg = "Cannot resume: no paused or stopped job checkpoint.".to_string();
+                    self.show_toast(ToastTone::Warning, msg.clone());
+                    self.push_log(msg);
+                }
+            }
+            "run.dry_run" | "machine.dry_run" | "run.simulate" => {
+                if matches!(
+                    self.safety.safety_state,
+                    SafetyState::Offline { .. } | SafetyState::Fault(_)
+                ) {
+                    let msg = "Cannot start dry run while offline or faulted.".to_string();
+                    self.show_toast(ToastTone::Error, msg.clone());
+                    self.push_log(msg);
+                } else if self.document.parts.iter().all(|p| p.contours.is_empty()) {
+                    let msg = "Cannot start: document is empty (no parts or contours loaded)."
+                        .to_string();
+                    self.show_toast(ToastTone::Warning, msg.clone());
+                    self.push_log(msg);
+                } else if matches!(
+                    self.safety.safety_state,
+                    SafetyState::Running { armed: true }
+                ) {
+                    let msg = "Cannot start dry run while a live cut is running.".to_string();
+                    self.show_toast(ToastTone::Warning, msg.clone());
+                    self.push_log(msg);
+                } else if matches!(self.safety.safety_state, SafetyState::Paused { .. }) {
+                    let msg = "Job is paused — click Resume or Stop before starting a new dry run."
+                        .to_string();
+                    self.show_toast(ToastTone::Warning, msg.clone());
+                    self.push_log(msg);
+                } else {
+                    if self.machine_controller.job_active() {
+                        self.machine_controller.stop(false);
+                        self.drain_stale_machine_events();
+                    }
+                    if self.machine_controller.safety().armed {
+                        self.machine_controller.disarm("Dry run disarms laser");
+                    }
                     self.machine_controller.dry_run(&self.document);
-                    self.push_log("DRY RUN started (laser locked off).");
+                    let ctrl_state = self.machine_controller.safety().state;
+                    if self.machine_controller.job_active()
+                        || matches!(ctrl_state, SafetyState::Running { .. })
+                    {
+                        self.safety.safety_state = SafetyState::Running { armed: false };
+                        self.safety.hold_to_fire.armed = false;
+                        self.run_canvas.laser_firing = false;
+                        self.run_cockpit.laser_firing = false;
+                        self.active_job_is_cut = false;
+                        self.active_job_mode = "dry".to_string();
+                        self.active_job_started_s = now_unix_s();
+                        self.progress = 0.0;
+                        self.run_cockpit.job_progress = 0.0;
+                        self.run_bar.progress = 0.0;
+                        self.practice_dry_ran = true;
+                        self.push_log("DRY RUN started (laser locked off).");
+                    } else {
+                        self.safety.safety_state = ctrl_state;
+                        let msg = self
+                            .preflight_refusal_message("Dry run refused")
+                            .unwrap_or_else(|| "Dry run refused by controller.".to_string());
+                        self.show_toast(ToastTone::Warning, msg.clone());
+                        self.push_log(msg);
+                    }
                 }
             }
             "run.frame" | "machine.frame" => {
-                self.active_job_is_cut = false;
-                self.active_job_mode = "frame".to_string();
-                self.active_job_started_s = now_unix_s();
-                self.practice_framed = true;
-                self.machine_controller.frame(&self.document);
-                self.push_log("Framing document bounding box.");
+                if matches!(
+                    self.safety.safety_state,
+                    SafetyState::Offline { .. } | SafetyState::Fault(_)
+                ) {
+                    let msg = "Cannot frame while offline or faulted.".to_string();
+                    self.show_toast(ToastTone::Error, msg.clone());
+                    self.push_log(msg);
+                } else if self.document.parts.iter().all(|p| p.contours.is_empty()) {
+                    let msg = "Cannot frame: document is empty (no parts or contours loaded)."
+                        .to_string();
+                    self.show_toast(ToastTone::Warning, msg.clone());
+                    self.push_log(msg);
+                } else if matches!(
+                    self.safety.safety_state,
+                    SafetyState::Running { armed: true }
+                ) {
+                    let msg = "Cannot frame while a live cut is running.".to_string();
+                    self.show_toast(ToastTone::Warning, msg.clone());
+                    self.push_log(msg);
+                } else if matches!(self.safety.safety_state, SafetyState::Paused { .. }) {
+                    let msg = "Job is paused — click Resume or Stop before framing.".to_string();
+                    self.show_toast(ToastTone::Warning, msg.clone());
+                    self.push_log(msg);
+                } else {
+                    if self.machine_controller.job_active() {
+                        self.machine_controller.stop(false);
+                        self.drain_stale_machine_events();
+                    }
+                    if self.machine_controller.safety().armed {
+                        self.machine_controller.disarm("Frame disarms laser");
+                    }
+                    self.machine_controller.frame(&self.document);
+                    let ctrl_state = self.machine_controller.safety().state;
+                    if self.machine_controller.job_active()
+                        || matches!(ctrl_state, SafetyState::Running { .. })
+                    {
+                        self.safety.safety_state = SafetyState::Running { armed: false };
+                        self.safety.hold_to_fire.armed = false;
+                        self.run_canvas.laser_firing = false;
+                        self.run_cockpit.laser_firing = false;
+                        self.active_job_is_cut = false;
+                        self.active_job_mode = "frame".to_string();
+                        self.active_job_started_s = now_unix_s();
+                        self.progress = 0.0;
+                        self.run_cockpit.job_progress = 0.0;
+                        self.run_bar.progress = 0.0;
+                        self.practice_framed = true;
+                        self.push_log("Framing document bounding box.");
+                    } else {
+                        self.safety.safety_state = ctrl_state;
+                        let msg = self
+                            .preflight_refusal_message("Frame refused")
+                            .unwrap_or_else(|| "Frame refused by controller.".to_string());
+                        self.show_toast(ToastTone::Warning, msg.clone());
+                        self.push_log(msg);
+                    }
+                }
             }
             "run.start"
             | "run.start_selection"
@@ -4576,20 +5082,61 @@ impl RslaserApp {
                     self.safety.safety_state,
                     SafetyState::Offline { .. } | SafetyState::Fault(_)
                 ) {
-                    self.push_log("Cannot start while offline or faulted.");
+                    let msg = "Cannot start while offline or faulted.".to_string();
+                    self.show_toast(ToastTone::Error, msg.clone());
+                    self.push_log(msg);
                 } else if matches!(self.safety.safety_state, SafetyState::Paused { .. }) {
                     let armed = match self.safety.safety_state {
                         SafetyState::Paused { armed, .. } => armed && !self.laser_off,
                         _ => false,
                     };
-                    self.safety.safety_state = SafetyState::Running { armed };
-                    self.run_canvas.laser_firing = armed;
-                    self.run_cockpit.laser_firing = armed;
-                    self.active_job_is_cut = armed || self.active_job_is_cut;
-                    self.active_job_mode = if armed { "process" } else { "dry" }.to_string();
                     self.machine_controller
                         .resume("contour_start", Some(&self.document));
-                    self.push_log("Job RESUMED.");
+                    let ctrl_state = self.machine_controller.safety().state;
+                    if self.machine_controller.job_active()
+                        || matches!(ctrl_state, SafetyState::Running { .. })
+                    {
+                        let effective_armed = if matches!(ctrl_state, SafetyState::Running { .. }) {
+                            matches!(ctrl_state, SafetyState::Running { armed: true })
+                        } else {
+                            armed
+                        } && !self.laser_off;
+                        self.safety.safety_state = SafetyState::Running {
+                            armed: effective_armed,
+                        };
+                        let firing = self
+                            .machine_controller
+                            .state()
+                            .outputs
+                            .get("laser")
+                            .copied()
+                            .unwrap_or(false);
+                        self.run_canvas.laser_firing = firing;
+                        self.run_cockpit.laser_firing = firing;
+                        self.active_job_is_cut = effective_armed || self.active_job_is_cut;
+                        self.active_job_mode =
+                            if effective_armed { "process" } else { "dry" }.to_string();
+                        self.push_log("Job RESUMED.");
+                    } else {
+                        self.safety.safety_state = ctrl_state;
+                        let msg = self
+                            .preflight_refusal_message("Resume refused")
+                            .unwrap_or_else(|| "Resume refused by controller.".to_string());
+                        self.show_toast(ToastTone::Warning, msg.clone());
+                        self.push_log(msg);
+                    }
+                } else if self.document.parts.iter().all(|p| p.contours.is_empty()) {
+                    let msg = "Cannot start: document is empty (no parts or contours loaded)."
+                        .to_string();
+                    self.show_toast(ToastTone::Warning, msg.clone());
+                    self.push_log(msg);
+                } else if matches!(
+                    self.safety.safety_state,
+                    SafetyState::Running { armed: true }
+                ) {
+                    let msg = "Live cut is already running — wait or click Stop.".to_string();
+                    self.show_toast(ToastTone::Warning, msg.clone());
+                    self.push_log(msg);
                 } else {
                     let armed = self.safety.safety_state.is_armed() && !self.laser_off;
                     if armed
@@ -4602,25 +5149,59 @@ impl RslaserApp {
                             Some(&self.tech_store),
                             now_unix_s(),
                         ) {
-                            self.push_log(format!("Start blocked — {reason}"));
+                            let msg = format!("Start blocked — {reason}");
+                            self.show_toast(ToastTone::Error, msg.clone());
+                            self.push_log(msg);
                             return true;
                         }
                     }
-                    let selected_only = id == "run.start_selection";
-                    self.safety.safety_state = SafetyState::Running { armed };
-                    self.run_canvas.laser_firing = armed;
-                    self.run_cockpit.laser_firing = armed;
-                    self.active_job_is_cut = armed || id == "run.start" || id == "machine.start";
-                    self.active_job_mode = if armed { "process" } else { "dry" }.to_string();
-                    self.active_job_started_s = now_unix_s();
-                    self.progress = 0.0;
-                    self.run_cockpit.job_progress = 0.0;
+                    if self.machine_controller.job_active() {
+                        self.machine_controller.stop(false);
+                        self.drain_stale_machine_events();
+                    }
+                    let selected_only = resolved == "run.start_selection";
                     self.machine_controller.start(&self.document, selected_only);
-                    self.push_log(if armed {
-                        "Job RUNNING (armed)."
+                    let ctrl_state = self.machine_controller.safety().state;
+                    if self.machine_controller.job_active()
+                        || matches!(ctrl_state, SafetyState::Running { .. })
+                    {
+                        let effective_armed = if matches!(ctrl_state, SafetyState::Running { .. }) {
+                            matches!(ctrl_state, SafetyState::Running { armed: true })
+                        } else {
+                            armed
+                        } && !self.laser_off;
+                        self.safety.safety_state = SafetyState::Running {
+                            armed: effective_armed,
+                        };
+                        let firing = self
+                            .machine_controller
+                            .state()
+                            .outputs
+                            .get("laser")
+                            .copied()
+                            .unwrap_or(false);
+                        self.run_canvas.laser_firing = firing;
+                        self.run_cockpit.laser_firing = firing;
+                        self.active_job_is_cut = effective_armed;
+                        self.active_job_mode =
+                            if effective_armed { "process" } else { "dry" }.to_string();
+                        self.active_job_started_s = now_unix_s();
+                        self.progress = 0.0;
+                        self.run_cockpit.job_progress = 0.0;
+                        self.run_bar.progress = 0.0;
+                        self.push_log(if effective_armed {
+                            "Job RUNNING (armed)."
+                        } else {
+                            "Job DRY RUN started."
+                        });
                     } else {
-                        "Job DRY RUN started."
-                    });
+                        self.safety.safety_state = ctrl_state;
+                        let msg = self
+                            .preflight_refusal_message("Start refused")
+                            .unwrap_or_else(|| "Start refused by controller.".to_string());
+                        self.show_toast(ToastTone::Warning, msg.clone());
+                        self.push_log(msg);
+                    }
                 }
             }
 
@@ -5391,48 +5972,79 @@ impl RslaserApp {
             "craft.mj_explode" => {
                 let before = self.document.clone();
                 let idxs = self.selected_or_all_indices();
-                let mut split_count = 0usize;
+                let mut total_splits = 0usize;
                 for i in idxs {
+                    let part_mjs: Vec<(f64, f64)> = self.document.parts[i]
+                        .craft
+                        .micro_joints
+                        .iter()
+                        .map(|mj| (mj.position, mj.width))
+                        .collect();
+                    let mut part_split = false;
                     let mut new_contours = Vec::new();
                     for c in &self.document.parts[i].contours {
-                        let joints: Vec<(f64, f64)> = self.document.parts[i]
+                        let raw_joints: Vec<(f64, f64)> = c
                             .craft
-                            .micro_joints
-                            .iter()
-                            .map(|mj| (mj.position, mj.width))
-                            .collect();
-                        if joints.is_empty() {
+                            .as_ref()
+                            .filter(|cr| !cr.micro_joints.is_empty())
+                            .map(|cr| {
+                                cr.micro_joints
+                                    .iter()
+                                    .map(|mj| (mj.position, mj.width))
+                                    .collect()
+                            })
+                            .unwrap_or_else(|| part_mjs.clone());
+                        let intervals = joint_intervals(c.length(), &raw_joints, c.closed);
+                        if intervals.is_empty() {
                             new_contours.push(c.clone());
                         } else {
-                            let pieces = split_by_joints(c, &joints);
+                            let pieces = split_by_joints(c, &intervals);
                             let mut cur = Vec::new();
+                            let mut produced = 0usize;
                             for pc in pieces {
                                 if pc.is_gap {
                                     if !cur.is_empty() {
-                                        new_contours
-                                            .push(Contour::new(std::mem::take(&mut cur), false));
-                                        split_count += 1;
+                                        let mut nc = Contour::new(std::mem::take(&mut cur), false);
+                                        if let Some(ref cr) = c.craft {
+                                            let mut sub_cr = cr.clone();
+                                            sub_cr.micro_joints.clear();
+                                            nc.craft = Some(sub_cr);
+                                        }
+                                        new_contours.push(nc);
+                                        produced += 1;
                                     }
                                 } else {
                                     cur.push(pc.seg);
                                 }
                             }
                             if !cur.is_empty() {
-                                new_contours.push(Contour::new(cur, false));
+                                let mut nc = Contour::new(cur, false);
+                                if let Some(ref cr) = c.craft {
+                                    let mut sub_cr = cr.clone();
+                                    sub_cr.micro_joints.clear();
+                                    nc.craft = Some(sub_cr);
+                                }
+                                new_contours.push(nc);
+                                produced += 1;
+                            }
+                            if produced > 0 {
+                                part_split = true;
+                                total_splits += produced;
                             }
                         }
                     }
-                    if !self.document.parts[i].craft.micro_joints.is_empty() {
+                    if part_split {
                         self.document.parts[i].contours = new_contours;
                         self.document.parts[i].craft.micro_joints.clear();
                     }
                 }
-                if split_count > 0 {
-                    self.push_undo_snapshot("Explode Micro-Joints", before);
+                if total_splits > 0 {
+                    self.push_undo_snapshot("Explode micro-joints", before);
+                    self.dirty = true;
                     self.sync_document_preserving_view();
                 }
                 self.push_log(format!(
-                    "Exploded micro-joints into {split_count} open contour segment(s)."
+                    "Exploded micro-joints into {total_splits} open contour segment(s)."
                 ));
             }
             "craft.mj_manual" => {
@@ -7027,6 +7639,18 @@ impl RslaserApp {
 
         let dt_s = ctx.input(|i| i.unstable_dt).clamp(0.0, 0.25) as f64;
         self.now_ms = self.now_ms.saturating_add((dt_s * 1000.0) as u64);
+        if !self.plugin_repaint_wired {
+            let repaint_ctx = ctx.clone();
+            self.plugin_manager.set_repaint_callback(Arc::new(move || {
+                repaint_ctx.request_repaint();
+            }));
+            self.plugin_repaint_wired = true;
+        }
+        if let Some((_, _, created_ms)) = self.toast {
+            if self.now_ms.saturating_sub(created_ms) >= 8_000 {
+                self.toast = None;
+            }
+        }
 
         // 0a. Live MachineApi pose/homed/progress sync + drain events + Run scrubber step.
         let m_state = self.machine_controller.state();
@@ -7036,6 +7660,50 @@ impl RslaserApp {
         self.run_canvas.head_x_mm = m_state.x;
         self.run_canvas.head_y_mm = m_state.y;
         self.drain_machine_events(&m_state);
+        let ctrl_safety = self.machine_controller.safety().state;
+        if ctrl_safety != self.last_ctrl_safety {
+            match &ctrl_safety {
+                SafetyState::Fault(f) => {
+                    self.safety.safety_state = SafetyState::Fault(f.clone());
+                    self.safety.hold_to_fire.armed = false;
+                    self.run_canvas.laser_firing = false;
+                    self.run_cockpit.laser_firing = false;
+                }
+                SafetyState::Offline { latched_fault } => {
+                    let preserved = self
+                        .safety
+                        .safety_state
+                        .fault_record()
+                        .cloned()
+                        .or_else(|| latched_fault.clone());
+                    self.safety.safety_state = SafetyState::Offline {
+                        latched_fault: preserved,
+                    };
+                    self.safety.hold_to_fire.armed = false;
+                    self.run_canvas.laser_firing = false;
+                    self.run_cockpit.laser_firing = false;
+                }
+                _ => {}
+            }
+            self.last_ctrl_safety = ctrl_safety;
+        }
+        if job_running {
+            let firing = m_state.outputs.get("laser").copied().unwrap_or(false);
+            self.run_canvas.laser_firing = firing;
+            self.run_cockpit.laser_firing = firing;
+        }
+        self.run_bar.active_mode_label = match self.safety.safety_state {
+            SafetyState::Paused { .. } => "HOLD".to_string(),
+            SafetyState::Running { armed: true } => "CUTTING".to_string(),
+            SafetyState::Running { armed: false } => {
+                if self.active_job_mode.eq_ignore_ascii_case("frame") {
+                    "FRAMING".to_string()
+                } else {
+                    "DRY RUN".to_string()
+                }
+            }
+            _ => String::new(),
+        };
         if job_running || matches!(self.safety.safety_state, SafetyState::Running { .. }) {
             self.progress = m_state.progress as f32;
             self.run_cockpit.job_progress = m_state.progress;
@@ -7107,6 +7775,20 @@ impl RslaserApp {
             self.practice_cut_completed,
         );
 
+        // Compute modal shortcut-isolation flag before native-menu & key dispatch.
+        let modal_blocks_shortcuts = !matches!(
+            self.dialogs.active_modal,
+            ActiveModal::None | ActiveModal::Practice | ActiveModal::LogViewer
+        ) || self.file_dialogs.is_modal_open()
+            || self.pin_modal_target.is_some();
+        self.canvas.modal_open = modal_blocks_shortcuts;
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::unique("rslaser_modal_blocks_shortcuts"),
+                modal_blocks_shortcuts,
+            );
+        });
+
         // 0a-4. Drain native macOS NSMenu events & sync checked/undo/redo/recent state.
         let mut pending_cmd: Option<String> = None;
         if let Some(menu) = self.native_menu.as_mut() {
@@ -7114,15 +7796,15 @@ impl RslaserApp {
             for ev in events {
                 match ev {
                     NativeMenuEvent::Command(cmd) => {
-                        if matches!(cmd.as_str(), "edit.copy" | "edit.cut" | "edit.paste")
-                            && ctx.text_edit_focused()
-                        {
+                        if ctx.text_edit_focused() {
                             match cmd.as_str() {
                                 "edit.copy" => {
-                                    self.pending_raw_clipboard_events.push(egui::Event::Copy)
+                                    self.pending_raw_clipboard_events.push(egui::Event::Copy);
+                                    ctx.request_repaint();
                                 }
                                 "edit.cut" => {
-                                    self.pending_raw_clipboard_events.push(egui::Event::Cut)
+                                    self.pending_raw_clipboard_events.push(egui::Event::Cut);
+                                    ctx.request_repaint();
                                 }
                                 "edit.paste" => {
                                     let text = arboard::Clipboard::new()
@@ -7130,10 +7812,78 @@ impl RslaserApp {
                                         .unwrap_or_default();
                                     self.pending_raw_clipboard_events
                                         .push(egui::Event::Paste(text));
+                                    ctx.request_repaint();
+                                }
+                                "select.all" => {
+                                    let modifiers = egui::Modifiers {
+                                        command: true,
+                                        ..egui::Modifiers::NONE
+                                    };
+                                    self.pending_raw_clipboard_events.push(egui::Event::Key {
+                                        key: Key::A,
+                                        physical_key: None,
+                                        pressed: true,
+                                        repeat: false,
+                                        modifiers,
+                                    });
+                                    self.pending_raw_clipboard_events.push(egui::Event::Key {
+                                        key: Key::A,
+                                        physical_key: None,
+                                        pressed: false,
+                                        repeat: false,
+                                        modifiers,
+                                    });
+                                    ctx.request_repaint();
+                                }
+                                "edit.undo" => {
+                                    let modifiers = egui::Modifiers {
+                                        command: true,
+                                        ..egui::Modifiers::NONE
+                                    };
+                                    self.pending_raw_clipboard_events.push(egui::Event::Key {
+                                        key: Key::Z,
+                                        physical_key: None,
+                                        pressed: true,
+                                        repeat: false,
+                                        modifiers,
+                                    });
+                                    self.pending_raw_clipboard_events.push(egui::Event::Key {
+                                        key: Key::Z,
+                                        physical_key: None,
+                                        pressed: false,
+                                        repeat: false,
+                                        modifiers,
+                                    });
+                                    ctx.request_repaint();
+                                }
+                                "edit.redo" => {
+                                    let modifiers = egui::Modifiers {
+                                        command: true,
+                                        shift: true,
+                                        ..egui::Modifiers::NONE
+                                    };
+                                    self.pending_raw_clipboard_events.push(egui::Event::Key {
+                                        key: Key::Z,
+                                        physical_key: None,
+                                        pressed: true,
+                                        repeat: false,
+                                        modifiers,
+                                    });
+                                    self.pending_raw_clipboard_events.push(egui::Event::Key {
+                                        key: Key::Z,
+                                        physical_key: None,
+                                        pressed: false,
+                                        repeat: false,
+                                        modifiers,
+                                    });
+                                    ctx.request_repaint();
+                                }
+                                _ if !modal_blocks_shortcuts => {
+                                    pending_cmd = Some(cmd);
                                 }
                                 _ => {}
                             }
-                        } else {
+                        } else if !modal_blocks_shortcuts {
                             pending_cmd = Some(cmd);
                         }
                     }
@@ -7283,10 +8033,6 @@ impl RslaserApp {
         });
 
         let mut handled_clip_keys = BTreeSet::new();
-        let modal_blocks_shortcuts = !matches!(
-            self.dialogs.active_modal,
-            ActiveModal::None | ActiveModal::Practice | ActiveModal::LogViewer
-        );
         for (key, pressed, mods) in key_events {
             if pressed && (key == Key::Escape || key == Key::F12) {
                 let _ = self.handle_global_shortcut(key, true, text_focused);
@@ -7294,7 +8040,7 @@ impl RslaserApp {
             }
             if pressed && key == Key::Space {
                 if self
-                    .handle_global_shortcut(key, true, text_focused)
+                    .handle_global_shortcut(key, true, text_edit_focused)
                     .is_some()
                 {
                     continue;
@@ -7317,7 +8063,7 @@ impl RslaserApp {
                     continue;
                 }
             }
-            if !pressed {
+            if !pressed || modal_blocks_shortcuts {
                 continue;
             }
             let primary_cmd = mods.command || mods.ctrl;
@@ -7503,6 +8249,41 @@ impl RslaserApp {
                 }
             });
 
+        // 3b. Visible dismissible ToastBanner for warnings, refusals & errors (AccessKit-visible)
+        if let Some((tone, msg, _)) = self.toast.clone() {
+            let tokens = ThemeTokens::for_theme(self.shell.theme);
+            let (bg, fg, border_c) = match tone {
+                ToastTone::Warning => (tokens.warning_fill, tokens.on_warning, tokens.warning),
+                ToastTone::Error => (tokens.danger_fill, tokens.on_danger, tokens.danger),
+                ToastTone::Info => (tokens.info_fill, tokens.on_info, tokens.info),
+            };
+            let mut dismiss = false;
+            Panel::top("toast_banner_panel")
+                .frame(
+                    egui::Frame::new()
+                        .fill(bg)
+                        .stroke(egui::Stroke::new(1.0, border_c))
+                        .inner_margin(Margin::symmetric(12, 6)),
+                )
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(&msg).color(fg).strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .button(egui::RichText::new("×").color(fg).strong())
+                                .on_hover_text("Dismiss message")
+                                .clicked()
+                            {
+                                dismiss = true;
+                            }
+                        });
+                    });
+                });
+            if dismiss {
+                self.toast = None;
+            }
+        }
+
         // 4. BOTTOM STATUS BAR (registered FIRST among bottom panels so it sits BELOW RunBar!)
         self.shell.status_bar.head_xyz_mm = self.head_xyz_mm;
         self.shell.status_bar.rtl = self.shell.rtl_override;
@@ -7567,12 +8348,8 @@ impl RslaserApp {
                             self.dispatch_command("run.arm");
                         }
                         RunBarAction::Disarm => {
-                            self.safety.safety_state = SafetyState::Disarmed;
-                            self.safety.hold_to_fire.armed = false;
-                            self.run_canvas.laser_firing = false;
-                            self.machine_controller.disarm("Operator disarm");
+                            self.dispatch_command("run.disarm");
                             self.last_command_id = Some("run.arm".to_string());
-                            self.push_log("Laser DISARMED.");
                         }
                         RunBarAction::ResetAlarm => {
                             self.machine_controller.reset_fault();
@@ -8193,6 +8970,10 @@ impl RslaserApp {
             self.dialogs.active_modal = ActiveModal::None;
         }
         if self.dialogs.api_settings.show(&ctx) {
+            self.app_settings.api.enabled = self.dialogs.api_settings.enabled;
+            self.app_settings.api.bind_host = self.dialogs.api_settings.bind_host.clone();
+            self.app_settings.api.port = self.dialogs.api_settings.port;
+            self.api_enabled = self.app_settings.api.enabled;
             self.persist_settings();
             self.push_log("Automation API settings saved.");
         }
@@ -8201,6 +8982,17 @@ impl RslaserApp {
             self.dialogs.active_modal = ActiveModal::None;
         }
         if self.dialogs.notify_settings.show(&ctx) {
+            self.app_settings.notify.webhook_url = self.dialogs.notify_settings.webhook_url.clone();
+            self.app_settings.notify.smtp_host = self.dialogs.notify_settings.smtp_host.clone();
+            self.app_settings.notify.smtp_port = self.dialogs.notify_settings.smtp_port;
+            self.app_settings.notify.smtp_from = self.dialogs.notify_settings.smtp_from.clone();
+            self.app_settings.notify.smtp_to = self.dialogs.notify_settings.smtp_to.clone();
+            self.app_settings.notify.on_job_done = self.dialogs.notify_settings.on_sheet_done;
+            self.app_settings.notify.on_fault = self.dialogs.notify_settings.on_alarm;
+            self.app_settings.notify.enabled =
+                !self.app_settings.notify.webhook_url.trim().is_empty()
+                    || !self.app_settings.notify.smtp_host.trim().is_empty()
+                    || !self.dialogs.notify_settings.ntfy_topic.trim().is_empty();
             self.persist_settings();
             self.push_log("Notification settings saved.");
         }
@@ -8278,19 +9070,21 @@ impl RslaserApp {
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                 .show(&ctx, |ui| {
-                    ui.add(
+                    let pin_resp = ui.add(
                         egui::TextEdit::singleline(&mut self.pin_input)
                             .password(true)
                             .hint_text("PIN…"),
                     );
+                    let enter_submit =
+                        pin_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     if let Some(ref err) = self.pin_error {
                         ui.label(
                             egui::RichText::new(err)
-                                .color(egui::Color32::from_rgb(0xEF, 0x53, 0x50)),
+                                .color(ThemeTokens::for_theme(self.shell.theme).danger),
                         );
                     }
                     ui.horizontal(|ui| {
-                        if ui.button("Unlock").clicked() {
+                        if ui.button("Unlock").clicked() || enter_submit {
                             match self
                                 .user_modes
                                 .switch_to(target, Some(self.pin_input.as_str()))
@@ -8312,6 +9106,7 @@ impl RslaserApp {
             if close_pin {
                 self.pin_modal_target = None;
                 self.pin_input.clear();
+                self.pin_error = None;
             }
         }
 

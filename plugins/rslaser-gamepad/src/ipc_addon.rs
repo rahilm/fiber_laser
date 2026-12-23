@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 pub const PLUGIN_ID: &str = "gamepad";
 pub const PLUGIN_NAME: &str = "Gamepad MPG Pendant";
-pub const PLUGIN_VERSION: &str = "0.1.0";
+pub const PLUGIN_VERSION: &str = "0.2.0";
 pub const API_VERSION: &str = "3.0.0";
 pub const WORKSPACE_ID: &str = "ws_gamepad";
 pub const CMD_ESTOP: &str = "plugin.gamepad.estop";
@@ -467,7 +467,7 @@ pub fn build_gamepad_panel(snap: &GamepadHudSnapshot, cfg: &GamepadMpgConfig) ->
                     "id": "enabled",
                     "label": "Enable Gamepad MPG",
                     "kind": { "toggle": true },
-                    "value": cfg.enabled,
+                    "value": cfg.enabled.to_string(),
                     "enabled": true,
                 }
             },
@@ -503,7 +503,7 @@ pub fn build_gamepad_panel(snap: &GamepadHudSnapshot, cfg: &GamepadMpgConfig) ->
                     "id": "inner_deadzone",
                     "label": "Inner Deadzone",
                     "kind": { "number": 0.18 },
-                    "value": cfg.inner_deadzone,
+                    "value": format!("{:.2}", cfg.inner_deadzone),
                     "enabled": true,
                 }
             },
@@ -512,7 +512,7 @@ pub fn build_gamepad_panel(snap: &GamepadHudSnapshot, cfg: &GamepadMpgConfig) ->
                     "id": "expo",
                     "label": "Stick Expo Curve",
                     "kind": { "number": 0.55 },
-                    "value": cfg.expo,
+                    "value": format!("{:.2}", cfg.expo),
                     "enabled": true,
                 }
             },
@@ -521,7 +521,7 @@ pub fn build_gamepad_panel(snap: &GamepadHudSnapshot, cfg: &GamepadMpgConfig) ->
                     "id": "invert_x",
                     "label": "Invert X Axis",
                     "kind": { "toggle": false },
-                    "value": cfg.invert_x,
+                    "value": cfg.invert_x.to_string(),
                     "enabled": true,
                 }
             },
@@ -530,7 +530,7 @@ pub fn build_gamepad_panel(snap: &GamepadHudSnapshot, cfg: &GamepadMpgConfig) ->
                     "id": "invert_y",
                     "label": "Invert Y Axis",
                     "kind": { "toggle": false },
-                    "value": cfg.invert_y,
+                    "value": cfg.invert_y.to_string(),
                     "enabled": true,
                 }
             },
@@ -539,7 +539,7 @@ pub fn build_gamepad_panel(snap: &GamepadHudSnapshot, cfg: &GamepadMpgConfig) ->
                     "id": "invert_z",
                     "label": "Invert Z Axis",
                     "kind": { "toggle": false },
-                    "value": cfg.invert_z,
+                    "value": cfg.invert_z.to_string(),
                     "enabled": true,
                 }
             },
@@ -548,7 +548,7 @@ pub fn build_gamepad_panel(snap: &GamepadHudSnapshot, cfg: &GamepadMpgConfig) ->
                     "id": "rumble_feedback",
                     "label": "Tactile Rumble Feedback",
                     "kind": { "toggle": true },
-                    "value": cfg.rumble_feedback,
+                    "value": cfg.rumble_feedback.to_string(),
                     "enabled": true,
                 }
             },
@@ -891,7 +891,9 @@ pub fn run_stdio_addon() -> i32 {
             let mut last_panel_json = String::new();
             while !pub_stop.load(Ordering::SeqCst) {
                 let now_ms = start.elapsed().as_millis() as u64;
-                if now_ms == 0 || now_ms.saturating_sub(last_hb_ms) >= HEARTBEAT_INTERVAL_MS {
+                if (now_ms == 0 || now_ms.saturating_sub(last_hb_ms) >= HEARTBEAT_INTERVAL_MS)
+                    && pub_svc.mpg_tick_age_ms() < 500
+                {
                     last_hb_ms = now_ms;
                     pub_writer.send(&json!({
                         "op": "heartbeat",

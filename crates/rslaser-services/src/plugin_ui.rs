@@ -182,12 +182,28 @@ pub enum UiFieldKindJson {
     Secret(String),
 }
 
+fn deserialize_string_or_scalar<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    match val {
+        serde_json::Value::String(s) => Ok(s),
+        serde_json::Value::Bool(b) => Ok(if b { "true" } else { "false" }.to_string()),
+        serde_json::Value::Number(n) => Ok(n.to_string()),
+        serde_json::Value::Null => Ok(String::new()),
+        other => Err(D::Error::custom(format!(
+            "expected string, bool, number, or null for form field value, got {other}"
+        ))),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UiFormFieldSpec {
     pub id: String,
     pub label: String,
     pub kind: UiFieldKindJson,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_scalar")]
     pub value: String,
     #[serde(default = "default_true")]
     pub enabled: bool,

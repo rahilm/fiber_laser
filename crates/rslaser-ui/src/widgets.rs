@@ -4,6 +4,7 @@
 //! (real document contours + recut/resume), virtualized 8-column `PartList` with Python
 //! filter grammar, and real 164-parameter `TechForm` loaded from `ParamRegistry::embedded()`.
 
+use crate::shell::{ThemeTokens, current_theme_from_ctx};
 use egui::{
     Align2, Color32, CornerRadius, FontId, Mesh, Pos2, Rect, RichText, Role, Sense, Stroke,
     StrokeKind, TextureId, WidgetInfo, pos2, vec2,
@@ -2576,14 +2577,14 @@ fn render_speed_curve_editor(
             .show_axes([true, true])
             .show_grid([true, true])
             .show(ui, |plot_ui| {
+                let tokens = ThemeTokens::for_theme(current_theme_from_ctx(plot_ui.ctx()));
                 let line_pts = PlotPoints::new(nodes.clone());
-                plot_ui
-                    .line(Line::new(y_label, line_pts).color(Color32::from_rgb(0x56, 0xB4, 0xE9)));
+                plot_ui.line(Line::new(y_label, line_pts).color(tokens.info));
                 let dot_pts = PlotPoints::new(nodes.clone());
                 plot_ui.points(
                     Points::new("Nodes", dot_pts)
                         .radius(4.5)
-                        .color(Color32::from_rgb(0xE6, 0x9F, 0x00)),
+                        .color(tokens.warning),
                 );
                 if !read_only && plot_ui.response().clicked() {
                     plot_ui.pointer_coordinate()
@@ -2613,6 +2614,7 @@ fn render_speed_curve_editor(
                             .speed(1.0)
                             .suffix("%"),
                     )
+                    .on_disabled_hover_text("Curve is read-only")
                     .changed();
                 changed |= ui
                     .add_enabled(
@@ -2622,6 +2624,7 @@ fn render_speed_curve_editor(
                             .speed(1.0)
                             .suffix("%"),
                     )
+                    .on_disabled_hover_text("Curve is read-only")
                     .changed();
             }
             if !read_only && nodes.len() > 2 && ui.small_button("Remove last").clicked() {
@@ -2818,10 +2821,11 @@ impl TechForm {
                     .weak(),
             );
             if override_count > 0 {
+                let tokens = ThemeTokens::for_theme(current_theme_from_ctx(ui.ctx()));
                 ui.label(
                     RichText::new(format!("{override_count} overridden"))
                         .small()
-                        .color(Color32::from_rgb(0xE6, 0x9F, 0x00)),
+                        .color(tokens.warning),
                 );
             }
         });

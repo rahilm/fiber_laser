@@ -79,11 +79,17 @@ pub fn locate(c: &Contour, dist: f64) -> (usize, f64) {
 }
 
 pub fn point_at(c: &Contour, dist: f64) -> Point {
+    if c.segments.is_empty() {
+        return Point::new(0.0, 0.0);
+    }
     let (i, u) = locate(c, dist);
     seg_point(&c.segments[i], u)
 }
 
 pub fn tangent_at(c: &Contour, dist: f64) -> Point {
+    if c.segments.is_empty() {
+        return Point::new(1.0, 0.0);
+    }
     let (i, u) = locate(c, dist);
     seg_tangent(&c.segments[i], u)
 }

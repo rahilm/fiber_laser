@@ -11,7 +11,7 @@ pub struct SplitPiece {
 }
 
 /// Merged `[a, b]` arc-length gap intervals (mm) for `(center, width)` micro-joints.
-pub(crate) fn joint_intervals(length: f64, joints: &[(f64, f64)], closed: bool) -> Vec<(f64, f64)> {
+pub fn joint_intervals(length: f64, joints: &[(f64, f64)], closed: bool) -> Vec<(f64, f64)> {
     let mut iv = Vec::new();
     for &(pos, width) in joints {
         if width <= 0.0 || length <= 0.0 {

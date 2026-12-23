@@ -171,6 +171,8 @@ pub struct CatalogPluginEntry {
 pub struct InstalledPluginRecord {
     pub manifest: PluginManifest,
     pub wasm_or_entry_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_sha256: Option<String>,
     pub install_dir: PathBuf,
     #[serde(default)]
     pub enabled: bool,
@@ -396,6 +398,8 @@ pub struct ActiveSlotContribution {
     pub last_error: Option<String>,
 }
 
+type RepaintCallback = Arc<dyn Fn() + Send + Sync>;
+
 struct ActiveWorkerShared {
     runtime: String,
     metadata: RwLock<Option<PluginMetadataDto>>,
@@ -404,13 +408,18 @@ struct ActiveWorkerShared {
     busy: AtomicBool,
     last_error: RwLock<Option<String>>,
     effects_tx: Sender<PluginHostEffect>,
+    repaint_cb: Arc<RwLock<Option<RepaintCallback>>>,
     jog_active: AtomicBool,
     last_alive_ms: AtomicU64,
     shutdown_flag: AtomicBool,
 }
 
 impl ActiveWorkerShared {
-    fn new(runtime: String, effects_tx: Sender<PluginHostEffect>) -> Self {
+    fn new(
+        runtime: String,
+        effects_tx: Sender<PluginHostEffect>,
+        repaint_cb: Arc<RwLock<Option<RepaintCallback>>>,
+    ) -> Self {
         Self {
             runtime,
             metadata: RwLock::new(None),
@@ -419,9 +428,16 @@ impl ActiveWorkerShared {
             busy: AtomicBool::new(false),
             last_error: RwLock::new(None),
             effects_tx,
+            repaint_cb,
             jog_active: AtomicBool::new(false),
             last_alive_ms: AtomicU64::new(current_unix_ms()),
             shutdown_flag: AtomicBool::new(false),
+        }
+    }
+
+    fn notify_repaint(&self) {
+        if let Some(cb) = self.repaint_cb.read().clone() {
+            cb();
         }
     }
 
@@ -512,6 +528,7 @@ impl WasmPluginWorker {
         settings_file: PathBuf,
         secret_store: Arc<SecretStore>,
         effects_tx: Sender<PluginHostEffect>,
+        repaint_cb: Arc<RwLock<Option<RepaintCallback>>>,
     ) -> Result<Self, PluginError> {
         let entry_path = record.install_dir.join(&record.manifest.entry);
         let component_bytes = fs::read(&entry_path).map_err(|e| {
@@ -523,6 +540,7 @@ impl WasmPluginWorker {
         let shared = Arc::new(ActiveWorkerShared::new(
             record.manifest.runtime.clone(),
             effects_tx,
+            repaint_cb,
         ));
         let (cmd_tx, cmd_rx) = unbounded::<WasmCmd>();
         let (ready_tx, ready_rx) = unbounded::<Result<PluginMetadataDto, PluginError>>();
@@ -592,6 +610,7 @@ impl WasmPluginWorker {
                         }
                         forward_wasm_effects(&mut store, &worker_shared.effects_tx);
                     }
+                    worker_shared.notify_repaint();
                 }
 
                 while let Ok(cmd) = cmd_rx.recv() {
@@ -619,6 +638,7 @@ impl WasmPluginWorker {
                                 Err(e) => worker_shared.set_error(format!("wasm trap: {e}")),
                             }
                             forward_wasm_effects(&mut store, &worker_shared.effects_tx);
+                            worker_shared.notify_repaint();
                         }
                         WasmCmd::UiEvent {
                             workspace_id,
@@ -640,6 +660,7 @@ impl WasmPluginWorker {
                                 Err(e) => worker_shared.set_error(format!("wasm trap: {e}")),
                             }
                             forward_wasm_effects(&mut store, &worker_shared.effects_tx);
+                            worker_shared.notify_repaint();
                         }
                         WasmCmd::InvokeCommand { cmd_id, args_json } => {
                             let _busy = BusyGuard::acquire(&worker_shared.busy);
@@ -650,6 +671,7 @@ impl WasmPluginWorker {
                                 Err(e) => worker_shared.set_error(format!("wasm trap: {e}")),
                             }
                             forward_wasm_effects(&mut store, &worker_shared.effects_tx);
+                            worker_shared.notify_repaint();
                         }
                         WasmCmd::SetJobActive(active) => {
                             store.data_mut().policy.job_active = active;
@@ -878,6 +900,7 @@ impl NativeIpcWorker {
         extra_env: &IndexMap<String, String>,
         pendant_sink: Arc<dyn PendantHostSink>,
         effects_tx: Sender<PluginHostEffect>,
+        repaint_cb: Arc<RwLock<Option<RepaintCallback>>>,
         initial_status: Option<PendantMachineStatus>,
     ) -> Result<Self, PluginError> {
         let exe_path = record.install_dir.join(&record.manifest.entry);
@@ -931,6 +954,7 @@ impl NativeIpcWorker {
         let shared = Arc::new(ActiveWorkerShared::new(
             record.manifest.runtime.clone(),
             effects_tx,
+            repaint_cb,
         ));
         let settings_map = Arc::new(Mutex::new(load_plugin_settings_map(
             &settings_file,
@@ -1048,6 +1072,7 @@ impl NativeIpcWorker {
                                     {
                                         r_shared.set_error(err.to_string());
                                     }
+                                    r_shared.notify_repaint();
                                 }
                             }
                         }
@@ -1062,6 +1087,7 @@ impl NativeIpcWorker {
                                         r_shared.set_error(format!("invalid panel_push: {e}"));
                                     }
                                 }
+                                r_shared.notify_repaint();
                             }
                         }
                         "save_setting" => {
@@ -1632,6 +1658,65 @@ fn extract_archive_atomic(
     Ok(final_dir)
 }
 
+fn quarantine_bad_file(path: &Path) {
+    let mut bad = path.as_os_str().to_os_string();
+    bad.push(".bad");
+    let mut dest = PathBuf::from(bad);
+    if dest.exists() {
+        let mut alt = path.as_os_str().to_os_string();
+        alt.push(format!(".bad.{}", current_unix_ms()));
+        dest = PathBuf::from(alt);
+    }
+    let _ = fs::rename(path, dest);
+}
+
+fn fetch_catalog_entries_from_url(repo_url: &str) -> Result<Vec<CatalogPluginEntry>, PluginError> {
+    let bytes = fetch_bytes(repo_url, MAX_INDEX_BYTES)?;
+    let index: PluginIndex = serde_json::from_slice(&bytes).map_err(|e| {
+        PluginError::InvalidInput(format!("invalid plugin index JSON from '{repo_url}': {e}"))
+    })?;
+    if index.format != "rslaser-plugin-index" {
+        return Err(PluginError::InvalidInput(format!(
+            "unexpected index format '{}' from '{repo_url}'",
+            index.format
+        )));
+    }
+    let mut entries = Vec::new();
+    for plugin in index.plugins {
+        let mut compat: Vec<IndexVersion> = plugin
+            .versions
+            .into_iter()
+            .filter(|v| platform_matches(&v.platform))
+            .collect();
+        if compat.is_empty() {
+            continue;
+        }
+        compat.sort_by(|a, b| {
+            let a_exact = u8::from(a.platform == current_host_platform());
+            let b_exact = u8::from(b.platform == current_host_platform());
+            b_exact
+                .cmp(&a_exact)
+                .then_with(|| parse_version_tuple(&b.version).cmp(&parse_version_tuple(&a.version)))
+        });
+        let selected = compat[0].clone();
+        let resolved_url = resolve_bundle_url(repo_url, &selected.url);
+        entries.push(CatalogPluginEntry {
+            id: plugin.id,
+            name: plugin.name,
+            summary: plugin.summary,
+            repo_url: repo_url.to_string(),
+            homepage: plugin.homepage,
+            source: plugin.source,
+            authors: plugin.authors,
+            license: plugin.license,
+            selected_version: selected,
+            compatible_versions: compat,
+            resolved_url,
+        });
+    }
+    Ok(entries)
+}
+
 /// Manages downloadable external `.rsplugin` add-ons across both `wasm` and `native-ipc`
 /// runtimes with fail-closed pendant safety and zero core product coupling.
 pub struct PluginManager {
@@ -1642,6 +1727,7 @@ pub struct PluginManager {
     trusted_keys: Vec<VerifyingKey>,
     secret_store: Arc<SecretStore>,
     pendant_sink: Arc<dyn PendantHostSink>,
+    repaint_cb: Arc<RwLock<Option<RepaintCallback>>>,
     addon_env: IndexMap<String, IndexMap<String, String>>,
     workers: IndexMap<String, ActiveWorker>,
     last_errors: RwLock<IndexMap<String, String>>,
@@ -1654,10 +1740,21 @@ impl PluginManager {
     pub fn new(plugins_dir: impl AsRef<Path>) -> Self {
         let plugins_dir = plugins_dir.as_ref().to_path_buf();
         let state_path = plugins_dir.join("installed.json");
-        let state = fs::read_to_string(&state_path)
-            .ok()
-            .and_then(|txt| serde_json::from_str::<InstalledStateFile>(&txt).ok())
-            .unwrap_or_default();
+        let state = if state_path.exists() && !state_path.is_dir() {
+            match fs::read_to_string(&state_path) {
+                Ok(txt) if txt.trim().is_empty() => InstalledStateFile::default(),
+                Ok(txt) => match serde_json::from_str::<InstalledStateFile>(&txt) {
+                    Ok(parsed) => parsed,
+                    Err(_) => {
+                        quarantine_bad_file(&state_path);
+                        InstalledStateFile::default()
+                    }
+                },
+                Err(_) => InstalledStateFile::default(),
+            }
+        } else {
+            InstalledStateFile::default()
+        };
         let secret_store = Arc::new(SecretStore::new(plugins_dir.join("secrets.json"), false));
         let (effects_tx, effects_rx) = unbounded();
         Self {
@@ -1668,6 +1765,7 @@ impl PluginManager {
             trusted_keys: Vec::new(),
             secret_store,
             pendant_sink: Arc::new(NoopPendantSink),
+            repaint_cb: Arc::new(RwLock::new(None)),
             addon_env: IndexMap::new(),
             workers: IndexMap::new(),
             last_errors: RwLock::new(IndexMap::new()),
@@ -1711,6 +1809,40 @@ impl PluginManager {
         self.pendant_sink = sink;
     }
 
+    /// Register a callback invoked from background Wasm/IPC worker threads whenever
+    /// a panel updates or a command finishes so GUI hosts can repaint immediately.
+    pub fn set_repaint_callback(&mut self, cb: Arc<dyn Fn() + Send + Sync>) {
+        *self.repaint_cb.write() = Some(cb);
+    }
+
+    /// Return the matching cached catalog entry when a newer version (or changed bundle
+    /// SHA-256 at the same version) is available for `plugin_id`.
+    pub fn available_update(&self, plugin_id: &str) -> Option<CatalogPluginEntry> {
+        let inst = self.state.installed.get(plugin_id)?;
+        let cat = self.catalog.iter().find(|c| c.id == plugin_id)?;
+        let inst_ver = parse_version_tuple(&inst.manifest.version);
+        let cat_ver = parse_version_tuple(&cat.selected_version.version);
+        if cat_ver > inst_ver {
+            return Some(cat.clone());
+        }
+        if cat_ver == inst_ver
+            && let Some(ref installed_bundle_sha) = inst.bundle_sha256
+            && !installed_bundle_sha.eq_ignore_ascii_case(&cat.selected_version.sha256)
+        {
+            return Some(cat.clone());
+        }
+        None
+    }
+
+    /// Fetch and parse a single repository index without modifying saved repositories
+    /// or `installed.json`.
+    pub fn fetch_catalog_from_url(
+        &self,
+        repo_url: &str,
+    ) -> Result<Vec<CatalogPluginEntry>, PluginError> {
+        fetch_catalog_entries_from_url(repo_url)
+    }
+
     /// Configure an extra environment variable passed when launching a `native-ipc` add-on
     /// (e.g. for mock HID/test rigs).
     pub fn set_addon_env(
@@ -1752,63 +1884,16 @@ impl PluginManager {
         let mut any_ok = false;
 
         for repo_url in &self.state.repositories {
-            let bytes = match fetch_bytes(repo_url, MAX_INDEX_BYTES) {
-                Ok(b) => b,
+            match fetch_catalog_entries_from_url(repo_url) {
+                Ok(list) => {
+                    any_ok = true;
+                    for entry in list {
+                        entries.entry(entry.id.clone()).or_insert(entry);
+                    }
+                }
                 Err(e) => {
                     last_err = Some(e);
-                    continue;
                 }
-            };
-            let index: PluginIndex = match serde_json::from_slice(&bytes) {
-                Ok(i) => i,
-                Err(e) => {
-                    last_err = Some(PluginError::InvalidInput(format!(
-                        "invalid plugin index JSON from '{repo_url}': {e}"
-                    )));
-                    continue;
-                }
-            };
-            if index.format != "rslaser-plugin-index" {
-                last_err = Some(PluginError::InvalidInput(format!(
-                    "unexpected index format '{}' from '{repo_url}'",
-                    index.format
-                )));
-                continue;
-            }
-            any_ok = true;
-            for plugin in index.plugins {
-                let mut compat: Vec<IndexVersion> = plugin
-                    .versions
-                    .into_iter()
-                    .filter(|v| platform_matches(&v.platform))
-                    .collect();
-                if compat.is_empty() {
-                    continue;
-                }
-                compat.sort_by(|a, b| {
-                    let a_exact = u8::from(a.platform == current_host_platform());
-                    let b_exact = u8::from(b.platform == current_host_platform());
-                    b_exact.cmp(&a_exact).then_with(|| {
-                        parse_version_tuple(&b.version).cmp(&parse_version_tuple(&a.version))
-                    })
-                });
-                let selected = compat[0].clone();
-                let resolved_url = resolve_bundle_url(repo_url, &selected.url);
-                entries
-                    .entry(plugin.id.clone())
-                    .or_insert(CatalogPluginEntry {
-                        id: plugin.id,
-                        name: plugin.name,
-                        summary: plugin.summary,
-                        repo_url: repo_url.clone(),
-                        homepage: plugin.homepage,
-                        source: plugin.source,
-                        authors: plugin.authors,
-                        license: plugin.license,
-                        selected_version: selected,
-                        compatible_versions: compat,
-                        resolved_url,
-                    });
             }
         }
 
@@ -1836,6 +1921,17 @@ impl PluginManager {
                 PluginError::InvalidInput(format!("plugin '{plugin_id}' not found in catalog"))
             })?
             .clone();
+        self.download_and_install_entry(&entry, version)
+    }
+
+    /// Download, verify, and atomically install a specific [`CatalogPluginEntry`]
+    /// without mutating configured repositories.
+    pub fn download_and_install_entry(
+        &mut self,
+        entry: &CatalogPluginEntry,
+        version: Option<&str>,
+    ) -> Result<InstalledPluginRecord, PluginError> {
+        let plugin_id = entry.id.as_str();
         let chosen = if let Some(ver) = version {
             entry
                 .compatible_versions
@@ -1922,9 +2018,10 @@ impl PluginManager {
         )?;
         let granted_hosts = verified.manifest.permissions.network.clone();
         let accepted_permissions = verified.manifest.permissions.clone();
-        let record = InstalledPluginRecord {
+        let mut record = InstalledPluginRecord {
             manifest: verified.manifest,
             wasm_or_entry_sha256: verified.wasm_sha256_hex,
+            bundle_sha256: Some(actual_sha),
             install_dir,
             enabled: preserve_enabled,
             accepted_permissions,
@@ -1937,9 +2034,15 @@ impl PluginManager {
         self.save_state()?;
 
         if preserve_enabled && let Err(e) = self.start_worker(&record) {
+            record.enabled = false;
+            if let Some(r) = self.state.installed.get_mut(plugin_id) {
+                r.enabled = false;
+            }
             self.last_errors
                 .write()
                 .insert(plugin_id.to_string(), e.to_string());
+            let _ = self.save_state();
+            return Err(e);
         }
         Ok(record)
     }
@@ -1947,6 +2050,7 @@ impl PluginManager {
     /// Verify and install a local `.rsplugin` bundle with `enabled = false`.
     pub fn install_from_file(&mut self, path: &Path) -> Result<InstalledPluginRecord, PluginError> {
         let bytes = fs::read(path)?;
+        let bundle_sha = sha256_hex(&bytes);
         let verified = verify_rsplugin_bytes(&bytes, &self.trusted_keys)?;
         if !platform_matches(&verified.manifest.platform) {
             return Err(PluginError::Manifest(vec![format!(
@@ -1968,6 +2072,7 @@ impl PluginManager {
             granted_hosts: verified.manifest.permissions.network.clone(),
             manifest: verified.manifest,
             wasm_or_entry_sha256: verified.wasm_sha256_hex,
+            bundle_sha256: Some(bundle_sha),
             install_dir,
             enabled: false,
             signature_verified: verified.signature_verified,
@@ -1977,17 +2082,29 @@ impl PluginManager {
         Ok(record)
     }
 
-    /// Update allowed network hosts granted to an installed plugin.
+    /// Update allowed network hosts granted to an installed plugin, restarting any active
+    /// worker so the updated allowlist takes effect immediately.
     pub fn set_granted_hosts(
         &mut self,
         plugin_id: &str,
         hosts: Vec<String>,
     ) -> Result<(), PluginError> {
-        let rec = self.state.installed.get_mut(plugin_id).ok_or_else(|| {
-            PluginError::InvalidInput(format!("plugin '{plugin_id}' not installed"))
-        })?;
-        rec.granted_hosts = hosts;
-        self.save_state()
+        let updated = {
+            let rec = self.state.installed.get_mut(plugin_id).ok_or_else(|| {
+                PluginError::InvalidInput(format!("plugin '{plugin_id}' not installed"))
+            })?;
+            rec.granted_hosts = hosts;
+            rec.clone()
+        };
+        self.save_state()?;
+        if updated.enabled || self.workers.contains_key(plugin_id) {
+            self.start_worker(&updated).inspect_err(|e| {
+                self.last_errors
+                    .write()
+                    .insert(plugin_id.to_string(), e.to_string());
+            })?;
+        }
+        Ok(())
     }
 
     /// Activate all installed plugins whose persisted `enabled` flag is `true`.
@@ -2025,6 +2142,7 @@ impl PluginManager {
                 settings_file,
                 Arc::clone(&self.secret_store),
                 self.effects_tx.clone(),
+                Arc::clone(&self.repaint_cb),
             )?),
             "native-ipc" => {
                 let env = self.addon_env.get(&id).cloned().unwrap_or_default();
@@ -2034,6 +2152,7 @@ impl PluginManager {
                     &env,
                     Arc::clone(&self.pendant_sink),
                     self.effects_tx.clone(),
+                    Arc::clone(&self.repaint_cb),
                     self.last_machine_status.read().clone(),
                 )?)
             }

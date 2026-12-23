@@ -317,7 +317,23 @@ pub fn job_extent_mm(
 }
 
 pub fn used_layers(doc: &Document) -> BTreeSet<i32> {
-    doc.parts.iter().map(|p| p.craft.layer).collect()
+    let mut layers = BTreeSet::new();
+    for p in &doc.parts {
+        if p.contours.is_empty() {
+            layers.insert(p.layer.unwrap_or(p.craft.layer));
+        } else {
+            for c in &p.contours {
+                let li = c
+                    .craft
+                    .as_ref()
+                    .map(|cr| cr.layer)
+                    .or(p.layer)
+                    .unwrap_or(p.craft.layer);
+                layers.insert(li);
+            }
+        }
+    }
+    layers
 }
 
 pub fn layer_is_defined(

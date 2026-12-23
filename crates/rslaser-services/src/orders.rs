@@ -29,7 +29,8 @@ pub enum OrderError {
     NotFound(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct OrderLine {
     pub id: String,
     pub file: String,
@@ -103,6 +104,13 @@ impl OrderBook {
             });
         }
         let bytes = std::fs::read(&p)?;
+        if bytes.is_empty() || std::str::from_utf8(&bytes).is_ok_and(|s| s.trim().is_empty()) {
+            return Ok(Self {
+                path: Some(p),
+                lines: Vec::new(),
+                load_error: None,
+            });
+        }
         match serde_json::from_slice::<OrderBookFile>(&bytes) {
             Ok(parsed) => Ok(Self {
                 path: Some(p),
@@ -110,9 +118,7 @@ impl OrderBook {
                 load_error: None,
             }),
             Err(err) => {
-                let mut bad = p.as_os_str().to_os_string();
-                bad.push(".bad");
-                let _ = std::fs::rename(&p, PathBuf::from(bad));
+                quarantine_bad_file(&p);
                 Ok(Self {
                     path: Some(p),
                     lines: Vec::new(),
@@ -226,6 +232,22 @@ impl OrderBook {
         tmp.persist(path).map_err(|e| OrderError::Io(e.error))?;
         Ok(())
     }
+}
+
+fn quarantine_bad_file(path: &Path) {
+    let mut bad = path.as_os_str().to_os_string();
+    bad.push(".bad");
+    let mut dest = PathBuf::from(bad);
+    if dest.exists() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let mut alt = path.as_os_str().to_os_string();
+        alt.push(format!(".bad.{ts}"));
+        dest = PathBuf::from(alt);
+    }
+    let _ = std::fs::rename(path, dest);
 }
 
 fn normalize_material(material: &str) -> String {

@@ -301,9 +301,10 @@ fn labels_polylabel_qr_and_pdf14_exact_metrics() {
     assert!((pl_l.center.x - exp_l["center"][0]["v"].as_f64().unwrap()).abs() < 1e-6);
     assert!((pl_l.center.y - exp_l["center"][1]["v"].as_f64().unwrap()).abs() < 1e-6);
     assert_eq!(
-        pl_l.strokes.len(),
+        pl_l.polylines.len(),
         exp_l["n_strokes"].as_u64().unwrap() as usize
     );
+    assert_eq!(pl_l.strokes.len(), 9);
 
     let pl_sh = place_text(&sq_hole, "A").unwrap();
     let exp_sh = &lv["polylabel_sq_hole"];

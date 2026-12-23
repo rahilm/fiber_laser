@@ -1028,6 +1028,8 @@ impl MachineApi for UiController {
         self.gen_ctr.fetch_add(1, Ordering::SeqCst);
         self.cancel.store(true, Ordering::SeqCst);
         let _ = self.sup.safe_halt(reason, false, true);
+        self.inner.lock().breakpoint = None;
+        self.fsm.job_ended(reason, true);
         self.publish_snapshot();
     }
     fn operator_action(&self, what: &str) {
@@ -1254,10 +1256,15 @@ impl MachineApi for UiController {
     fn pause(&self) {
         self.hold.store(true, Ordering::SeqCst);
         let _ = self.sup.safe_halt("pause", true, false);
+        let has_bp = self.inner.lock().breakpoint.is_some();
+        self.fsm.job_paused(has_bp);
+        self.publish_snapshot();
     }
     fn resume(&self, mode: &str, document: Option<&Document>) {
         let _ = (mode, document);
         self.hold.store(false, Ordering::SeqCst);
+        self.fsm.job_resumed();
+        self.publish_snapshot();
     }
     fn stop(&self, wait: bool) {
         self.gen_ctr.fetch_add(1, Ordering::SeqCst);
@@ -1266,6 +1273,8 @@ impl MachineApi for UiController {
         if wait {
             let _ = self.wait_job(Duration::from_secs(2));
         }
+        self.inner.lock().breakpoint = None;
+        self.fsm.job_ended("stopped", true);
         self.lifecycle.end_job(
             "stop",
             &[

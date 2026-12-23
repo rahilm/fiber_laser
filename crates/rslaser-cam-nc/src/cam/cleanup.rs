@@ -218,7 +218,7 @@ pub fn cleanup_document(doc: &mut Document, params: &CleanupParams) -> CleanupRe
                 cs.push(nc);
             }
         }
-        if !cs.is_empty() {
+        if !cs.is_empty() || p.raster.is_some() {
             per_part.push((pi, cs));
         }
     }
@@ -253,6 +253,9 @@ pub fn cleanup_document(doc: &mut Document, params: &CleanupParams) -> CleanupRe
             {
                 continue;
             }
+            if flat[i].1.closed != flat[j].1.closed {
+                continue;
+            }
             if lens[i] > lens[j] + 10.0 * gate {
                 continue;
             }
@@ -275,11 +278,15 @@ pub fn cleanup_document(doc: &mut Document, params: &CleanupParams) -> CleanupRe
     // Step 3: chain open contours & optionally remove zero-area closed contours per part.
     let mut new_parts: Vec<Part> = Vec::with_capacity(per_part.len());
     for (slot, (pi, _)) in per_part.into_iter().enumerate() {
-        if survivors[slot].is_empty() {
+        let has_raster = doc.parts[pi].raster.is_some();
+        if survivors[slot].is_empty() && !has_raster {
             continue;
         }
-        let (mut joined, closed_now) =
-            merge_connected(std::mem::take(&mut survivors[slot]), params.close_tol);
+        let (mut joined, closed_now) = if survivors[slot].is_empty() {
+            (Vec::new(), 0)
+        } else {
+            merge_connected(std::mem::take(&mut survivors[slot]), params.close_tol)
+        };
         report.closed_contours += closed_now;
         if params.remove_zero_area {
             let before = joined.len();
@@ -292,7 +299,7 @@ pub fn cleanup_document(doc: &mut Document, params: &CleanupParams) -> CleanupRe
             });
             report.removed_tiny += before - joined.len();
         }
-        if !joined.is_empty() {
+        if !joined.is_empty() || has_raster {
             let mut part = doc.parts[pi].clone();
             part.contours = joined;
             new_parts.push(part);

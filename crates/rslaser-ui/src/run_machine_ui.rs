@@ -5,13 +5,12 @@
 //! merged alarm history with UTC timestamps & remedies, and guarded firmware upgrade).
 
 use crate::dialogs_wizards::WizardKind;
+use crate::icons;
 use crate::plugin_host_ui::{
     PluginHostUiState, render_plugin_panel_inline, show_slot_contribution_pill,
 };
-use crate::safety_chrome::{
-    ARMED_AMBER, HoldToFireButton, JogPad, STOP_RED_FILL, SafetyChromeEvent,
-};
-use crate::shell::format_machine_coord_ltr;
+use crate::safety_chrome::{HoldToFireButton, JogPad, STOP_RED_FILL, SafetyChromeEvent};
+use crate::shell::{ThemeTokens, current_theme_from_ctx, format_machine_coord_ltr, state_tokens};
 use crate::widgets::CurvePlot;
 use crate::workspaces::MachineConnectionView;
 use egui::{
@@ -510,11 +509,13 @@ impl ScrubberState {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 let play_label = if self.playing { "Pause" } else { "Play" };
-                let play_btn = ui.add_enabled(
-                    !contours.is_empty(),
-                    egui::Button::new(RichText::new(play_label).strong())
-                        .min_size(vec2(64.0, 30.0)),
-                );
+                let play_btn = ui
+                    .add_enabled(
+                        !contours.is_empty(),
+                        egui::Button::new(RichText::new(play_label).strong())
+                            .min_size(vec2(64.0, 30.0)),
+                    )
+                    .on_disabled_hover_text("Load a drawing with contours to preview");
                 play_btn.widget_info(|| {
                     WidgetInfo::labeled(
                         Role::Button,
@@ -537,6 +538,7 @@ impl ScrubberState {
                 if ui
                     .add_enabled(!contours.is_empty(), egui::Button::new("|<"))
                     .on_hover_text("Previous contour")
+                    .on_disabled_hover_text("Load a drawing with contours first")
                     .clicked()
                 {
                     let cur_idx = self.current_contour_flat_index(contours).unwrap_or(0);
@@ -549,6 +551,7 @@ impl ScrubberState {
                 if ui
                     .add_enabled(!contours.is_empty(), egui::Button::new(">|"))
                     .on_hover_text("Next contour")
+                    .on_disabled_hover_text("Load a drawing with contours first")
                     .clicked()
                 {
                     let cur_idx = self.current_contour_flat_index(contours).unwrap_or(0);
@@ -798,6 +801,22 @@ pub fn show_run_cockpit(
     let len_is_in = state.units.length.eq_ignore_ascii_case("in");
     let len_mul = if len_is_in { 1.0 / 25.4 } else { 1.0 };
     let len_unit = if len_is_in { "in" } else { "mm" };
+    let theme = current_theme_from_ctx(ui.ctx());
+    let tokens = ThemeTokens::for_theme(theme);
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            egui::Id::unique("rslaser_live_speed_unit"),
+            state.units.speed.clone(),
+        );
+    });
+    let is_running = matches!(safety_state, SafetyState::Running { .. });
+    let is_cutting = matches!(safety_state, SafetyState::Running { armed: true });
+    let is_paused = matches!(safety_state, SafetyState::Paused { .. });
+    let is_armed = safety_state.is_armed();
+    let is_fault = matches!(safety_state, SafetyState::Fault(_));
+    let is_offline = matches!(safety_state, SafetyState::Offline { .. });
+    let start_or_motion_allowed = !is_offline && !is_fault && !is_cutting && !is_paused;
+
     if state.loaded_material_draft.is_empty() && !card.material.is_empty() {
         state.loaded_material_draft = card.material.clone();
     }
@@ -826,6 +845,13 @@ pub fn show_run_cockpit(
                     .unwrap_or("Untitled");
                 let summary = if doc.parts.is_empty() {
                     "No document loaded · 0 contours".to_string()
+                } else if len_is_in {
+                    format!(
+                        "{first_part} · {} part(s) · {} contours · {:.1} in path",
+                        doc.parts.len(),
+                        contours.len(),
+                        total_len_mm * len_mul
+                    )
                 } else {
                     format!(
                         "{first_part} · {} part(s) · {} contours · {:.1} m path",
@@ -839,7 +865,7 @@ pub fn show_run_cockpit(
 
             // Interactive RunCanvas rendering cached Document contours, rapid moves,
             // active contour split at head, scroll-zoom, pan & Fit button.
-            if let Some(sel) = show_real_run_canvas(
+            let (sel_opt, empty_cta) = show_real_run_canvas(
                 ui,
                 doc,
                 &contours,
@@ -853,16 +879,31 @@ pub fn show_run_cockpit(
                 state.scrubber.selected_contour,
                 state.laser_firing,
                 is_live_running,
-            ) {
+            );
+            if let Some(sel) = sel_opt {
                 state.scrubber.selected_contour = Some(sel);
+            }
+            if let Some(cta) = empty_cta {
+                *action = Some(cta);
             }
 
             // Contour recut / resume controls
             ui.horizontal_wrapped(|ui| {
                 let (sel_pi, sel_ci) = state.scrubber.selected_contour.unwrap_or((0, 0));
                 let has_sel = !contours.is_empty();
+                let contour_enabled = has_sel && !is_offline && !is_fault && !is_running;
+                let contour_disabled_reason = if !has_sel {
+                    "Load a drawing with contours first"
+                } else if is_offline {
+                    "Connect controller first"
+                } else if is_fault {
+                    "Reset active fault first"
+                } else {
+                    "Stop active job first"
+                };
                 if ui
-                    .add_enabled(has_sel, egui::Button::new("Cut this contour again"))
+                    .add_enabled(contour_enabled, egui::Button::new("Cut this contour again"))
+                    .on_disabled_hover_text(contour_disabled_reason)
                     .clicked()
                 {
                     state.active_resume_mode = ResumeMode::RecutSingle;
@@ -872,7 +913,8 @@ pub fn show_run_cockpit(
                     });
                 }
                 if ui
-                    .add_enabled(has_sel, egui::Button::new("Resume here"))
+                    .add_enabled(contour_enabled, egui::Button::new("Resume here"))
+                    .on_disabled_hover_text(contour_disabled_reason)
                     .clicked()
                 {
                     state.active_resume_mode = ResumeMode::ResumeHere;
@@ -883,7 +925,8 @@ pub fn show_run_cockpit(
                     });
                 }
                 if ui
-                    .add_enabled(has_sel, egui::Button::new("Contour start"))
+                    .add_enabled(contour_enabled, egui::Button::new("Contour start"))
+                    .on_disabled_hover_text(contour_disabled_reason)
                     .clicked()
                 {
                     state.active_resume_mode = ResumeMode::ContourStart;
@@ -894,7 +937,8 @@ pub fn show_run_cockpit(
                     });
                 }
                 if ui
-                    .add_enabled(has_sel, egui::Button::new("Cut remaining"))
+                    .add_enabled(contour_enabled, egui::Button::new("Cut remaining"))
+                    .on_disabled_hover_text(contour_disabled_reason)
                     .clicked()
                 {
                     state.active_resume_mode = ResumeMode::CutRemaining;
@@ -960,32 +1004,32 @@ pub fn show_run_cockpit(
         // Live LTR-isolated XYZ position readout (dimmed when offline)
         let dim = !connected;
         let coord_color = if dim {
-            Color32::from_gray(130)
+            tokens.muted
         } else {
             ui.visuals().strong_text_color()
         };
-        ui.horizontal(|ui| {
-            ui.heading("Position (LTR)");
+        ui.horizontal_wrapped(|ui| {
+            ui.heading("Position");
             if homed {
                 ui.label(
                     RichText::new("[Homed]")
                         .small()
                         .strong()
-                        .color(Color32::from_rgb(0x66, 0xBB, 0x6A)),
+                        .color(tokens.success),
                 );
             } else {
                 ui.label(
                     RichText::new("[Not homed]")
                         .small()
                         .strong()
-                        .color(Color32::from_rgb(0xE6, 0x9F, 0x00)),
+                        .color(tokens.warning),
                 );
             }
             if dim {
                 ui.label(
                     RichText::new("OFFLINE (stale)")
                         .small()
-                        .color(Color32::from_rgb(0xEF, 0x53, 0x50)),
+                        .color(tokens.danger),
                 );
             }
         });
@@ -1010,68 +1054,189 @@ pub fn show_run_cockpit(
 
         ui.separator();
 
-        // Primary touch-first action buttons routing through RunMachineAction -> MachineApi
-        let is_running = matches!(safety_state, SafetyState::Running { .. });
-        let is_cutting = matches!(safety_state, SafetyState::Running { armed: true });
-        let is_paused = matches!(safety_state, SafetyState::Paused { .. });
-        let is_armed = safety_state.is_armed();
-        let is_fault = matches!(safety_state, SafetyState::Fault(_));
-        let is_offline = matches!(safety_state, SafetyState::Offline { .. });
+        // Unmistakable ISA-101 mode/arming status pill right above Start Cut
+        let (pill_kind, pill_icon, pill_text) = if is_fault {
+            ("FAULT", "alert-triangle", "FAULT LATCHED")
+        } else if is_offline {
+            ("OFFLINE", "plug-x", "OFFLINE")
+        } else if is_paused {
+            ("HOLD", "player-pause", "HOLD — Click Resume or Stop")
+        } else if is_cutting {
+            ("RUNNING", "flame", "CUTTING — LIVE LASER EMISSION")
+        } else if is_running {
+            ("DRY-RUN", "route", "DRY RUN ACTIVE")
+        } else if is_armed {
+            ("ARMED", "bolt", "ARMED — LIVE LASER EMISSION")
+        } else {
+            ("DISARMED", "shield-check", "DISARMED — Start runs Dry Run")
+        };
+        let (pill_bg, pill_fg) = state_tokens(theme, pill_kind);
+        icons::state_chip(ui, pill_icon, pill_text, pill_bg, pill_fg, 16.0);
+        ui.add_space(4.0);
 
-        let start_btn = egui::Button::new(RichText::new("Start Cut").strong().size(18.0))
-            .min_size(vec2(172.0, 58.0));
-        let sresp = ui.add_enabled(!is_offline && !is_fault && !is_cutting, start_btn);
-        sresp.widget_info(|| {
-            WidgetInfo::labeled(
-                Role::Button,
-                !is_offline && !is_fault && !is_cutting,
-                "Start Cut",
+        if is_fault {
+            let reset_resp = icons::icon_text_button(
+                ui,
+                "refresh",
+                18.0,
+                RichText::new("Reset Alarm")
+                    .strong()
+                    .color(tokens.on_danger),
+                tokens.on_danger,
+                vec2(172.0, 48.0),
+                Some(tokens.danger_fill),
+                Some(Stroke::new(1.5, tokens.on_danger)),
+                false,
             )
+            .on_hover_text("Clear latched fault and restore machine to Disarmed");
+            reset_resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Reset Alarm"));
+            if reset_resp.clicked() {
+                *action = Some(RunMachineAction::ResetFault);
+            }
+            ui.add_space(4.0);
+        }
+
+        let start_disabled_reason = if is_offline {
+            "Connect controller first"
+        } else if is_fault {
+            "Reset active fault first"
+        } else if is_paused {
+            "Job is paused — click Resume or Stop"
+        } else {
+            "Stop active job first"
+        };
+        let offline_or_fault_reason = if is_offline {
+            "Connect controller first"
+        } else {
+            "Reset active fault first"
+        };
+
+        let sresp = ui
+            .add_enabled_ui(start_or_motion_allowed, |ui| {
+                icons::icon_text_button(
+                    ui,
+                    "player-play",
+                    22.0,
+                    RichText::new("Start Cut").strong().size(18.0),
+                    if is_armed {
+                        tokens.danger
+                    } else {
+                        tokens.success
+                    },
+                    vec2(172.0, 58.0),
+                    None,
+                    if is_armed {
+                        Some(Stroke::new(2.0, tokens.danger))
+                    } else {
+                        None
+                    },
+                    false,
+                )
+            })
+            .inner
+            .on_hover_text(if is_armed {
+                "Start LIVE laser cutting job (F5)"
+            } else {
+                "Start job — runs Dry Run while disarmed (F5)"
+            })
+            .on_disabled_hover_text(start_disabled_reason);
+        sresp.widget_info(|| {
+            WidgetInfo::labeled(Role::Button, start_or_motion_allowed, "Start Cut")
         });
         if sresp.clicked() {
             *action = Some(RunMachineAction::Command("run.start".to_string()));
         }
 
         ui.horizontal_wrapped(|ui| {
-            let frame_resp = ui.add_enabled(
-                !is_offline && !is_fault && !is_running,
-                egui::Button::new("Frame").min_size(vec2(82.0, 48.0)),
-            );
+            let frame_resp = ui
+                .add_enabled_ui(start_or_motion_allowed, |ui| {
+                    icons::icon_text_button(
+                        ui,
+                        "frame",
+                        18.0,
+                        "Frame",
+                        tokens.text,
+                        vec2(88.0, 48.0),
+                        None,
+                        None,
+                        false,
+                    )
+                })
+                .inner
+                .on_hover_text("Trace bounding box with laser off (F6)")
+                .on_disabled_hover_text(start_disabled_reason);
             frame_resp.widget_info(|| {
-                WidgetInfo::labeled(
-                    Role::Button,
-                    !is_offline && !is_fault && !is_running,
-                    "Frame",
-                )
+                WidgetInfo::labeled(Role::Button, start_or_motion_allowed, "Frame")
             });
             if frame_resp.clicked() {
                 *action = Some(RunMachineAction::Command("run.frame".to_string()));
             }
 
-            let dry_resp = ui.add_enabled(
-                !is_offline && !is_fault && !is_running,
-                egui::Button::new("Dry Run").min_size(vec2(82.0, 48.0)),
-            );
+            let dry_resp = ui
+                .add_enabled_ui(start_or_motion_allowed, |ui| {
+                    icons::icon_text_button(
+                        ui,
+                        "route",
+                        18.0,
+                        "Dry Run",
+                        tokens.text,
+                        vec2(92.0, 48.0),
+                        None,
+                        None,
+                        false,
+                    )
+                })
+                .inner
+                .on_hover_text("Run full toolpath with laser locked off (Shift+F6)")
+                .on_disabled_hover_text(start_disabled_reason);
             dry_resp.widget_info(|| {
-                WidgetInfo::labeled(
-                    Role::Button,
-                    !is_offline && !is_fault && !is_running,
-                    "Dry Run",
-                )
+                WidgetInfo::labeled(Role::Button, start_or_motion_allowed, "Dry Run")
             });
             if dry_resp.clicked() {
                 *action = Some(RunMachineAction::Command("run.dry_run".to_string()));
             }
 
+            let arm_enabled = !is_offline && !is_fault;
             let arm_lbl = if is_armed { "Disarm" } else { "Arm" };
-            let arm_btn = if is_armed {
-                egui::Button::new(RichText::new(arm_lbl).strong().color(Color32::BLACK))
-                    .fill(ARMED_AMBER)
-                    .min_size(vec2(76.0, 48.0))
-            } else {
-                egui::Button::new(arm_lbl).min_size(vec2(76.0, 48.0))
-            };
-            if ui.add_enabled(!is_offline && !is_fault, arm_btn).clicked() {
+            let arm_icon = if is_armed { "bolt-off" } else { "bolt" };
+            let (armed_bg, armed_fg) = state_tokens(theme, "ARMED");
+            let arm_resp = ui
+                .add_enabled_ui(arm_enabled, |ui| {
+                    if is_armed {
+                        icons::icon_text_button(
+                            ui,
+                            arm_icon,
+                            18.0,
+                            RichText::new(arm_lbl).strong().color(armed_fg),
+                            armed_fg,
+                            vec2(88.0, 48.0),
+                            Some(armed_bg),
+                            Some(Stroke::new(1.5, armed_fg)),
+                            false,
+                        )
+                    } else {
+                        icons::icon_text_button(
+                            ui,
+                            arm_icon,
+                            18.0,
+                            arm_lbl,
+                            tokens.text,
+                            vec2(78.0, 48.0),
+                            None,
+                            None,
+                            false,
+                        )
+                    }
+                })
+                .inner
+                .on_hover_text(if is_armed {
+                    "Disarm laser output"
+                } else {
+                    "Arm laser for live emission"
+                })
+                .on_disabled_hover_text(offline_or_fault_reason);
+            arm_resp.widget_info(|| WidgetInfo::labeled(Role::Button, arm_enabled, arm_lbl));
+            if arm_resp.clicked() {
                 *action = Some(RunMachineAction::Command(
                     if is_armed { "run.disarm" } else { "run.arm" }.to_string(),
                 ));
@@ -1079,28 +1244,64 @@ pub fn show_run_cockpit(
         });
 
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(
-                    is_running,
-                    egui::Button::new("Hold").min_size(vec2(78.0, 40.0)),
-                )
-                .clicked()
-            {
+            let hold_resp = ui
+                .add_enabled_ui(is_running, |ui| {
+                    icons::icon_text_button(
+                        ui,
+                        "player-pause",
+                        16.0,
+                        "Hold",
+                        tokens.warning,
+                        vec2(82.0, 42.0),
+                        None,
+                        None,
+                        false,
+                    )
+                })
+                .inner
+                .on_hover_text("Pause active motion (Space)")
+                .on_disabled_hover_text("Only available while a job or dry run is running");
+            hold_resp.widget_info(|| WidgetInfo::labeled(Role::Button, is_running, "Hold"));
+            if hold_resp.clicked() {
                 *action = Some(RunMachineAction::Command("run.hold".to_string()));
             }
-            if ui
-                .add_enabled(
-                    is_paused,
-                    egui::Button::new("Resume").min_size(vec2(78.0, 40.0)),
-                )
-                .clicked()
-            {
+
+            let resume_resp = ui
+                .add_enabled_ui(is_paused, |ui| {
+                    icons::icon_text_button(
+                        ui,
+                        "player-play",
+                        16.0,
+                        "Resume",
+                        tokens.success,
+                        vec2(92.0, 42.0),
+                        None,
+                        None,
+                        false,
+                    )
+                })
+                .inner
+                .on_hover_text("Resume paused job (F5)")
+                .on_disabled_hover_text("Only available while the job is paused (Hold)");
+            resume_resp.widget_info(|| WidgetInfo::labeled(Role::Button, is_paused, "Resume"));
+            if resume_resp.clicked() {
                 *action = Some(RunMachineAction::Command("run.resume".to_string()));
             }
-            let stop_btn = egui::Button::new(RichText::new("Stop").strong().color(Color32::WHITE))
-                .fill(STOP_RED_FILL)
-                .min_size(vec2(82.0, 40.0));
-            if ui.add(stop_btn).clicked() {
+
+            let stop_resp = icons::icon_text_button(
+                ui,
+                "player-stop",
+                18.0,
+                RichText::new("Stop").strong().color(Color32::WHITE),
+                Color32::WHITE,
+                vec2(88.0, 42.0),
+                Some(STOP_RED_FILL),
+                Some(Stroke::new(1.5, Color32::WHITE)),
+                false,
+            )
+            .on_hover_text("Emergency Stop (Esc / F12)");
+            stop_resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Stop"));
+            if stop_resp.clicked() {
                 *action = Some(RunMachineAction::Command("run.stop".to_string()));
             }
         });
@@ -1127,9 +1328,13 @@ pub fn show_run_cockpit(
                 card.material.clone()
             };
             let thk_txt = if card.thickness_mm > 0.0 {
-                format!("{:.1} mm", card.thickness_mm)
+                if len_is_in {
+                    format!("{:.3} in", card.thickness_mm * len_mul)
+                } else {
+                    format!("{:.1} mm", card.thickness_mm)
+                }
             } else {
-                "— mm".to_string()
+                format!("— {len_unit}")
             };
             ui.label(format!("Sheet: {size_txt} · {mat_txt} · {thk_txt}"));
             let gas_txt = if card.gas.is_empty() {
@@ -1148,21 +1353,21 @@ pub fn show_run_cockpit(
                 ui.label(
                     RichText::new("[OK] Loaded sheet verified")
                         .small()
-                        .color(Color32::from_rgb(0x66, 0xBB, 0x6A)),
+                        .color(tokens.success),
                 );
             } else if !card.mismatch_reasons.is_empty() {
                 for r in &card.mismatch_reasons {
                     ui.label(
                         RichText::new(format!("[X] {r}"))
                             .small()
-                            .color(Color32::from_rgb(0xEF, 0x53, 0x50)),
+                            .color(tokens.danger),
                     );
                 }
             } else {
                 ui.label(
                     RichText::new("[!] Sheet not yet confirmed")
                         .small()
-                        .color(Color32::from_rgb(0xE6, 0x9F, 0x00)),
+                        .color(tokens.warning),
                 );
             }
 
@@ -1174,14 +1379,22 @@ pub fn show_run_cockpit(
                         .desired_width(92.0),
                 );
                 mat_r.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Loaded material"));
+                let mut disp_thk = state.loaded_thickness_draft * len_mul;
                 let thk_r = ui.add(
-                    egui::DragValue::new(&mut state.loaded_thickness_draft)
-                        .range(0.0..=100.0)
-                        .speed(0.1)
-                        .suffix(" mm"),
+                    egui::DragValue::new(&mut disp_thk)
+                        .range(0.0..=(100.0 * len_mul))
+                        .speed(0.1 * len_mul)
+                        .suffix(format!(" {len_unit}")),
                 );
+                if thk_r.changed() {
+                    state.loaded_thickness_draft = (disp_thk / len_mul).clamp(0.0, 100.0);
+                }
                 thk_r.widget_info(|| {
-                    WidgetInfo::labeled(Role::SpinButton, true, "Loaded thickness (mm)")
+                    WidgetInfo::labeled(
+                        Role::SpinButton,
+                        true,
+                        format!("Loaded thickness ({len_unit})"),
+                    )
                 });
                 if ui.small_button("Confirm Sheet").clicked() {
                     *action = Some(RunMachineAction::ConfirmSheet {
@@ -1201,7 +1414,7 @@ pub fn show_run_cockpit(
                     ui.label(
                         RichText::new("Audited override (900 s TTL):")
                             .small()
-                            .color(Color32::from_rgb(0xE6, 0x9F, 0x00)),
+                            .color(tokens.warning),
                     );
                     let ov_r = ui.add(
                         egui::TextEdit::singleline(&mut state.override_reason)
@@ -1214,6 +1427,7 @@ pub fn show_run_cockpit(
                     let can_override = !state.override_reason.trim().is_empty();
                     if ui
                         .add_enabled(can_override, egui::Button::new("Confirm Override"))
+                        .on_disabled_hover_text("Enter a reason for overriding the mismatch")
                         .clicked()
                     {
                         *action = Some(RunMachineAction::OverrideMaterialMismatch {
@@ -1241,10 +1455,10 @@ pub fn show_run_cockpit(
             } else {
                 egui::ScrollArea::vertical()
                     .id_salt("run_queue_scroll")
-                    .max_height(120.0)
+                    .max_height(140.0)
                     .show(ui, |ui| {
                         for (idx, entry) in queue.entries().iter().enumerate() {
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 let status_tag = match entry.status {
                                     QueueStatus::Pending => "Pending",
                                     QueueStatus::Running => "Running",
@@ -1253,25 +1467,49 @@ pub fn show_run_cockpit(
                                     QueueStatus::Skipped => "Skipped",
                                     QueueStatus::Interrupted => "Interrupted",
                                 };
+                                let q_thk = if len_is_in {
+                                    format!("{:.3} in", entry.thickness_mm * len_mul)
+                                } else {
+                                    format!("{:.1} mm", entry.thickness_mm)
+                                };
                                 ui.label(
                                     RichText::new(format!(
-                                        "{}. {} ({} {:.1}mm · {}/{}) [{status_tag}]",
+                                        "{}. {} ({} {q_thk} · {}/{}) [{status_tag}]",
                                         idx + 1,
                                         entry.name,
                                         entry.material,
-                                        entry.thickness_mm,
                                         entry.sheets_done,
                                         entry.sheets_total
                                     ))
                                     .small(),
                                 );
                                 if idx > 0
-                                    && ui.small_button("^").on_hover_text("Move up").clicked()
+                                    && icons::icon_only_button(
+                                        ui,
+                                        "arrow-up",
+                                        14.0,
+                                        "Move up",
+                                        tokens.text,
+                                        vec2(24.0, 22.0),
+                                        false,
+                                    )
+                                    .on_hover_text("Move up")
+                                    .clicked()
                                 {
                                     *action = Some(RunMachineAction::QueueMoveUp(entry.id.clone()));
                                 }
                                 if idx + 1 < queue.entries().len()
-                                    && ui.small_button("v").on_hover_text("Move down").clicked()
+                                    && icons::icon_only_button(
+                                        ui,
+                                        "arrow-down",
+                                        14.0,
+                                        "Move down",
+                                        tokens.text,
+                                        vec2(24.0, 22.0),
+                                        false,
+                                    )
+                                    .on_hover_text("Move down")
+                                    .clicked()
                                 {
                                     *action =
                                         Some(RunMachineAction::QueueMoveDown(entry.id.clone()));
@@ -1339,6 +1577,7 @@ pub fn show_run_cockpit(
                     let can_act = selected_id.is_some();
                     if ui
                         .add_enabled(can_act, egui::Button::new("Approve"))
+                        .on_disabled_hover_text("Select a pending intake item first")
                         .clicked()
                         && let Some(id) = selected_id.clone()
                     {
@@ -1346,6 +1585,7 @@ pub fn show_run_cockpit(
                     }
                     if ui
                         .add_enabled(can_act, egui::Button::new("Reject"))
+                        .on_disabled_hover_text("Select a pending intake item first")
                         .clicked()
                         && let Some(id) = selected_id
                     {
@@ -1421,7 +1661,7 @@ fn show_real_run_canvas(
     selected: Option<(usize, usize)>,
     laser_firing: bool,
     live_running: bool,
-) -> Option<(usize, usize)> {
+) -> (Option<(usize, usize)>, Option<RunMachineAction>) {
     let size = vec2(
         ui.available_width().max(260.0),
         ui.available_height().clamp(240.0, 420.0),
@@ -1540,14 +1780,31 @@ fn show_real_run_canvas(
     let pending_col = Color32::from_rgb(0x4D, 0x8F, 0xF0);
     let idle_col = Color32::from_gray(165);
 
+    let mut empty_cta: Option<RunMachineAction> = None;
     if contours.is_empty() {
+        let msg_pos = pos2(rect.center().x, rect.center().y - 18.0);
         p.text(
-            rect.center(),
+            msg_pos,
             Align2::CENTER_CENTER,
             "No contours in active document.\nOpen or import a drawing in Design or Nest.",
             FontId::proportional(13.0),
-            Color32::from_gray(145),
+            Color32::from_gray(190),
         );
+        let cta_rect = Rect::from_center_size(
+            pos2(rect.center().x, rect.center().y + 26.0),
+            vec2(rect.width().clamp(180.0, 260.0), 34.0),
+        );
+        ui.scope_builder(egui::UiBuilder::new().max_rect(cta_rect), |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.add_space(((cta_rect.width() - 210.0) * 0.5).max(0.0));
+                if ui.button("Go to Design").clicked() {
+                    empty_cta = Some(RunMachineAction::Command("workspace.design".to_string()));
+                }
+                if ui.button("Import CAD").clicked() {
+                    empty_cta = Some(RunMachineAction::Command("file.import".to_string()));
+                }
+            });
+        });
     } else {
         for c in contours {
             let pts: Vec<Pos2> = c.points_mm.iter().map(|&[x, y]| to_px(x, y)).collect();
@@ -1679,7 +1936,7 @@ fn show_real_run_canvas(
         *pan = egui::Vec2::ZERO;
     }
 
-    clicked_contour
+    (clicked_contour, empty_cta)
 }
 
 fn dist_point_to_seg(pt: Pos2, a: Pos2, b: Pos2) -> f32 {
@@ -1934,6 +2191,7 @@ impl ParamEditorState {
     pub fn show(&mut self, ui: &mut egui::Ui, mode: UserMode) -> Option<RunMachineAction> {
         let mut action = None;
         let editable = mode == UserMode::Service;
+        let tokens = ThemeTokens::for_theme(current_theme_from_ctx(ui.ctx()));
         self.ensure_filtered();
 
         ui.horizontal_wrapped(|ui| {
@@ -1943,7 +2201,7 @@ impl ParamEditorState {
             ));
             if !editable {
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(0x4A, 0x35, 0x05))
+                    .fill(tokens.warning_fill)
                     .corner_radius(CornerRadius::same(4))
                     .inner_margin(egui::Margin::symmetric(8, 3))
                     .show(ui, |ui| {
@@ -1953,7 +2211,7 @@ impl ParamEditorState {
                             )
                             .small()
                             .strong()
-                            .color(Color32::from_rgb(0xFF, 0xB7, 0x4D)),
+                            .color(tokens.on_warning),
                         );
                     });
             }
@@ -1986,6 +2244,7 @@ impl ParamEditorState {
             }
             if ui
                 .add_enabled(editable, egui::Button::new("Import XML"))
+                .on_disabled_hover_text("Unlock Service mode to import machine parameters")
                 .clicked()
             {
                 action = Some(RunMachineAction::ImportParamsXml);
@@ -2012,7 +2271,7 @@ impl ParamEditorState {
                 ui.label(
                     RichText::new(format!("{} pending edit(s)", diffs.len()))
                         .strong()
-                        .color(Color32::from_rgb(0xE6, 0x9F, 0x00)),
+                        .color(tokens.warning),
                 );
                 if ui.button("Write / Apply Changes").clicked() {
                     self.show_diff_modal = true;
@@ -2053,7 +2312,7 @@ impl ParamEditorState {
                             vec2(170.0, row_h - 2.0),
                             egui::Label::new(RichText::new(&def.key).monospace().small().color(
                                 if dirty {
-                                    Color32::from_rgb(0xFF, 0xB3, 0x00)
+                                    tokens.warning
                                 } else {
                                     ui.visuals().strong_text_color()
                                 },
@@ -2065,12 +2324,14 @@ impl ParamEditorState {
                             egui::Label::new(RichText::new(&def.category).small().weak())
                                 .truncate(),
                         );
-                        let resp = ui.add_enabled(
-                            editable,
-                            egui::TextEdit::singleline(&mut val_buf)
-                                .id(egui::Id::unique(("param_editor_val", entry_idx)))
-                                .desired_width(110.0),
-                        );
+                        let resp = ui
+                            .add_enabled(
+                                editable,
+                                egui::TextEdit::singleline(&mut val_buf)
+                                    .id(egui::Id::unique(("param_editor_val", entry_idx)))
+                                    .desired_width(110.0),
+                            )
+                            .on_disabled_hover_text("Unlock Service mode to edit parameters");
                         let p_lbl = format!("Parameter {} value", def.key);
                         resp.widget_info(move || {
                             WidgetInfo::labeled(Role::TextInput, editable, p_lbl.clone())
@@ -2123,7 +2384,7 @@ impl ParamEditorState {
                                             RichText::new(&d.new_value)
                                                 .monospace()
                                                 .small()
-                                                .color(Color32::from_rgb(0xFF, 0xB3, 0x00)),
+                                                .color(tokens.warning),
                                         );
                                         ui.end_row();
                                     }
@@ -2316,6 +2577,22 @@ pub fn show_machine_workspace_full(
     dt_s: f64,
 ) -> Option<RunMachineAction> {
     let mut action = None;
+    let tokens = ThemeTokens::for_theme(current_theme_from_ctx(ui.ctx()));
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            egui::Id::unique("rslaser_live_speed_unit"),
+            tabs_state.units.speed.clone(),
+        );
+    });
+    let live_safety_state = ui
+        .ctx()
+        .data(|d| d.get_temp::<SafetyState>(egui::Id::unique("rslaser_live_safety_state")));
+    let profile_switch_locked = live_safety_state.as_ref().map_or(hold_to_fire.armed, |s| {
+        matches!(
+            s,
+            SafetyState::Armed { .. } | SafetyState::Running { .. } | SafetyState::Paused { .. }
+        )
+    });
 
     // Tab definitions: Tab 4 (1,129-Param Editor) is viewable READ-ONLY in Engineer mode and editable in Service mode!
     let tabs: Vec<(&str, UserMode, bool)> = vec![
@@ -2377,31 +2654,31 @@ pub fn show_machine_workspace_full(
                             min_ms,
                             max_ms,
                         } => {
-                            format!("BoundedFifoMs ({default_ms} ms, range {min_ms}..{max_ms} ms)")
+                            format!("Timed FIFO buffer ({default_ms} ms, range {min_ms}..{max_ms} ms)")
                         }
                         BufferBoundModel::PlannerLookaheadCap {
                             default_ms,
                             rx_bytes,
-                        } => format!("PlannerLookaheadCap ({default_ms} ms, {rx_bytes} B RX)"),
-                        BufferBoundModel::AutonomousSpool { .. } => "AutonomousSpool".to_string(),
+                        } => format!(
+                            "Planner lookahead buffer ({default_ms} ms, {rx_bytes} B RX)"
+                        ),
+                        BufferBoundModel::AutonomousSpool { .. } => {
+                            "Autonomous controller spool".to_string()
+                        }
                         BufferBoundModel::ScanListChunk {
                             max_vectors_per_chunk,
                             max_chunk_ms,
                         } => format!(
-                            "ScanListChunk ({max_vectors_per_chunk} vectors, {max_chunk_ms} ms)"
+                            "Scan-list chunk buffer ({max_vectors_per_chunk} vectors, {max_chunk_ms} ms)"
                         ),
                     };
                     ui.label(bound_label);
                     ui.end_row();
                     ui.strong("Status");
                     ui.label(if connected {
-                        RichText::new("Connected")
-                            .strong()
-                            .color(Color32::from_rgb(0x66, 0xBB, 0x6A))
+                        RichText::new("Connected").strong().color(tokens.success)
                     } else {
-                        RichText::new("Disconnected")
-                            .strong()
-                            .color(Color32::from_rgb(0xEF, 0x53, 0x50))
+                        RichText::new("Disconnected").strong().color(tokens.danger)
                     });
                     ui.end_row();
                 });
@@ -2409,12 +2686,12 @@ pub fn show_machine_workspace_full(
             if let BufferBoundModel::AutonomousSpool { warning } = &conn.buffer_bound {
                 ui.add_space(6.0);
                 egui::Frame::group(ui.style())
-                    .fill(Color32::from_rgb(0x4A, 0x35, 0x05))
+                    .fill(tokens.warning_fill)
                     .show(ui, |ui| {
                         ui.label(
                             RichText::new(format!("WARNING (AutonomousSpool): {warning}"))
                                 .strong()
-                                .color(Color32::from_rgb(0xFF, 0xB7, 0x4D)),
+                                .color(tokens.on_warning),
                         );
                     });
             }
@@ -2425,11 +2702,15 @@ pub fn show_machine_workspace_full(
                     ui.strong("Switch machine profile:");
                     for (pid, pname, pkind) in &conn.profiles {
                         let selected = pid == &conn.active_profile_id;
-                        if ui
-                            .selectable_label(selected, format!("{pname} ({pkind})"))
-                            .clicked()
-                            && !selected
-                        {
+                        let resp = ui
+                            .add_enabled(
+                                !profile_switch_locked,
+                                egui::Button::selectable(selected, format!("{pname} ({pkind})")),
+                            )
+                            .on_disabled_hover_text(
+                                "Disarm and stop active jobs before switching profile",
+                            );
+                        if resp.clicked() && !selected {
                             action = Some(RunMachineAction::SwitchProfile(pid.clone()));
                         }
                     }
@@ -2453,6 +2734,7 @@ pub fn show_machine_workspace_full(
                 }
                 if ui
                     .add_enabled(connected, egui::Button::new("Disconnect"))
+                    .on_disabled_hover_text("Controller is already disconnected")
                     .clicked()
                 {
                     action = Some(RunMachineAction::Disconnect);
@@ -2689,9 +2971,9 @@ pub fn show_machine_workspace_full(
                 "in/min" => "in/min",
                 _ => "mm/s",
             };
-            let offline_col = Color32::from_rgb(0xE6, 0x9F, 0x00);
-            let fault_col = Color32::from_rgb(0xEF, 0x53, 0x50);
-            let ok_col = Color32::from_rgb(0x66, 0xBB, 0x6A);
+            let offline_col = tokens.warning;
+            let fault_col = tokens.danger;
+            let ok_col = tokens.success;
 
             match tabs_state.monitor_tab {
                 MonitorTab::Controller => {
@@ -2981,111 +3263,125 @@ pub fn show_machine_workspace_full(
 
         // Tab 5 — Alarm History & Guarded Firmware Upgrade
         _ => {
-            ui.heading("Alarm History & Device Updates");
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("Reset Fault").clicked() {
-                    action = Some(RunMachineAction::ResetFault);
-                }
-                if ui.button("Clear Alarms").clicked() {
-                    action = Some(RunMachineAction::ClearAlarms);
-                }
-            });
-            ui.separator();
+            egui::ScrollArea::vertical()
+                .id_salt("machine_tab5_scroll")
+                .show(ui, |ui| {
+                    ui.heading("Alarm History & Device Updates");
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Reset Fault").clicked() {
+                            action = Some(RunMachineAction::ResetFault);
+                        }
+                        if ui.button("Clear Alarms").clicked() {
+                            action = Some(RunMachineAction::ClearAlarms);
+                        }
+                    });
+                    ui.separator();
 
-            // Merge live active alarms + persisted AlarmHistory / Ledger alarms.jsonl rows
-            let mut rows: Vec<(u32, String, &'static str, String, String)> = Vec::new();
-            for a in active_alarms {
-                rows.push((
-                    a.code,
-                    a.text.clone(),
-                    alarm_remedy(a.code, &a.kind, &a.text),
-                    format_utc_timestamp(a.timestamp_s),
-                    "Active".to_string(),
-                ));
-            }
-            for h in alarm_history.newest_first() {
-                push_history_row_dedup(&mut rows, h);
-            }
+                    // Merge live active alarms + persisted AlarmHistory / Ledger alarms.jsonl rows
+                    let mut rows: Vec<(u32, String, &'static str, String, String)> = Vec::new();
+                    for a in active_alarms {
+                        rows.push((
+                            a.code,
+                            a.text.clone(),
+                            alarm_remedy(a.code, &a.kind, &a.text),
+                            format_utc_timestamp(a.timestamp_s),
+                            "Active".to_string(),
+                        ));
+                    }
+                    for h in alarm_history.newest_first() {
+                        push_history_row_dedup(&mut rows, h);
+                    }
 
-            if rows.is_empty() {
-                ui.label("No active or historical controller alarms.");
-            } else {
-                egui::ScrollArea::vertical()
-                    .id_salt("alarm_history_scroll")
-                    .max_height(260.0)
-                    .show(ui, |ui| {
-                        egui::Grid::new("alarm_history_grid")
-                            .num_columns(5)
-                            .striped(true)
-                            .spacing(vec2(12.0, 4.0))
+                    if rows.is_empty() {
+                        ui.label("No active or historical controller alarms.");
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .id_salt("alarm_history_scroll")
+                            .max_height(260.0)
                             .show(ui, |ui| {
-                                ui.strong("Code");
-                                ui.strong("Message");
-                                ui.strong("Remedy");
-                                ui.strong("Timestamp");
-                                ui.strong("Duration");
-                                ui.end_row();
-                                for (code, msg, remedy, ts, dur) in &rows {
-                                    ui.label(RichText::new(format!("{code}")).monospace());
-                                    ui.label(msg);
-                                    ui.label(RichText::new(*remedy).small());
-                                    ui.label(RichText::new(ts).monospace().small());
-                                    ui.label(RichText::new(dur).monospace().small());
-                                    ui.end_row();
-                                }
+                                egui::Grid::new("alarm_history_grid")
+                                    .num_columns(5)
+                                    .striped(true)
+                                    .spacing(vec2(12.0, 4.0))
+                                    .show(ui, |ui| {
+                                        ui.strong("Code");
+                                        ui.strong("Message");
+                                        ui.strong("Remedy");
+                                        ui.strong("Timestamp");
+                                        ui.strong("Duration");
+                                        ui.end_row();
+                                        for (code, msg, remedy, ts, dur) in &rows {
+                                            ui.label(RichText::new(format!("{code}")).monospace());
+                                            ui.label(msg);
+                                            ui.label(RichText::new(*remedy).small());
+                                            ui.label(RichText::new(ts).monospace().small());
+                                            ui.label(RichText::new(dur).monospace().small());
+                                            ui.end_row();
+                                        }
+                                    });
                             });
-                    });
-            }
+                    }
 
-            ui.separator();
-            ui.heading("Controller & Target Update");
-            if !conn.supports_firmware_upgrade {
-                ui.label(
-                    RichText::new(format!(
-                        "Firmware upgrade not supported by active driver ({})",
-                        conn.driver_kind
-                    ))
-                    .color(Color32::from_rgb(0xE6, 0x9F, 0x00)),
-                );
-                let btn = ui.add_enabled(false, egui::Button::new("Upgrade firmware"));
-                btn.widget_info(|| {
-                    WidgetInfo::labeled(
-                        Role::Button,
-                        false,
-                        "Upgrade firmware (unsupported by active driver)",
-                    )
-                });
-            } else {
-                ui.label("Type UPGRADE below to unlock the update button:");
-                ui.horizontal(|ui| {
-                    let confirm_edit = ui.add(
-                        egui::TextEdit::singleline(&mut tabs_state.fw_confirm_text)
-                            .hint_text("Type UPGRADE to confirm")
-                            .desired_width(180.0),
-                    );
-                    confirm_edit.widget_info(|| {
-                        WidgetInfo::labeled(
-                            Role::TextInput,
-                            true,
-                            "Upgrade confirmation (type UPGRADE)",
-                        )
-                    });
-                    let unlocked = tabs_state.fw_confirm_text.trim() == "UPGRADE";
-                    let fw_btn =
-                        ui.add_enabled(unlocked, egui::Button::new("Start Firmware Upgrade"));
-                    fw_btn.widget_info(|| {
-                        WidgetInfo::labeled(Role::Button, unlocked, "Start Firmware Upgrade")
-                    });
-                    if fw_btn.clicked() {
-                        tabs_state.fw_status_msg =
-                            "Firmware upgrade requested (verification required).".to_string();
-                        action = Some(RunMachineAction::StartFirmwareUpgrade);
+                    ui.separator();
+                    ui.heading("Controller & Target Update");
+                    if !conn.supports_firmware_upgrade {
+                        ui.label(
+                            RichText::new(format!(
+                                "Firmware upgrade not supported by active driver ({})",
+                                conn.driver_kind
+                            ))
+                            .color(tokens.warning),
+                        );
+                        let btn = ui
+                            .add_enabled(false, egui::Button::new("Upgrade firmware"))
+                            .on_disabled_hover_text(
+                                "Firmware upgrade is not supported by the active controller driver",
+                            );
+                        btn.widget_info(|| {
+                            WidgetInfo::labeled(
+                                Role::Button,
+                                false,
+                                "Upgrade firmware (unsupported by active driver)",
+                            )
+                        });
+                    } else {
+                        ui.label("Type UPGRADE below to unlock the update button:");
+                        ui.horizontal_wrapped(|ui| {
+                            let confirm_edit = ui.add(
+                                egui::TextEdit::singleline(&mut tabs_state.fw_confirm_text)
+                                    .hint_text("Type UPGRADE to confirm")
+                                    .desired_width(180.0),
+                            );
+                            confirm_edit.widget_info(|| {
+                                WidgetInfo::labeled(
+                                    Role::TextInput,
+                                    true,
+                                    "Upgrade confirmation (type UPGRADE)",
+                                )
+                            });
+                            let unlocked = tabs_state.fw_confirm_text.trim() == "UPGRADE";
+                            let fw_btn = ui
+                                .add_enabled(unlocked, egui::Button::new("Start Firmware Upgrade"))
+                                .on_disabled_hover_text("Type UPGRADE above to unlock");
+                            fw_btn.widget_info(|| {
+                                WidgetInfo::labeled(
+                                    Role::Button,
+                                    unlocked,
+                                    "Start Firmware Upgrade",
+                                )
+                            });
+                            if fw_btn.clicked() {
+                                tabs_state.fw_status_msg =
+                                    "Firmware upgrade requested (verification required)."
+                                        .to_string();
+                                action = Some(RunMachineAction::StartFirmwareUpgrade);
+                            }
+                        });
+                        if !tabs_state.fw_status_msg.is_empty() {
+                            ui.label(RichText::new(&tabs_state.fw_status_msg).small().weak());
+                        }
                     }
                 });
-                if !tabs_state.fw_status_msg.is_empty() {
-                    ui.label(RichText::new(&tabs_state.fw_status_msg).small().weak());
-                }
-            }
         }
     }
 

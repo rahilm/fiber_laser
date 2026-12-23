@@ -1,7 +1,7 @@
 [plugin]
 id = "gamepad"
 name = "Gamepad MPG Pendant"
-version = "0.1.0"
+version = "0.2.0"
 entry = "rslaser-gamepad-addon"
 runtime = "native-ipc"
 platform = "linux-x86_64"

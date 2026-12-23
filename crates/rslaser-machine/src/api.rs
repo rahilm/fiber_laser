@@ -219,6 +219,44 @@ pub trait MachineApi: Send + Sync {
     fn frame(&self, document: &Document);
     fn pause(&self);
     fn resume(&self, mode: &str, document: Option<&Document>);
+    fn has_stopped_checkpoint(&self) -> bool {
+        false
+    }
+    fn resume_at_contour(
+        &self,
+        mode: &str,
+        document: &Document,
+        part_index: usize,
+        contour_index: usize,
+    ) -> bool {
+        let _ = (part_index, contour_index);
+        self.resume(mode, Some(document));
+        self.job_active()
+    }
+    fn recut_single_contour(
+        &self,
+        document: &Document,
+        part_index: usize,
+        contour_index: usize,
+    ) -> bool {
+        let Some(part) = document.parts.get(part_index) else {
+            return false;
+        };
+        let Some(contour) = part.contours.get(contour_index) else {
+            return false;
+        };
+        let mut single_part = part.clone();
+        single_part.contours = vec![contour.clone()];
+        single_part.selected = true;
+        let mut single_doc = document.clone();
+        single_doc.parts = vec![single_part];
+        if self.safety().armed && self.laser_enabled() {
+            self.start(&single_doc, false);
+        } else {
+            self.dry_run(&single_doc);
+        }
+        self.job_active()
+    }
     fn stop(&self, wait: bool);
     fn step_backward(&self, length_mm: f64);
     fn step_forward(&self, length_mm: f64);

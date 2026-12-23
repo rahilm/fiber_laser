@@ -268,6 +268,7 @@ pub struct CadCanvasState {
     pub picked_contour: Option<(u64, usize, [f64; 2])>,
     pub active_measurement: Option<Measurement>,
     pub show_shortcut_help: bool,
+    pub modal_open: bool,
     pub grid_snap: bool,
     pub nudge_step_mm: f64,
     pub pointer_in_canvas: bool,
@@ -313,6 +314,7 @@ impl CadCanvasState {
             picked_contour: None,
             active_measurement: None,
             show_shortcut_help: false,
+            modal_open: false,
             grid_snap: false,
             nudge_step_mm: 1.0,
             pointer_in_canvas: false,
@@ -806,8 +808,14 @@ impl CadCanvasState {
         let add = mods.ctrl || mods.shift;
 
         // Keyboard tool modifiers & single-key canvas view toggles when canvas is focused
-        // or no text field holds keyboard focus.
-        let want_nav = response.has_focus() || !ui.ctx().egui_wants_keyboard_input();
+        // or no text field holds keyboard focus and no modal dialog is open.
+        let modal_blocks = self.modal_open
+            || ui.ctx().data(|d| {
+                d.get_temp::<bool>(egui::Id::unique("rslaser_modal_blocks_shortcuts"))
+                    .unwrap_or(false)
+            });
+        let want_nav =
+            !modal_blocks && (response.has_focus() || !ui.ctx().egui_wants_keyboard_input());
         let no_chord = !mods.ctrl && !mods.alt;
         if want_nav {
             let key_actions = collect_key_actions(&input, no_chord);
@@ -903,8 +911,10 @@ impl CadCanvasState {
             }
         }
 
-        // Arrow-key nudging (Select mode) and vertex deletion (Node mode) when no text input holds focus.
-        let allow_canvas_kbd = !ui.ctx().text_edit_focused()
+        // Arrow-key nudging (Select mode) and vertex deletion (Node mode) when no text input holds focus
+        // and no modal dialog is open.
+        let allow_canvas_kbd = !modal_blocks
+            && !ui.ctx().text_edit_focused()
             && (response.has_focus()
                 || response.hovered()
                 || !ui.ctx().egui_wants_keyboard_input());

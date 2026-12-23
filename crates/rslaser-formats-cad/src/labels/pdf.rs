@@ -66,19 +66,23 @@ pub fn text_width(text: &str, size_pt: f64, bold: bool) -> f64 {
     if bold { base * BOLD_FACTOR } else { base }
 }
 
-pub fn fit_text(text: &str, max_width_pt: f64, size_pt: f64) -> String {
-    if text_width(text, size_pt, false) <= max_width_pt {
+pub fn fit_text_bold(text: &str, max_width_pt: f64, size_pt: f64, bold: bool) -> String {
+    if text_width(text, size_pt, bold) <= max_width_pt {
         return text.to_string();
     }
     let mut cur: Vec<char> = text.chars().collect();
     while !cur.is_empty() {
         let candidate: String = cur.iter().collect::<String>() + "...";
-        if text_width(&candidate, size_pt, false) <= max_width_pt {
+        if text_width(&candidate, size_pt, bold) <= max_width_pt {
             return candidate;
         }
         cur.pop();
     }
     String::new()
+}
+
+pub fn fit_text(text: &str, max_width_pt: f64, size_pt: f64) -> String {
+    fit_text_bold(text, max_width_pt, size_pt, false)
 }
 
 fn pdf_escape(bytes: &[u8]) -> Vec<u8> {
@@ -98,6 +102,7 @@ fn pdf_escape(bytes: &[u8]) -> Vec<u8> {
 
 /// Format float matching Python `f"{v:.3f}".rstrip("0").rstrip(".")` (ties-to-even).
 fn fmt_num(v: f64) -> String {
+    let v = if v.is_finite() { v } else { 0.0 };
     let scaled = (v * 1000.0).round_ties_even();
     let fixed = scaled / 1000.0;
     let s = format!("{fixed:.3}");

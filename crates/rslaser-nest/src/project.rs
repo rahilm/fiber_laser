@@ -1460,6 +1460,7 @@ pub fn loads_nestproj(bytes: &[u8]) -> Result<NestJob, NestError> {
             .map(|p| (p.id, nested.get(&p.id).copied().unwrap_or(0)))
             .collect(),
     };
+    let mut raw_layouts: Vec<(SheetLayout, Vec<Part>)> = Vec::with_capacity(nres);
     for _ in 0..nres {
         r.tag(None)?; // Result_i
         let sid = r.int()? as usize;
@@ -1483,11 +1484,29 @@ pub fn loads_nestproj(bytes: &[u8]) -> Result<NestJob, NestError> {
             });
         }
         let graphs = read_graphs(&mut r, v)?;
+        raw_layouts.push((lay, graphs));
+    }
+    r.tag(Some("<End NestResults>"))?;
+    if r.peek().as_deref() == Some("<BeginMirrors>") {
+        r.tag(Some("<Begin Mirrors>"))?;
+        let count = r.int()? as usize;
+        for _ in 0..count {
+            let s = r.line()?;
+            if let Some((li_s, pi_s)) = s.split_once(',')
+                && let (Ok(li), Ok(pi)) = (li_s.parse::<usize>(), pi_s.parse::<usize>())
+                && let Some((lay, _)) = raw_layouts.get_mut(li)
+                && let Some(pl) = lay.placements.get_mut(pi)
+            {
+                pl.mirrored = true;
+            }
+        }
+        r.tag(Some("<End Mirrors>"))?;
+    }
+    r.eof()?;
+    for (mut lay, graphs) in raw_layouts {
         rederive_placements(&job, &mut lay, &graphs);
         result.layouts.push(lay);
     }
-    r.tag(Some("<End NestResults>"))?;
-    r.eof()?;
 
     if nres > 0 {
         compute_utilization(&job, &mut result);
@@ -1588,6 +1607,22 @@ pub fn dumps_nestproj(job: &NestJob) -> Result<Vec<u8>, NestError> {
         write_graphs(&mut w, "Result Graphs", &placed, v);
     }
     w.str("<End NestResults>");
+    let mut mirror_pairs: Vec<(usize, usize)> = Vec::new();
+    for (li, lay) in job.result.layouts.iter().enumerate() {
+        for (pi, pl) in lay.placements.iter().enumerate() {
+            if pl.mirrored {
+                mirror_pairs.push((li, pi));
+            }
+        }
+    }
+    if !mirror_pairs.is_empty() {
+        w.str("<Begin Mirrors>");
+        w.int(mirror_pairs.len() as i64);
+        for (li, pi) in mirror_pairs {
+            w.str(&format!("{li},{pi}"));
+        }
+        w.str("<End Mirrors>");
+    }
     w.eof();
     Ok(w.into_bytes())
 }
