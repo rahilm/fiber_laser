@@ -1,6 +1,6 @@
 //! Persistent multi-machine profile configuration with TOML and JSON round-trip helpers.
 
-use crate::aux::AuxDeviceBinding;
+use crate::aux_bus::AuxDeviceBinding;
 use crate::capabilities::KinematicModel;
 use crate::endpoint::EndpointUri;
 use crate::transport::HalError;

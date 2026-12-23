@@ -1,6 +1,6 @@
 //! Pure-Rust Hardware & Communication Layer Abstraction (`rslaser-hal`) for multi-machine support.
 
-pub mod aux;
+pub mod aux_bus;
 pub mod capabilities;
 pub mod clock;
 pub mod driver;
@@ -9,7 +9,7 @@ pub mod ir;
 pub mod profile;
 pub mod transport;
 
-pub use aux::{
+pub use aux_bus::{
     AuxDeviceBinding, AuxDeviceKind, AuxHealth, AuxRegisterBridge, AuxiliaryDevice,
     AuxiliaryDeviceBus, EmissionGuardFn, InterlockRole,
 };

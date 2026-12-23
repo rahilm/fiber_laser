@@ -1,7 +1,7 @@
 //! Driver contracts, command classification (`Cmd`), move-only [`StartGateToken`],
 //! telemetry snapshots, guarded link interface, and simulator backend hooks.
 
-use crate::aux::AuxRegisterBridge;
+use crate::aux_bus::AuxRegisterBridge;
 use crate::capabilities::MachineCapabilities;
 use crate::clock::Clock;
 use crate::ir::{CompiledArtifact, JobBackendCompiler, JobCursor};
