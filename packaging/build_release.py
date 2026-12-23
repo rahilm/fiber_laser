@@ -259,6 +259,19 @@ def stage_bundle(
         write_licenses(res_dir / "LICENSES", assets_src, version)
         shutil.copy2(ROOT / "README.md", res_dir / "README.md")
         write_internal_sha256sums(res_dir)
+
+        # Apple Silicon requires valid Mach-O and CFBundle code signatures after `strip -x`.
+        # Sign nested executables inside-out with an ad-hoc signature (`-`) and verify the bundle
+        # seal; if Developer ID signing is configured in CI, `sign_macos.sh` replaces this seal.
+        codesign_exe = shutil.which("codesign")
+        if platform.system().lower() == "darwin" and codesign_exe:
+            for dst in packaged_bins:
+                subprocess.run([codesign_exe, "--force", "--sign", "-", str(dst)], check=True)
+            subprocess.run([codesign_exe, "--force", "--sign", "-", str(bundle_dir)], check=True)
+            subprocess.run(
+                [codesign_exe, "--verify", "--deep", "--strict", str(bundle_dir)],
+                check=True,
+            )
     else:
         bundle_name = f"rslaser-{version}-{os_name}-{arch}"
         bundle_dir = stage_root / bundle_name
