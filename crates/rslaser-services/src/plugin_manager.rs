@@ -1542,6 +1542,7 @@ fn extract_archive_atomic(
     plugin_id: &str,
     manifest: &PluginManifest,
 ) -> Result<PathBuf, PluginError> {
+    let _ = manifest;
     if !is_valid_plugin_id(plugin_id) {
         return Err(PluginError::Manifest(vec![format!(
             "invalid plugin id '{plugin_id}'"
