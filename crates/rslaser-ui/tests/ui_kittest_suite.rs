@@ -689,6 +689,7 @@ fn pump_until_msg(
     while Instant::now() < deadline {
         harness.run_steps(2);
         if pred(harness.state()) {
+            harness.run_steps(2);
             return;
         }
         std::thread::sleep(Duration::from_millis(15));

@@ -123,118 +123,156 @@ impl PendantHostSink for RecordingPendantSink {
     }
 }
 
-fn build_mock_native_addon_script() -> &'static str {
-    r#"#!/usr/bin/env python3
-import json, os, sys, time
+fn build_mock_native_addon_binary() -> Vec<u8> {
+    let src = r#"use std::io::{BufRead, Write};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-mode = os.environ.get("MOCK_ADDON_MODE", "normal")
+fn send_line(s: &str) {
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    let _ = out.write_all(s.as_bytes());
+    let _ = out.write_all(b"\n");
+    let _ = out.flush();
+}
 
-def send(obj):
-    sys.stdout.write(json.dumps(obj) + "\n")
-    sys.stdout.flush()
-
-def make_panel(pill):
-    return {
-        "title": "Mock Pendant",
-        "subtitle": "Ready",
-        "status_pill": pill,
-        "close_modal": False,
-        "elements": [
-            {"heading": "MPG"},
-            {"xy_pad_gauge": {
-                "id": "stick",
-                "label": "Left Stick",
-                "x": 0.0,
-                "y": 0.0,
-                "inner_deadzone": 0.18,
-                "outer_saturation": 0.95,
-                "curved_output": 0.0,
-                "dpad": [0, 0],
-                "status": "NEUTRAL"
-            }},
-            {"action_button": {"id": "jog_x", "label": "Jog X", "enabled": True, "primary": True}}
-        ]
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 32);
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
     }
+    out
+}
 
-for raw in sys.stdin:
-    raw = raw.strip()
-    if not raw:
-        continue
-    msg = json.loads(raw)
-    op = msg.get("op")
-    req_id = msg.get("req_id")
-    if op == "init":
-        continue
-    elif op == "describe":
-        send({
-            "op": "response",
-            "req_id": req_id,
-            "ok": True,
-            "metadata": {
-                "id": "mock_pendant",
-                "name": "Mock Pendant",
-                "version": "0.1.0",
-                "api_version": "3.0.0",
-                "summary": "Zero-emission test pendant",
-                "commands": [],
-                "workspaces": [{
-                    "id": "ws_pendant",
-                    "title": "MPG Pendant…",
-                    "icon": None,
-                    "order": 50,
-                    "min_mode": "operator",
-                    "slot": "machine.pendant",
-                    "description": "Test pendant slot"
-                }]
+fn make_panel(pill: &str) -> String {
+    format!(
+        "{{\"title\":\"Mock Pendant\",\"subtitle\":\"Ready\",\"status_pill\":\"{}\",\"close_modal\":false,\"elements\":[{{\"heading\":\"MPG\"}},{{\"xy_pad_gauge\":{{\"id\":\"stick\",\"label\":\"Left Stick\",\"x\":0.0,\"y\":0.0,\"inner_deadzone\":0.18,\"outer_saturation\":0.95,\"curved_output\":0.0,\"dpad\":[0,0],\"status\":\"NEUTRAL\"}}}},{{\"action_button\":{{\"id\":\"jog_x\",\"label\":\"Jog X\",\"enabled\":true,\"primary\":true}}}}]}}",
+        json_escape(pill)
+    )
+}
+
+fn extract_str<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let pat = format!("\"{key}\":");
+    let rest = line.split_once(&pat)?.1.trim_start();
+    let after_quote = rest.strip_prefix('"')?;
+    let end = after_quote.find('"')?;
+    Some(&after_quote[..end])
+}
+
+fn extract_u64(line: &str, key: &str) -> u64 {
+    let pat = format!("\"{key}\":");
+    let Some((_, rest)) = line.split_once(&pat) else {
+        return 0;
+    };
+    let digits: String = rest
+        .trim_start()
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse::<u64>().unwrap_or(0)
+}
+
+fn main() {
+    let mode = std::env::var("MOCK_ADDON_MODE").unwrap_or_else(|_| "normal".to_string());
+    let stdin = std::io::stdin();
+    for line_res in stdin.lock().lines() {
+        let Ok(line) = line_res else { break };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let op = extract_str(trimmed, "op").unwrap_or("");
+        let req_id = extract_u64(trimmed, "req_id");
+        match op {
+            "init" => continue,
+            "describe" => {
+                send_line(&format!(
+                    "{{\"op\":\"response\",\"req_id\":{req_id},\"ok\":true,\"metadata\":{{\"id\":\"mock_pendant\",\"name\":\"Mock Pendant\",\"version\":\"0.1.0\",\"api_version\":\"3.0.0\",\"summary\":\"Zero-emission test pendant\",\"commands\":[],\"workspaces\":[{{\"id\":\"ws_pendant\",\"title\":\"MPG Pendant...\",\"icon\":null,\"order\":50,\"min_mode\":\"operator\",\"slot\":\"machine.pendant\",\"description\":\"Test pendant slot\"}}]}}}}"
+                ));
             }
-        })
-    elif op == "activate":
-        send({"op": "response", "req_id": req_id, "ok": True})
-        send({"op": "save_setting", "key": "plugin.mock_pendant.step_mm", "value": 2.5})
-        send({"op": "save_setting", "key": "safety.bypass", "value": True})
-        if mode == "hang_on_jog":
-            send({"op": "pendant_cmd", "cmd": {"kind": "jog_start", "axis": "X", "direction": 1, "fast": False}})
-            time.sleep(2.0)
-            sys.exit(0)
-        elif mode == "crash_on_jog":
-            send({"op": "pendant_cmd", "cmd": {"kind": "jog_start", "axis": "Y", "direction": -1, "fast": True}})
-            sys.exit(1)
-    elif op == "render_workspace":
-        send({
-            "op": "response",
-            "req_id": req_id,
-            "ok": True,
-            "result_json": json.dumps(make_panel("MPG: X · READY"))
-        })
-    elif op == "ui_event":
-        ev = json.loads(msg.get("event_json", "{}"))
-        if ev.get("id") == "jog_x":
-            send({"op": "pendant_cmd", "cmd": {"kind": "jog_start", "axis": "X", "direction": 1, "fast": False}})
-            send({"op": "pendant_cmd", "cmd": {"kind": "jog_keepalive"}})
-            send({"op": "pendant_cmd", "cmd": {"kind": "arm"}})
-            send({"op": "pendant_cmd", "cmd": {"kind": "emergency_stop", "reason": "test E-Stop"}})
-            send({"op": "panel_push", "workspace_id": "ws_pendant", "panel": make_panel("MPG: E-STOPPED")})
-        send({
-            "op": "response",
-            "req_id": req_id,
-            "ok": True,
-            "result_json": json.dumps(make_panel("MPG: X · UPDATED"))
-        })
-    elif op == "machine_status":
-        send({"op": "heartbeat", "ts_ms": int(time.time() * 1000)})
-    elif op == "shutdown":
-        break
-"#
+            "activate" => {
+                send_line(&format!("{{\"op\":\"response\",\"req_id\":{req_id},\"ok\":true}}"));
+                send_line("{\"op\":\"save_setting\",\"key\":\"plugin.mock_pendant.step_mm\",\"value\":2.5}");
+                send_line("{\"op\":\"save_setting\",\"key\":\"safety.bypass\",\"value\":true}");
+                if mode == "hang_on_jog" {
+                    send_line("{\"op\":\"pendant_cmd\",\"cmd\":{\"kind\":\"jog_start\",\"axis\":\"X\",\"direction\":1,\"fast\":false}}");
+                    std::thread::sleep(Duration::from_secs(2));
+                    std::process::exit(0);
+                } else if mode == "crash_on_jog" {
+                    send_line("{\"op\":\"pendant_cmd\",\"cmd\":{\"kind\":\"jog_start\",\"axis\":\"Y\",\"direction\":-1,\"fast\":true}}");
+                    std::process::exit(1);
+                }
+            }
+            "render_workspace" => {
+                let panel = make_panel("MPG: X · READY");
+                send_line(&format!(
+                    "{{\"op\":\"response\",\"req_id\":{req_id},\"ok\":true,\"result_json\":\"{}\"}}",
+                    json_escape(&panel)
+                ));
+            }
+            "ui_event" => {
+                if trimmed.contains("jog_x") {
+                    send_line("{\"op\":\"pendant_cmd\",\"cmd\":{\"kind\":\"jog_start\",\"axis\":\"X\",\"direction\":1,\"fast\":false}}");
+                    send_line("{\"op\":\"pendant_cmd\",\"cmd\":{\"kind\":\"jog_keepalive\"}}");
+                    send_line("{\"op\":\"pendant_cmd\",\"cmd\":{\"kind\":\"arm\"}}");
+                    send_line("{\"op\":\"pendant_cmd\",\"cmd\":{\"kind\":\"emergency_stop\",\"reason\":\"test E-Stop\"}}");
+                    let panel = make_panel("MPG: E-STOPPED");
+                    send_line(&format!(
+                        "{{\"op\":\"panel_push\",\"workspace_id\":\"ws_pendant\",\"panel\":{panel}}}"
+                    ));
+                }
+                let updated = make_panel("MPG: X · UPDATED");
+                send_line(&format!(
+                    "{{\"op\":\"response\",\"req_id\":{req_id},\"ok\":true,\"result_json\":\"{}\"}}",
+                    json_escape(&updated)
+                ));
+            }
+            "machine_status" => {
+                let ts_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64;
+                send_line(&format!("{{\"op\":\"heartbeat\",\"ts_ms\":{ts_ms}}}"));
+            }
+            "shutdown" => break,
+            _ => {}
+        }
+    }
+}
+"#;
+    let build_dir = tempdir().expect("tempdir for mock addon compile");
+    let src_path = build_dir.path().join("mock_addon.rs");
+    let out_path = build_dir
+        .path()
+        .join(format!("mock_addon{}", std::env::consts::EXE_SUFFIX));
+    std::fs::write(&src_path, src).expect("write mock_addon.rs");
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+    let status = std::process::Command::new(rustc)
+        .arg("--edition=2021")
+        .arg("-O")
+        .arg(&src_path)
+        .arg("-o")
+        .arg(&out_path)
+        .status()
+        .expect("invoke rustc for mock native-ipc addon");
+    assert!(status.success(), "rustc failed compiling mock_addon.rs");
+    std::fs::read(&out_path).expect("read compiled mock_addon binary")
 }
 
 fn build_signed_native_rsplugin(
     id: &str,
     platform: &str,
     slot_pendant: bool,
-    script: &[u8],
+    binary: &[u8],
     signing_key: &SigningKey,
 ) -> Vec<u8> {
-    let entry = format!("{id}-addon");
+    let entry = format!("{id}-addon{}", std::env::consts::EXE_SUFFIX);
     let manifest = format!(
         r#"[plugin]
 id = "{id}"
@@ -251,18 +289,18 @@ summary = "Test native-ipc pendant"
 pendant = {slot_pendant}
 "#
     );
-    let sig = signing_key.sign(script).to_bytes();
+    let sig = signing_key.sign(binary).to_bytes();
     let sums = format!(
         "{}  rslaser-plugin.toml\n{}  {entry}\n",
         sha256_hex(manifest.as_bytes()),
-        sha256_hex(script)
+        sha256_hex(binary)
     );
     let record = format!(
         "rslaser-plugin.toml,sha256={},{}\n{entry},sha256={},{}\n",
         sha256_b64url_nopad(manifest.as_bytes()),
         manifest.len(),
-        sha256_b64url_nopad(script),
-        script.len()
+        sha256_b64url_nopad(binary),
+        binary.len()
     );
     let mut cursor = std::io::Cursor::new(Vec::new());
     {
@@ -271,7 +309,7 @@ pendant = {slot_pendant}
         zw.start_file("rslaser-plugin.toml", opts).unwrap();
         zw.write_all(manifest.as_bytes()).unwrap();
         zw.start_file(&entry, opts.unix_permissions(0o755)).unwrap();
-        zw.write_all(script).unwrap();
+        zw.write_all(binary).unwrap();
         zw.start_file("SHA256SUMS", opts).unwrap();
         zw.write_all(sums.as_bytes()).unwrap();
         zw.start_file("RECORD", opts).unwrap();
@@ -463,7 +501,9 @@ fn plugin_manager_http_repo_wasm_and_native_ipc_full_lifecycle() {
 
     let pendant_sk = SigningKey::from_bytes(&[0x55u8; 32]);
     let pendant_pub = hex_encode(pendant_sk.verifying_key().as_bytes());
-    let script_bytes = build_mock_native_addon_script().as_bytes().to_vec();
+    let addon_bin = build_mock_native_addon_binary();
+    let mock_entry = format!("mock_pendant-addon{}", std::env::consts::EXE_SUFFIX);
+    let other_entry = format!("other_only-addon{}", std::env::consts::EXE_SUFFIX);
     let host_plat = current_host_platform();
     let mismatched_plat = if host_plat.starts_with("windows") {
         "linux-x86_64"
@@ -472,18 +512,13 @@ fn plugin_manager_http_repo_wasm_and_native_ipc_full_lifecycle() {
     };
 
     let pendant_bytes =
-        build_signed_native_rsplugin("mock_pendant", host_plat, true, &script_bytes, &pendant_sk);
+        build_signed_native_rsplugin("mock_pendant", host_plat, true, &addon_bin, &pendant_sk);
     let mut tampered_bytes = pendant_bytes.clone();
     let mid = tampered_bytes.len() / 2;
     tampered_bytes[mid] ^= 0xFF;
 
-    let other_plat_bytes = build_signed_native_rsplugin(
-        "other_only",
-        mismatched_plat,
-        true,
-        &script_bytes,
-        &pendant_sk,
-    );
+    let other_plat_bytes =
+        build_signed_native_rsplugin("other_only", mismatched_plat, true, &addon_bin, &pendant_sk);
 
     let index = json!({
         "format": "rslaser-plugin-index",
@@ -522,7 +557,7 @@ fn plugin_manager_http_repo_wasm_and_native_ipc_full_lifecycle() {
                         "size": other_plat_bytes.len(),
                         "api": "3",
                         "rslaser": ">=0.1",
-                        "entry": "other_only-addon",
+                        "entry": other_entry,
                         "permissions": {"pendant": true},
                         "signature_ed25519_pubkey": pendant_pub
                     },
@@ -535,7 +570,7 @@ fn plugin_manager_http_repo_wasm_and_native_ipc_full_lifecycle() {
                         "size": pendant_bytes.len(),
                         "api": "3",
                         "rslaser": ">=0.1",
-                        "entry": "mock_pendant-addon",
+                        "entry": mock_entry,
                         "permissions": {"pendant": true},
                         "signature_ed25519_pubkey": pendant_pub
                     }
@@ -554,7 +589,7 @@ fn plugin_manager_http_repo_wasm_and_native_ipc_full_lifecycle() {
                     "size": other_plat_bytes.len(),
                     "api": "3",
                     "rslaser": ">=0.1",
-                    "entry": "other_only-addon",
+                    "entry": other_entry,
                     "permissions": {"pendant": true},
                     "signature_ed25519_pubkey": pendant_pub
                 }]
@@ -572,7 +607,7 @@ fn plugin_manager_http_repo_wasm_and_native_ipc_full_lifecycle() {
                     "size": tampered_bytes.len(),
                     "api": "3",
                     "rslaser": ">=0.1",
-                    "entry": "mock_pendant-addon",
+                    "entry": mock_entry,
                     "permissions": {"pendant": true},
                     "signature_ed25519_pubkey": pendant_pub
                 }]
