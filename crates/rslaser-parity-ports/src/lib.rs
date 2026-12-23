@@ -1,7 +1,8 @@
 //! `rslaser-parity-ports`: fenced algorithmic parity ports mirroring Rslaser v0.0.1.51_SP1
 //! (`crtmath`, `cpython_math`, `msvc_rand`, `curvetable`, `smooth`, `spline`, `profile`,
 //! `interp`, `planner`, `sampling`, `layer`, `manu`, `ordering`, `circlefit`, `dxf_rules`,
-//! `chf`, `modern_motion`, and the [`ParityProfile`] registry).
+//! `chf`, `modern_motion`, and the [`ParityProfile`] registry), with bounded untrusted-input
+//! guards preserving 100% golden and Wine parity.
 
 pub mod chf;
 pub mod circlefit;
