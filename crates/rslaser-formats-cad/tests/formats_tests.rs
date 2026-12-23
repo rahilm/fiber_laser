@@ -206,3 +206,28 @@ fn enc_offline_plain_container_roundtrip() {
     }
     assert_eq!(pkg.pack().unwrap(), raw);
 }
+
+#[test]
+fn param_registry_preserves_layer_options_and_manu_type_range() {
+    let reg = ParamRegistry::embedded().unwrap();
+    assert_eq!(reg.len(), 1129);
+    let layer = reg.layer_params();
+    assert_eq!(layer.len(), 164);
+    let with_opts: Vec<_> = layer.iter().filter(|d| !d.options.is_empty()).collect();
+    assert_eq!(with_opts.len(), 11);
+
+    let gas = reg.get("LayerPara.xml", "GP.CutGasType").unwrap();
+    assert!(gas.is_enum());
+    assert_eq!(gas.options.len(), 3);
+    assert_eq!(gas.option_label(0), Some("A260905_1"));
+    assert_eq!(gas.option_label(1), Some("A260905_2"));
+    assert_eq!(gas.option_label(2), Some("A260905_3"));
+
+    let manu = reg.get("LayerPara.xml", "GP.ManuType").unwrap();
+    assert!(manu.is_enum());
+    assert_eq!(manu.options.len(), 4);
+    assert_eq!(manu.min, Some(0.0));
+    assert_eq!(manu.max, Some(7.0));
+    assert_eq!(manu.effective_range(), (Some(0.0), Some(7.0)));
+    assert_eq!(reg.co2_layer_params().len(), 22);
+}

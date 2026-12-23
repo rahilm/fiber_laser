@@ -432,92 +432,1191 @@ pub fn settings_page_index(section: &str, home: &str) -> usize {
     12 // Advanced
 }
 
-/// Map any of the 10 `MENU_NAMES` (`File`, `Edit`, `Draw`, `Arrange`, `CAM`, `Nest`,
-/// `Machine`, `View`, `Tools`, `Help`) to cataloged commands in deterministic order.
+/// Map any of the 10 `MENU_NAMES` (`File`, `Edit`, `View`, `Draw`, `Process`,
+/// `Workspace`, `Machine`, `Tools`, `Window`, `Help`) to cataloged commands in
+/// exact Python `menu_spec.py` order with **zero duplicates**.
 pub fn commands_for_menu(menu_name: &str) -> Vec<&'static CatalogCommand> {
     let target = menu_name.to_ascii_lowercase();
-    CATALOG
-        .commands
+    let Some(menu) = menu_layout()
         .iter()
-        .filter(|cmd| match target.as_str() {
-            "file" => cmd
-                .placement
-                .menu_locations
-                .iter()
-                .any(|m| m.eq_ignore_ascii_case("file")),
-            "edit" => {
-                cmd.placement
-                    .menu_locations
-                    .iter()
-                    .any(|m| m.eq_ignore_ascii_case("edit"))
-                    && !is_arrange_cmd(&cmd.id)
+        .find(|m| m.id.eq_ignore_ascii_case(&target) || m.title.eq_ignore_ascii_case(&target))
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    fn collect_cmds(nodes: &[MenuNode], out: &mut Vec<&'static CatalogCommand>) {
+        for node in nodes {
+            match node {
+                MenuNode::Command(id) => {
+                    if let Some(cmd) = find_command(id) {
+                        out.push(cmd);
+                    }
+                }
+                MenuNode::Submenu { head, items, .. } => {
+                    if let Some(hid) = head
+                        && let Some(cmd) = find_command(hid)
+                    {
+                        out.push(cmd);
+                    }
+                    collect_cmds(items, out);
+                }
+                MenuNode::Separator => {}
             }
-            "arrange" => {
-                is_arrange_cmd(&cmd.id)
-                    || cmd
-                        .placement
-                        .menu_locations
-                        .iter()
-                        .any(|m| m.eq_ignore_ascii_case("arrange"))
+        }
+    }
+    collect_cmds(&menu.items, &mut out);
+    out
+}
+
+/// Hierarchical menu node matching Python `rslaser/ui/shell/menu_spec.py`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MenuNode {
+    Command(String),
+    Separator,
+    Submenu {
+        id: String,
+        title: String,
+        head: Option<String>,
+        items: Vec<MenuNode>,
+    },
+}
+
+/// Top-level menu specification matching Python `rslaser/ui/shell/menu_spec.py`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuSpec {
+    pub id: String,
+    pub title: String,
+    pub items: Vec<MenuNode>,
+}
+
+enum RawNode {
+    Cmd(&'static str),
+    Sep,
+    Sub {
+        id: &'static str,
+        title: &'static str,
+        head: &'static str,
+        items: &'static [RawNode],
+    },
+}
+
+const fn c(id: &'static str) -> RawNode {
+    RawNode::Cmd(id)
+}
+
+const fn s(
+    title: &'static str,
+    id: &'static str,
+    head: &'static str,
+    items: &'static [RawNode],
+) -> RawNode {
+    RawNode::Sub {
+        id,
+        title,
+        head,
+        items,
+    }
+}
+
+const FILE_MENU_RAW: &[RawNode] = &[
+    c("file.new"),
+    c("file.open"),
+    s("Open Recent", "recent", "", &[]),
+    c("file.import"),
+    RawNode::Sep,
+    c("window.close"),
+    c("file.save"),
+    c("file.save_as"),
+    RawNode::Sep,
+    c("file.open_project"),
+    c("file.save_project"),
+    c("file.export_chf"),
+    RawNode::Sep,
+    s(
+        "Import More",
+        "import_more",
+        "",
+        &[
+            c("file.bitmap"),
+            c("file.import_scan_gcode"),
+            c("file.task_import"),
+            c("file.task_save"),
+            c("import.review"),
+            c("parts.review"),
+        ],
+    ),
+    s(
+        "Orders",
+        "orders",
+        "",
+        &[
+            c("orders.add_files"),
+            c("orders.import_csv"),
+            c("orders.template"),
+            c("orders.to_nest"),
+        ],
+    ),
+    s(
+        "Parameters",
+        "parameters",
+        "",
+        &[
+            c("param.backup"),
+            c("param.backup_hw"),
+            c("param.backup_file"),
+            RawNode::Sep,
+            c("param.restore"),
+            c("param.restore_hw"),
+            c("param.restore_file"),
+            RawNode::Sep,
+            c("shell.import_params"),
+            c("app.import_language"),
+        ],
+    ),
+    RawNode::Sep,
+    c("app.exit"),
+];
+
+const EDIT_MENU_RAW: &[RawNode] = &[
+    c("edit.undo"),
+    c("edit.redo"),
+    RawNode::Sep,
+    c("edit.cut"),
+    c("edit.copy"),
+    c("edit.paste"),
+    c("edit.delete"),
+    RawNode::Sep,
+    c("select.all"),
+    c("select.invert"),
+    s(
+        "Select",
+        "select",
+        "",
+        &[
+            c("select.unclosed"),
+            c("select.similar"),
+            c("select.inner"),
+            c("select.outer"),
+            c("tool.group_select_all"),
+        ],
+    ),
+    c("partlist.find"),
+    c("partlist.show"),
+    RawNode::Sep,
+    s(
+        "Size",
+        "xform_size",
+        "xform.size",
+        &[
+            c("xform.scale_10"),
+            c("xform.scale_30"),
+            c("xform.scale_50"),
+            c("xform.scale_75"),
+            c("xform.scale_200"),
+            c("xform.scale_500"),
+            RawNode::Sep,
+            c("xform.size_10mm"),
+            c("xform.size_50mm"),
+            c("xform.size_100mm"),
+            c("xform.size_200mm"),
+            RawNode::Sep,
+            c("xform.scale_dialog"),
+        ],
+    ),
+    s(
+        "Rotate",
+        "xform_rotate",
+        "xform.rotate",
+        &[
+            c("xform.rot_cw90"),
+            c("xform.rot_ccw90"),
+            c("xform.rot_180"),
+            c("xform.rot_any"),
+        ],
+    ),
+    c("xform.mirror_h"),
+    c("xform.mirror_v"),
+    s(
+        "Align",
+        "xform_align",
+        "xform.align",
+        &[
+            c("xform.align_left"),
+            c("xform.align_right"),
+            c("xform.align_hcenter"),
+            c("xform.align_top"),
+            c("xform.align_bottom"),
+            c("xform.align_vcenter"),
+            c("xform.align_center"),
+        ],
+    ),
+    RawNode::Sep,
+    s(
+        "Group",
+        "tool_group",
+        "tool.group",
+        &[c("tool.group_explode"), c("tool.group_explode_all")],
+    ),
+    c("geom.merge"),
+    c("geom.explode"),
+    c("geom.split"),
+    c("geom.smooth"),
+    c("props.show"),
+    RawNode::Sep,
+    c("app.options"),
+];
+
+const VIEW_MENU_RAW: &[RawNode] = &[
+    c("view.zoom_in"),
+    c("view.zoom_out"),
+    c("view.zoom_fit"),
+    RawNode::Sep,
+    c("view.select_mode"),
+    c("view.pan_mode"),
+    c("view.node_edit"),
+    RawNode::Sep,
+    c("view.fit_table"),
+    RawNode::Sep,
+    c("show.toolpath"),
+    c("show.bbox"),
+    c("show.unclosed_red"),
+    c("show.index"),
+    c("show.start"),
+    c("show.direction"),
+    c("show.move_path"),
+    RawNode::Sep,
+    c("preview.play"),
+    c("preview.clear"),
+    c("run.simulate"),
+    c("sim.speed"),
+    c("sim.stop"),
+    RawNode::Sep,
+    s(
+        "Appearance / Theme",
+        "theme",
+        "",
+        &[
+            c("shell.theme_light"),
+            c("shell.theme_dark"),
+            c("shell.theme_high_contrast"),
+            c("shell.theme_system"),
+        ],
+    ),
+    c("shell.classic_ribbon"),
+    s(
+        "User Mode",
+        "mode",
+        "",
+        &[
+            c("shell.mode_operator"),
+            c("shell.mode_engineer"),
+            c("shell.mode_service"),
+            RawNode::Sep,
+            c("shell.user_mode"),
+            c("shell.set_pins"),
+        ],
+    ),
+];
+
+const DRAW_MENU_RAW: &[RawNode] = &[
+    c("draw.line"),
+    c("draw.pline"),
+    c("draw.rect"),
+    c("draw.round_rect"),
+    c("draw.polygon"),
+    c("draw.star"),
+    RawNode::Sep,
+    c("draw.circle"),
+    c("draw.circle3"),
+    c("draw.arc3"),
+    c("draw.scan_arc"),
+    c("draw.ellipse"),
+    c("draw.curve"),
+    c("draw.point"),
+    RawNode::Sep,
+    c("draw.text"),
+    c("draw.adv_text"),
+    c("draw.advert_text"),
+    c("draw.qr"),
+    RawNode::Sep,
+    c("draw.trim"),
+    c("draw.extend"),
+    c("draw.linear_fill"),
+    c("draw.fine_tune"),
+    RawNode::Sep,
+    c("tool.measure"),
+];
+
+const PROCESS_MENU_RAW: &[RawNode] = &[
+    c("process.show"),
+    c("process.library"),
+    c("process.apply"),
+    c("partlist.assign_tech"),
+    c("process.rates"),
+    RawNode::Sep,
+    s(
+        "Lead line",
+        "craft_lead",
+        "craft.lead",
+        &[
+            c("craft.lead_manual"),
+            c("craft.lead_check"),
+            c("craft.lead_clear_mark"),
+            c("craft.lead_clear"),
+            RawNode::Sep,
+            c("cam.lead_place"),
+            c("cam.lead_check"),
+            c("cam.lead_fix"),
+            c("cam.tip_check"),
+            c("cam.tip_fix"),
+        ],
+    ),
+    c("craft.start_point"),
+    c("craft.home_ref"),
+    s(
+        "Compensate / Kerf",
+        "craft_kerf",
+        "craft.kerf",
+        &[
+            c("craft.kerf_set"),
+            c("craft.kerf_cancel"),
+            c("craft.kerf_clipper"),
+            RawNode::Sep,
+            c("craft.inside"),
+            c("craft.outside"),
+            c("craft.circle_cut"),
+        ],
+    ),
+    s(
+        "Micro Joint",
+        "craft_microjoint",
+        "craft.microjoint",
+        &[
+            c("craft.mj_manual"),
+            c("craft.mj_auto"),
+            c("craft.mj_params"),
+            c("craft.mj_explode"),
+            c("craft.mj_clear"),
+        ],
+    ),
+    c("craft.reverse"),
+    s(
+        "Seal",
+        "craft_seal",
+        "craft.seal",
+        &[c("craft.gap"), c("craft.overcut")],
+    ),
+    s(
+        "Cool Point",
+        "craft_cool_point",
+        "craft.cool_point",
+        &[c("craft.cool_auto"), c("craft.cool_clear")],
+    ),
+    s(
+        "Chamfer",
+        "craft_chamfer",
+        "craft.chamfer",
+        &[c("craft.chamfer_manual"), c("craft.chamfer_auto")],
+    ),
+    c("craft.unload"),
+    RawNode::Sep,
+    s(
+        "Sort",
+        "sort_run",
+        "sort.run",
+        &[
+            c("sort.small_first"),
+            c("sort.left_right"),
+            c("sort.right_left"),
+            c("sort.bottom_top"),
+            c("sort.top_bottom"),
+            c("sort.nearest"),
+            c("sort.shortest"),
+            c("sort.grid"),
+            c("sort.in_out"),
+            c("sort.out_in"),
+            c("sort.layer_first"),
+            c("sort.layer_last"),
+            c("sort.keep"),
+            RawNode::Sep,
+            c("sort.first"),
+            c("sort.last"),
+            c("sort.avoid"),
+        ],
+    ),
+    s(
+        "Manual Sort",
+        "sort_manual",
+        "sort.manual",
+        &[c("sort.manual_prev"), c("sort.manual_end")],
+    ),
+    RawNode::Sep,
+    c("tool.array"),
+    s(
+        "Array More",
+        "array_more",
+        "",
+        &[
+            c("camx.array_circular"),
+            c("camx.array_sheet"),
+            c("camx.rect_share"),
+        ],
+    ),
+    s(
+        "Scan Cutting",
+        "tool_scan_cut",
+        "tool.scan_cut",
+        &[
+            c("tool.scan_circle"),
+            c("tool.scan_line"),
+            c("tool.engrave"),
+        ],
+    ),
+    s(
+        "Share Edge",
+        "tool_share_edge",
+        "tool.share_edge",
+        &[c("tool.share_edge_c")],
+    ),
+    c("tool.bridge"),
+    s(
+        "Optimize",
+        "tool_optimize",
+        "tool.optimize",
+        &[
+            c("opt.smooth"),
+            c("opt.segment"),
+            c("opt.dedup"),
+            c("opt.join"),
+            c("opt.replace_circle"),
+            c("opt.adjust_start"),
+            RawNode::Sep,
+            c("camx.cleanup"),
+            c("camx.fill_circle"),
+            c("camx.alpha"),
+            c("camx.alpha_clear"),
+        ],
+    ),
+    c("tool.onekey"),
+    RawNode::Sep,
+    s(
+        "Labels",
+        "labels",
+        "",
+        &[
+            c("labels.part_labels"),
+            c("labels.etch_part_ids"),
+            c("labels.remnant_labels"),
+            c("labels.job_tickets"),
+            c("labels.remove_marking"),
+        ],
+    ),
+    RawNode::Sep,
+    s(
+        "Nest",
+        "nest",
+        "",
+        &[
+            c("nest.show"),
+            c("nest.new"),
+            c("nest.open"),
+            c("nest.save"),
+            c("nest.save_as"),
+            c("nest.export"),
+            RawNode::Sep,
+            c("nest.import_part"),
+            c("nest.add_part"),
+            c("nest.import_sheet"),
+            c("nest.add_sheet"),
+            RawNode::Sep,
+            c("nest.params"),
+            c("nest.run"),
+            c("nest.simple"),
+            c("nest.to_main"),
+        ],
+    ),
+];
+
+const WORKSPACE_MENU_RAW: &[RawNode] = &[];
+
+const MACHINE_MENU_RAW: &[RawNode] = &[
+    c("machine.workspace"),
+    RawNode::Sep,
+    c("hw.connect_sim"),
+    c("hw.reconnect"),
+    c("hw.set_ip"),
+    c("hw.net_test"),
+    RawNode::Sep,
+    s(
+        "Home",
+        "machine_home",
+        "machine.home",
+        &[
+            c("machine.home_zf_then_xy"),
+            c("machine.home_xyz"),
+            c("machine.home_x"),
+            c("machine.home_y"),
+            c("machine.home_af"),
+        ],
+    ),
+    s(
+        "Edge Seek",
+        "machine_edge_seek",
+        "machine.edge_seek",
+        &[
+            c("machine.edge_disc"),
+            c("machine.edge_capacitive"),
+            c("machine.edge_two_point"),
+            c("machine.edge_clear"),
+        ],
+    ),
+    s(
+        "Coordinate",
+        "coord_select",
+        "coord.select",
+        &[
+            c("coord.float"),
+            c("coord.tool1"),
+            c("coord.tool2"),
+            c("coord.tool3"),
+            c("coord.tool4"),
+            c("coord.tool5"),
+            c("coord.tool6"),
+            c("coord.manual"),
+        ],
+    ),
+    c("coord.set_origin"),
+    c("coord.return_origin"),
+    RawNode::Sep,
+    c("run.frame"),
+    c("run.dry_run"),
+    c("run.start"),
+    c("run.hold"),
+    c("run.stop"),
+    c("run.arm"),
+    RawNode::Sep,
+    c("card.break_resume"),
+    c("card.alarms"),
+    c("card.clear_alarms"),
+    c("queue.add_current"),
+    c("queue.confirm_sheet"),
+    c("job.offline"),
+    RawNode::Sep,
+    s(
+        "Laser Type",
+        "machine_laser_type",
+        "machine.laser_type",
+        &[c("machine.laser_fiber"), c("machine.laser_co2")],
+    ),
+    c("dev.laser"),
+    c("dev.follower"),
+    c("dev.pendant"),
+    c("hw.remoter_match"),
+    RawNode::Sep,
+    s(
+        "Wizards",
+        "wizards",
+        "",
+        &[
+            c("wizard.commissioning"),
+            c("wizard.laser_test"),
+            c("wizard.focus_home"),
+            c("wizard.follower_calibration"),
+            c("wizard.edge_seek_disc"),
+            c("wizard.edge_seek_cap3"),
+            c("wizard.edge_seek_cap4"),
+            c("wizard.edge_seek_two_point"),
+        ],
+    ),
+    s(
+        "Monitors",
+        "monitors",
+        "",
+        &[
+            c("mon.controller"),
+            c("mon.ftc"),
+            c("mon.af"),
+            c("mon.ext"),
+            c("monitor.toggle"),
+        ],
+    ),
+    s(
+        "Auxiliary",
+        "auxiliary",
+        "",
+        &[
+            c("aux.interferometer"),
+            c("aux.ball_arm"),
+            c("aux.burn_in"),
+            c("aux.light_test"),
+            c("aux.batch_cut"),
+            c("aux.maintain"),
+            c("aux.custom_io"),
+            c("aux.custom_io_nl"),
+            c("aux.dedust"),
+        ],
+    ),
+    RawNode::Sep,
+    c("machine.setup"),
+    c("hw.options"),
+    c("card.params"),
+    c("machine.safety_io"),
+    c("machine.import_install"),
+    c("card.stream_process"),
+    s(
+        "Upgrade",
+        "hw_upgrade",
+        "hw.upgrade",
+        &[c("hw.upgrade_ftc"), c("hw.upgrade_ext")],
+    ),
+    c("hw.restart"),
+];
+
+const TOOLS_MENU_RAW: &[RawNode] = &[
+    s(
+        "Diagnostics",
+        "diagnostics",
+        "",
+        &[
+            c("diag.log"),
+            c("diag.log_dir"),
+            c("diag.device_report"),
+            c("diag.measure"),
+            c("diag.work_report"),
+            c("diag.work_report_all"),
+            c("app.netcheck"),
+        ],
+    ),
+    s(
+        "Automation",
+        "automation",
+        "",
+        &[
+            c("api.toggle"),
+            c("api.settings"),
+            c("notify.settings"),
+            c("notify.test"),
+        ],
+    ),
+    c("practice.open"),
+    c("app.recovery"),
+    RawNode::Sep,
+    c("app.profile"),
+    c("app.dxf_modern"),
+    c("app.plugins"),
+    c("app.plugin_manager"),
+];
+
+const WINDOW_MENU_RAW: &[RawNode] = &[
+    c("window.minimize"),
+    c("window.zoom"),
+    c("window.fullscreen"),
+    RawNode::Sep,
+    s("Panels", "docks", "", &[]),
+    c("shell.reset_layout"),
+];
+
+const HELP_MENU_RAW: &[RawNode] = &[
+    c("shell.palette"),
+    RawNode::Sep,
+    c("app.help"),
+    c("shell.docs"),
+    c("shell.shortcuts"),
+    c("shell.welcome"),
+    RawNode::Sep,
+    c("diag.bundle"),
+    c("app.check_updates"),
+    RawNode::Sep,
+    c("app.about"),
+];
+
+fn prefix_menu_id(cmd_id: &str) -> &'static str {
+    let prefix = cmd_id.split('.').next().unwrap_or("");
+    match prefix {
+        "file" | "param" => "file",
+        "edit" | "select" | "xform" | "geom" | "partlist" | "props" => "edit",
+        "view" | "show" | "preview" => "view",
+        "draw" => "draw",
+        "craft" | "cam" | "camx" | "sort" | "opt" | "tool" | "process" | "nest" | "labels" => {
+            "process"
+        }
+        "workspace" => "workspace",
+        "machine" | "hw" | "coord" | "card" | "run" | "job" | "queue" | "dev" | "mon"
+        | "monitor" | "aux" | "wizard" | "sim" => "machine",
+        "window" => "window",
+        "shell" => "help",
+        _ => "tools",
+    }
+}
+
+fn filter_raw_menu(
+    entries: &[RawNode],
+    known: &IndexSet<&'static str>,
+    seen: &mut IndexSet<&'static str>,
+) -> Vec<MenuNode> {
+    let mut out = Vec::new();
+    for e in entries {
+        match e {
+            RawNode::Cmd(id) => {
+                if let Some(&k) = known.get(id)
+                    && seen.insert(k)
+                {
+                    out.push(MenuNode::Command(k.to_string()));
+                }
             }
-            "draw" => cmd
-                .placement
-                .menu_locations
-                .iter()
-                .any(|m| m.eq_ignore_ascii_case("draw")),
-            "cam" | "process" => {
-                cmd.placement
-                    .menu_locations
-                    .iter()
-                    .any(|m| m.eq_ignore_ascii_case("process"))
-                    && !is_nest_cmd(&cmd.id)
+            RawNode::Sep => {
+                if let Some(last) = out.last()
+                    && !matches!(last, MenuNode::Separator)
+                {
+                    out.push(MenuNode::Separator);
+                }
             }
-            "nest" => {
-                is_nest_cmd(&cmd.id)
-                    || cmd
-                        .placement
-                        .menu_locations
-                        .iter()
-                        .any(|m| m.eq_ignore_ascii_case("nest"))
+            RawNode::Sub {
+                id,
+                title,
+                head,
+                items,
+            } => {
+                let head_opt = if !head.is_empty()
+                    && let Some(&k) = known.get(head)
+                    && seen.insert(k)
+                {
+                    Some(k.to_string())
+                } else {
+                    None
+                };
+                let filtered = filter_raw_menu(items, known, seen);
+                if head_opt.is_some() && filtered.is_empty() {
+                    if let Some(h) = head_opt {
+                        out.push(MenuNode::Command(h));
+                    }
+                } else if !filtered.is_empty() || matches!(*id, "recent" | "docks" | "theme") {
+                    let sub_title = if !title.is_empty() {
+                        (*title).to_string()
+                    } else if let Some(ref h) = head_opt {
+                        find_command(h)
+                            .map(|cmd| cmd.label.clone())
+                            .unwrap_or_else(|| h.clone())
+                    } else {
+                        (*id).to_string()
+                    };
+                    out.push(MenuNode::Submenu {
+                        id: (*id).to_string(),
+                        title: sub_title,
+                        head: head_opt,
+                        items: filtered,
+                    });
+                }
             }
-            "machine" => cmd
-                .placement
-                .menu_locations
-                .iter()
-                .any(|m| m.eq_ignore_ascii_case("machine")),
-            "view" => cmd
-                .placement
-                .menu_locations
-                .iter()
-                .any(|m| m.eq_ignore_ascii_case("view") || m.eq_ignore_ascii_case("workspace")),
-            "tools" => cmd
-                .placement
-                .menu_locations
-                .iter()
-                .any(|m| m.eq_ignore_ascii_case("tools") || m.eq_ignore_ascii_case("window")),
-            "help" => cmd
-                .placement
-                .menu_locations
-                .iter()
-                .any(|m| m.eq_ignore_ascii_case("help")),
-            _ => false,
+        }
+    }
+    while matches!(out.last(), Some(MenuNode::Separator)) {
+        out.pop();
+    }
+    out
+}
+
+static MENU_LAYOUT: LazyLock<Vec<MenuSpec>> = LazyLock::new(|| {
+    let known: IndexSet<&'static str> =
+        CATALOG.commands.iter().map(|cmd| cmd.id.as_str()).collect();
+    let mut seen: IndexSet<&'static str> = IndexSet::new();
+
+    let defs: [(&str, &str, &[RawNode]); 10] = [
+        ("file", "File", FILE_MENU_RAW),
+        ("edit", "Edit", EDIT_MENU_RAW),
+        ("view", "View", VIEW_MENU_RAW),
+        ("draw", "Draw", DRAW_MENU_RAW),
+        ("process", "Process", PROCESS_MENU_RAW),
+        ("workspace", "Workspace", WORKSPACE_MENU_RAW),
+        ("machine", "Machine", MACHINE_MENU_RAW),
+        ("tools", "Tools", TOOLS_MENU_RAW),
+        ("window", "Window", WINDOW_MENU_RAW),
+        ("help", "Help", HELP_MENU_RAW),
+    ];
+
+    let mut menus: Vec<MenuSpec> = defs
+        .iter()
+        .map(|(id, title, raw)| MenuSpec {
+            id: (*id).to_string(),
+            title: (*title).to_string(),
+            items: filter_raw_menu(raw, &known, &mut seen),
         })
-        .collect()
+        .collect();
+
+    // Workspace menu: built-in 6 in rail order, then any extra workspace.* commands.
+    if let Some(ws_menu) = menus.iter_mut().find(|m| m.id == "workspace") {
+        let builtin = [
+            "workspace.design",
+            "workspace.process",
+            "workspace.nest",
+            "workspace.run",
+            "workspace.report",
+            "workspace.machine",
+        ];
+        for id in builtin {
+            if let Some(&k) = known.get(id)
+                && seen.insert(k)
+            {
+                ws_menu.items.push(MenuNode::Command(k.to_string()));
+            }
+        }
+        let mut extras: Vec<&'static str> = known
+            .iter()
+            .copied()
+            .filter(|id| id.starts_with("workspace.") && !seen.contains(id))
+            .collect();
+        extras.sort();
+        if !extras.is_empty() && !ws_menu.items.is_empty() {
+            ws_menu.items.push(MenuNode::Separator);
+        }
+        for k in extras {
+            seen.insert(k);
+            ws_menu.items.push(MenuNode::Command(k.to_string()));
+        }
+    }
+
+    // Place any remaining catalog commands once via PREFIX_MENU into a "More" submenu.
+    let mut rest: Vec<&'static str> = known
+        .iter()
+        .copied()
+        .filter(|id| !seen.contains(id))
+        .collect();
+    rest.sort();
+    for cid in rest {
+        let target = prefix_menu_id(cid);
+        let menu_idx = menus
+            .iter()
+            .position(|m| m.id == target)
+            .unwrap_or_else(|| menus.iter().position(|m| m.id == "tools").unwrap_or(0));
+        let menu = &mut menus[menu_idx];
+        let more_pos = menu
+            .items
+            .iter()
+            .position(|n| matches!(n, MenuNode::Submenu { id, .. } if id == "more"));
+        if let Some(idx) = more_pos {
+            if let MenuNode::Submenu { items, .. } = &mut menu.items[idx] {
+                items.push(MenuNode::Command(cid.to_string()));
+            }
+        } else {
+            if !menu.items.is_empty() && !matches!(menu.items.last(), Some(MenuNode::Separator)) {
+                menu.items.push(MenuNode::Separator);
+            }
+            menu.items.push(MenuNode::Submenu {
+                id: "more".to_string(),
+                title: "More".to_string(),
+                head: None,
+                items: vec![MenuNode::Command(cid.to_string())],
+            });
+        }
+        seen.insert(cid);
+    }
+
+    menus
+});
+
+/// Hierarchical 10-menu specification matching Python `menu_spec.py` with zero duplicates.
+pub fn menu_layout() -> &'static [MenuSpec] {
+    &MENU_LAYOUT
 }
 
-fn is_arrange_cmd(id: &str) -> bool {
-    id.starts_with("align.")
-        || id.starts_with("arrange.")
-        || id.starts_with("array.")
-        || id.starts_with("transform.")
-        || id.starts_with("sort.")
-        || id.contains("group")
-        || id.contains("mirror")
-        || id.contains("rotate")
+/// Resolve legacy command aliases (e.g. `"machine.dry_run"` -> `"run.dry_run"`) while
+/// preserving canonical catalog IDs and `"nest.send_queue"`.
+pub fn resolve_command_alias(id: &str) -> &str {
+    match id {
+        "machine.stop" | "safety.estop" | "safety.halt" => "run.stop",
+        "machine.hold" | "machine.pause" => "run.hold",
+        "machine.start" | "machine.resume" => "run.start",
+        "machine.dry_run" => "run.dry_run",
+        "machine.frame" => "run.frame",
+        "machine.arm" | "machine.disarm" => "run.arm",
+        "view.fit" => "view.zoom_fit",
+        "app.settings" => "app.options",
+        "plugins.manager" => "app.plugin_manager",
+        "nest.send_queue" => "nest.send_queue",
+        other => other,
+    }
 }
 
-fn is_nest_cmd(id: &str) -> bool {
-    id.starts_with("nest.") || id.starts_with("order.") || id.starts_with("orders.")
+/// Ribbon group layout spec matching Python `ribbon_spec.py` (`caption` + `(cmd_id, large)`).
+pub struct RibbonGroupLayout {
+    pub caption: &'static str,
+    pub buttons: &'static [(&'static str, bool)],
+}
+
+const START_GROUPS: &[RibbonGroupLayout] = &[
+    RibbonGroupLayout {
+        caption: "File",
+        buttons: &[
+            ("file.new", true),
+            ("file.open", true),
+            ("file.import", true),
+            ("file.save", true),
+            ("file.save_as", true),
+            ("file.bitmap", true),
+        ],
+    },
+    RibbonGroupLayout {
+        caption: "Initialize",
+        buttons: &[
+            ("machine.home", true),
+            ("machine.edge_seek", true),
+            ("machine.laser_type", true),
+        ],
+    },
+    RibbonGroupLayout {
+        caption: "Coordinate",
+        buttons: &[
+            ("coord.select", true),
+            ("coord.set_origin", true),
+            ("coord.return_origin", true),
+        ],
+    },
+    RibbonGroupLayout {
+        caption: "Backup",
+        buttons: &[("param.backup", true), ("param.restore", true)],
+    },
+    RibbonGroupLayout {
+        caption: "Help",
+        buttons: &[
+            ("app.options", true),
+            ("app.help", true),
+            ("app.about", true),
+        ],
+    },
+];
+
+const COMMON_GROUPS: &[RibbonGroupLayout] = &[
+    RibbonGroupLayout {
+        caption: "View",
+        buttons: &[
+            ("view.select_mode", true),
+            ("view.node_edit", true),
+            ("view.pan_mode", true),
+            ("view.zoom_in", false),
+            ("view.zoom_out", false),
+            ("view.zoom_fit", false),
+            ("view.fit_table", false),
+            ("edit.undo", false),
+            ("edit.redo", false),
+        ],
+    },
+    RibbonGroupLayout {
+        caption: "Select",
+        buttons: &[
+            ("select.all", false),
+            ("select.invert", false),
+            ("select.unclosed", false),
+            ("select.similar", false),
+            ("select.inner", false),
+            ("select.outer", false),
+        ],
+    },
+    RibbonGroupLayout {
+        caption: "Show",
+        buttons: &[
+            ("show.bbox", false),
+            ("show.unclosed_red", false),
+            ("show.index", false),
+            ("show.start", false),
+            ("show.direction", false),
+            ("show.move_path", false),
+            ("show.toolpath", false),
+        ],
+    },
+    RibbonGroupLayout {
+        caption: "Transform",
+        buttons: &[
+            ("xform.size", true),
+            ("xform.align", true),
+            ("xform.mirror_h", false),
+            ("xform.mirror_v", false),
+            ("xform.rotate", true),
+        ],
+    },
+];
+
+const PROCESS_GROUPS: &[RibbonGroupLayout] = &[
+    RibbonGroupLayout {
+        caption: "Lead line",
+        buttons: &[
+            ("craft.lead", true),
+            ("craft.start_point", true),
+            ("craft.home_ref", true),
+        ],
+    },
+    RibbonGroupLayout {
+        caption: "Compensate",
+        buttons: &[
+            ("craft.kerf", true),
+            ("craft.inside", false),
+            ("craft.outside", false),
+            ("craft.circle_cut", false),
+        ],
+    },
+    RibbonGroupLayout {
+        caption: "Micro joint",
+        buttons: &[
+            ("craft.microjoint", true),
+            ("craft.reverse", false),
+            ("craft.seal", false),
+            ("craft.cool_point", false),
+        ],
+    },
+    RibbonGroupLayout {
+        caption: "Corners",
+        buttons: &[
+            ("craft.chamfer", false),
+            ("craft.unload", false),
+            ("geom.merge", false),
+            ("geom.explode", false),
+            ("geom.split", false),
+            ("geom.smooth", false),
+        ],
+    },
+    RibbonGroupLayout {
+        caption: "Sort",
+        buttons: &[("sort.run", true), ("sort.manual", true)],
+    },
+    RibbonGroupLayout {
+        caption: "Tools",
+        buttons: &[
+            ("tool.array", true),
+            ("tool.group", true),
+            ("tool.scan_cut", true),
+            ("tool.share_edge", true),
+            ("tool.bridge", true),
+            ("tool.measure", true),
+            ("tool.optimize", true),
+            ("tool.onekey", true),
+        ],
+    },
+];
+
+const DRAW_GROUPS: &[RibbonGroupLayout] = &[
+    RibbonGroupLayout {
+        caption: "Shapes",
+        buttons: &[
+            ("draw.line", false),
+            ("draw.pline", false),
+            ("draw.rect", false),
+            ("draw.round_rect", false),
+            ("draw.polygon", false),
+            ("draw.star", false),
+            ("draw.circle", false),
+            ("draw.circle3", false),
+            ("draw.arc3", false),
+            ("draw.scan_arc", false),
+            ("draw.ellipse", false),
+            ("draw.text", false),
+            ("draw.curve", false),
+            ("draw.point", false),
+        ],
+    },
+    RibbonGroupLayout {
+        caption: "Edit & Text",
+        buttons: &[
+            ("draw.trim", false),
+            ("draw.extend", false),
+            ("draw.advert_text", false),
+            ("draw.adv_text", false),
+            ("draw.qr", false),
+            ("draw.linear_fill", false),
+        ],
+    },
+    RibbonGroupLayout {
+        caption: "Nudge",
+        buttons: &[("draw.fine_tune", true)],
+    },
+];
+
+const SYS_GROUPS: &[RibbonGroupLayout] = &[
+    RibbonGroupLayout {
+        caption: "Monitor",
+        buttons: &[
+            ("mon.controller", true),
+            ("mon.ftc", true),
+            ("mon.af", true),
+            ("mon.ext", true),
+        ],
+    },
+    RibbonGroupLayout {
+        caption: "Diagnostics",
+        buttons: &[
+            ("diag.log", true),
+            ("diag.device_report", true),
+            ("diag.measure", true),
+            ("diag.work_report", true),
+        ],
+    },
+    RibbonGroupLayout {
+        caption: "Simulation",
+        buttons: &[
+            ("sim.speed", true),
+            ("job.offline", true),
+            ("sim.stop", true),
+        ],
+    },
+];
+
+const ADV_GROUPS: &[RibbonGroupLayout] = &[
+    RibbonGroupLayout {
+        caption: "Hardware",
+        buttons: &[
+            ("hw.options", true),
+            ("hw.reconnect", true),
+            ("hw.connect_sim", true),
+            ("hw.restart", true),
+            ("hw.upgrade", true),
+            ("hw.set_ip", true),
+            ("hw.net_test", true),
+            ("hw.remoter_match", true),
+        ],
+    },
+    RibbonGroupLayout {
+        caption: "Software",
+        buttons: &[("app.options", true), ("app.recovery", true)],
+    },
+    RibbonGroupLayout {
+        caption: "Auxiliary",
+        buttons: &[
+            ("aux.interferometer", true),
+            ("aux.ball_arm", true),
+            ("aux.burn_in", true),
+            ("aux.light_test", true),
+            ("aux.batch_cut", true),
+            ("aux.maintain", true),
+            ("aux.custom_io", true),
+            ("aux.dedust", true),
+        ],
+    },
+];
+
+const NEST_GROUPS: &[RibbonGroupLayout] = &[RibbonGroupLayout {
+    caption: "Nest",
+    buttons: &[
+        ("nest.new", true),
+        ("nest.save", true),
+        ("nest.save_as", true),
+        ("nest.import_part", true),
+        ("nest.import_sheet", true),
+        ("nest.run", true),
+        ("nest.add_part", true),
+        ("nest.to_main", true),
+    ],
+}];
+
+/// Framed ribbon group specs for any of the 12 Classic Ribbon tabs.
+pub fn ribbon_group_specs(tab_title: &str) -> &'static [RibbonGroupLayout] {
+    match tab_title {
+        "Start" => START_GROUPS,
+        "Common" => COMMON_GROUPS,
+        "Process" => PROCESS_GROUPS,
+        "Draw" => DRAW_GROUPS,
+        "System analysis" => SYS_GROUPS,
+        "Advanced" => ADV_GROUPS,
+        "Nest" => NEST_GROUPS,
+        _ => &[],
+    }
 }
 
 /// Register all 350 cataloged commands into a [`CommandRegistry`].

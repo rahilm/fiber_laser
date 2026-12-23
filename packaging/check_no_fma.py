@@ -92,8 +92,24 @@ def _is_parity_symbol(name: str) -> bool:
     return "rslaser_parity_ports" in name or bool(PARITY_SYM_RE.search(name))
 
 
+RSLASER_V0_INSTANTIATOR_RE = re.compile(r"Cs[0-9A-Za-z]+_\d+rslaser_[a-z0-9_]+(?:\.llvm\.[0-9]+)?$")
+
+
 def _is_rslaser_symbol(name: str) -> bool:
-    return bool(RSLASER_SYM_RE.search(name))
+    if _is_parity_symbol(name):
+        return True
+    # Strip Rust v0's trailing instantiating-crate tag (`Cs<disambiguator>_<len>rslaser_<crate>`)
+    # when checking whether the function itself is defined in an `rslaser_*` crate vs. a
+    # runtime-dispatched third-party SIMD crate (e.g. `rustfft::avx` monomorphized by `rslaser_nest`).
+    defining_path = RSLASER_V0_INSTANTIATOR_RE.sub("", name)
+    if NON_PARITY_CRATE_RE.search(defining_path) and not RSLASER_SYM_RE.search(defining_path):
+        return False
+    # MSVC demangled/mangled generic instantiation of `rustfft::avx::*` / `rustfft::neon::*`.
+    if ("rustfft" in name or "realfft" in name) and not RSLASER_SYM_RE.search(
+        re.sub(r"<.*>", "", name)
+    ):
+        return False
+    return bool(RSLASER_SYM_RE.search(defining_path))
 
 
 def _parity_module_of(name: str) -> str | None:

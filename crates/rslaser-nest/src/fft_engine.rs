@@ -3,11 +3,12 @@
 //! part-in-part hole masks, and exact geometric slide compaction.
 
 use crate::model::{
-    NestError, NestOptions, NestPart, NestResult, NestSheet, Placement, SheetLayout,
+    NestError, NestExecutionConfig, NestGravity, NestOptions, NestPart, NestProgress, NestResult,
+    NestSheet, Placement, SheetLayout,
 };
 use crate::shapes::{
-    IoShapes, allowed_orientations, ensure_ccw_ring, offset_io_shapes, parts_to_io_shapes,
-    shapes_area, shapes_bbox, shapes_centroid, sheet_io_shapes, transform_io_shapes,
+    IoShapes, ensure_ccw_ring, offset_io_shapes, parts_to_io_shapes, shapes_area, shapes_bbox,
+    shapes_centroid, sheet_io_shapes, transform_io_shapes,
 };
 use geo::{Contains, Coord, Distance, Euclidean, LineString, MultiPolygon, Polygon};
 use i_overlay::core::fill_rule::FillRule;
@@ -19,6 +20,7 @@ use rustfft::FftPlanner;
 use rustfft::num_complex::Complex32;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 const MAX_GRID_CELLS: usize = 512 * 512;
@@ -332,14 +334,17 @@ struct OrientData {
     bx0: usize,
     by0: usize,
     body_w: usize,
+    body_h: usize,
     fit_conj_fft: Vec<Complex32>,
     body_conj_fft: Vec<Complex32>,
 }
 
 struct PreparedPart {
     id: usize,
+    priority: i32,
     area: f64,
     quantity: usize,
+    max_quantity: usize,
     allow_in_hole: bool,
     origin: (f64, f64),
     base_shapes: IoShapes,
@@ -396,6 +401,7 @@ fn prepare_orient(
     let mut bx0 = mw;
     let mut bx1 = 0usize;
     let mut by0 = mh;
+    let mut by1 = 0usize;
     let mut any_body = false;
     for r in 0..mh {
         for c in 0..mw {
@@ -404,6 +410,7 @@ fn prepare_orient(
                 bx0 = bx0.min(c);
                 bx1 = bx1.max(c);
                 by0 = by0.min(r);
+                by1 = by1.max(r);
             }
         }
     }
@@ -442,6 +449,7 @@ fn prepare_orient(
         bx0,
         by0,
         body_w: bx1 - bx0 + 1,
+        body_h: by1 - by0 + 1,
         fit_conj_fft,
         body_conj_fft,
     })
@@ -483,13 +491,14 @@ fn exact_feasible(
     true
 }
 
-/// Exact halving compaction slide along `-y` and `-x`.
+/// Exact halving compaction slide along the gravity axes.
 fn compact_exact(
     s: &SheetState,
     shapes: &IoShapes,
     mut tx: f64,
     mut ty: f64,
     spacing: f64,
+    gravity: NestGravity,
 ) -> (IoShapes, f64, f64) {
     let mut cur = transform_io_shapes(shapes, 0.0, false, tx, ty);
     let min_step = if spacing <= 1e-6 {
@@ -497,9 +506,15 @@ fn compact_exact(
     } else {
         (s.res / 32.0).max(1e-2)
     };
+    let axes = match gravity {
+        NestGravity::Left | NestGravity::Auto => [(0.0, -1.0), (-1.0, 0.0)],
+        NestGravity::Bottom => [(-1.0, 0.0), (0.0, -1.0)],
+        NestGravity::Right => [(0.0, -1.0), (1.0, 0.0)],
+        NestGravity::Top => [(-1.0, 0.0), (0.0, 1.0)],
+    };
     for _ in 0..2 {
         let mut moved = false;
-        for (dx, dy) in [(0.0, -1.0), (-1.0, 0.0)] {
+        for (dx, dy) in axes {
             let mut step = 1.5 * s.res;
             while step > min_step {
                 let ntx = tx + dx * step;
@@ -605,28 +620,149 @@ fn placement_from_origin(
     }
 }
 
-/// Nest `parts` onto `sheets` via `realfft`-accelerated 2D cross-correlation bottom-left fill.
-pub fn nest_fft_blf(
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+}
+
+fn scan_best_grid_pos(
+    s: &SheetState,
+    od: &OrientData,
+    stat_ok: &[bool],
+    has_placed: bool,
+    corr_buf: &[f32],
+    gravity: NestGravity,
+    best_primary: Option<isize>,
+) -> Option<((isize, isize), usize, usize)> {
+    let r_lim = s.h.saturating_sub(od.mh).saturating_add(1).min(s.h);
+    let c_lim = s.w.saturating_sub(od.mw).saturating_add(1).min(s.w);
+    match gravity {
+        NestGravity::Left | NestGravity::Auto => {
+            for c in 0..c_lim {
+                let primary = (c + od.bx0 + od.body_w) as isize;
+                if best_primary.is_some_and(|bp| primary > bp) {
+                    break;
+                }
+                for r in 0..r_lim {
+                    let idx = r * s.w + c;
+                    if stat_ok[idx] && (!has_placed || corr_buf[idx] < 0.5) {
+                        return Some(((primary, (r + od.by0) as isize), r, c));
+                    }
+                }
+            }
+        }
+        NestGravity::Bottom => {
+            for r in 0..r_lim {
+                let primary = (r + od.by0 + od.body_h) as isize;
+                if best_primary.is_some_and(|bp| primary > bp) {
+                    break;
+                }
+                for c in 0..c_lim {
+                    let idx = r * s.w + c;
+                    if stat_ok[idx] && (!has_placed || corr_buf[idx] < 0.5) {
+                        return Some(((primary, (c + od.bx0) as isize), r, c));
+                    }
+                }
+            }
+        }
+        NestGravity::Right => {
+            for c in (0..c_lim).rev() {
+                let primary = -((c + od.bx0) as isize);
+                if best_primary.is_some_and(|bp| primary > bp) {
+                    break;
+                }
+                for r in 0..r_lim {
+                    let idx = r * s.w + c;
+                    if stat_ok[idx] && (!has_placed || corr_buf[idx] < 0.5) {
+                        return Some(((primary, (r + od.by0) as isize), r, c));
+                    }
+                }
+            }
+        }
+        NestGravity::Top => {
+            for r in (0..r_lim).rev() {
+                let primary = -((r + od.by0) as isize);
+                if best_primary.is_some_and(|bp| primary > bp) {
+                    break;
+                }
+                for c in 0..c_lim {
+                    let idx = r * s.w + c;
+                    if stat_ok[idx] && (!has_placed || corr_buf[idx] < 0.5) {
+                        return Some(((primary, (c + od.bx0) as isize), r, c));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Extended `realfft` 2D cross-correlation BLF nester supporting gravity, grain lock,
+/// common-line kerf spacing, priority, `max_quantity`, cancellation, and progress callbacks.
+pub fn nest_fft_blf_with_config(
     parts: &[NestPart],
     sheets: &[NestSheet],
-    opts: &NestOptions,
-    cell_mm: f64,
-) -> Result<NestResult, NestError> {
+    config: &NestExecutionConfig,
+    cancel: Option<&AtomicBool>,
+    mut progress_cb: Option<&mut (dyn FnMut(NestProgress) + '_)>,
+) -> Result<(NestResult, bool, NestGravity, Vec<String>), NestError> {
+    if config.gravity == NestGravity::Auto {
+        let mut cfg_left = config.clone();
+        cfg_left.gravity = NestGravity::Left;
+        let mut cfg_bottom = config.clone();
+        cfg_bottom.gravity = NestGravity::Bottom;
+        let (r_l, c_l, _, mut n_l) =
+            nest_fft_blf_with_config(parts, sheets, &cfg_left, cancel, progress_cb.as_deref_mut())?;
+        if c_l || is_cancelled(cancel) {
+            return Ok((r_l, true, NestGravity::Left, n_l));
+        }
+        let (r_b, c_b, _, n_b) =
+            nest_fft_blf_with_config(parts, sheets, &cfg_bottom, cancel, progress_cb)?;
+        let req_l: usize = parts
+            .iter()
+            .map(|p| r_l.placed.get(&p.id).copied().unwrap_or(0).min(p.quantity))
+            .sum();
+        let req_b: usize = parts
+            .iter()
+            .map(|p| r_b.placed.get(&p.id).copied().unwrap_or(0).min(p.quantity))
+            .sum();
+        let tot_l: usize = r_l.placed.values().sum();
+        let tot_b: usize = r_b.placed.values().sum();
+        let pick_bottom = req_b > req_l
+            || (req_b == req_l && r_b.layouts.len() < r_l.layouts.len())
+            || (req_b == req_l && r_b.layouts.len() == r_l.layouts.len() && tot_b > tot_l);
+        if pick_bottom {
+            let mut notes = n_b;
+            if c_b {
+                notes.push("cancelled".to_string());
+            }
+            return Ok((r_b, c_b, NestGravity::Bottom, notes));
+        }
+        if c_b {
+            n_l.push("cancelled".to_string());
+        }
+        return Ok((r_l, c_b, NestGravity::Left, n_l));
+    }
+
+    let start = Instant::now();
+    let opts = config.effective_options();
+    let gravity = config.gravity;
     let time_limit = opts.time_limit_s.max(0.05);
-    let deadline = Instant::now() + std::time::Duration::from_secs_f64(time_limit);
+    let deadline = start + std::time::Duration::from_secs_f64(time_limit);
     let spacing = opts.spacing_mm.max(0.0);
     let margin = opts.margin_mm.max(0.0);
 
     let mut result = NestResult::default();
+    let mut notes = Vec::new();
     if parts.is_empty() || sheets.is_empty() {
-        return Ok(result);
+        return Ok((result, false, gravity, notes));
     }
 
-    let mut max_sheet_area = 1.0f64;
+    let mut max_sheet_area = 1.0_f64;
     for sh in sheets {
         let (full, _) = sheet_io_shapes(sh, 0.0, 0.1);
         max_sheet_area = max_sheet_area.max(shapes_area(&full));
     }
+    let cell_mm = config.cell_mm;
     let base_res = if cell_mm.is_finite() && cell_mm > 0.0 {
         cell_mm
     } else {
@@ -636,7 +772,14 @@ pub fn nest_fft_blf(
     let tol = 0.05;
     let mut prepared: Vec<PreparedPart> = Vec::new();
     for np in parts {
-        if np.quantity == 0 || np.parts.is_empty() {
+        let req_qty = np.quantity;
+        let max_qty = config
+            .max_quantity
+            .get(&np.id)
+            .copied()
+            .unwrap_or(req_qty)
+            .max(req_qty);
+        if max_qty == 0 || np.parts.is_empty() {
             continue;
         }
         let g = parts_to_io_shapes(&np.parts, tol);
@@ -646,11 +789,14 @@ pub fn nest_fft_blf(
         }
         let (cx, cy) = shapes_centroid(&g);
         let centered = transform_io_shapes(&g, 0.0, false, -cx, -cy);
-        let orients = allowed_orientations(np, opts);
+        let orients = config.allowed_orientations_for(np);
+        let priority = config.priority.get(&np.id).copied().unwrap_or(0);
         prepared.push(PreparedPart {
             id: np.id,
+            priority,
             area,
-            quantity: np.quantity,
+            quantity: req_qty,
+            max_quantity: max_qty,
             allow_in_hole: np.allow_in_hole,
             origin: (cx, cy),
             base_shapes: centered,
@@ -658,22 +804,49 @@ pub fn nest_fft_blf(
         });
     }
     if prepared.is_empty() {
-        return Ok(result);
+        return Ok((result, false, gravity, notes));
     }
-    // Sort descending by net area, tie-break stably by id
-    prepared.sort_by(|a, b| b.area.total_cmp(&a.area).then_with(|| a.id.cmp(&b.id)));
+    prepared.sort_by(|a, b| {
+        b.priority
+            .cmp(&a.priority)
+            .then_with(|| b.area.total_cmp(&a.area))
+            .then_with(|| a.id.cmp(&b.id))
+    });
 
-    let mut need: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut req_need: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut max_need: BTreeMap<usize, usize> = BTreeMap::new();
+    let target_count: usize = prepared.iter().map(|p| p.quantity).sum();
+    let sheets_total: usize = sheets.iter().map(|s| s.quantity).sum();
     for p in &prepared {
-        need.insert(p.id, p.quantity);
+        req_need.insert(p.id, p.quantity);
+        max_need.insert(p.id, p.max_quantity);
         result.placed.insert(p.id, 0);
     }
 
     let mut exhausted: BTreeSet<usize> = BTreeSet::new();
+    let mut cancelled = false;
+    let mut placed_total_all = 0usize;
+    let mut sheet_cursor = 0usize;
 
-    for sh in sheets {
-        if sh.quantity == 0 || need.values().all(|&n| n == 0) {
+    if let Some(cb) = progress_cb.as_deref_mut() {
+        cb(NestProgress {
+            phase: "preparing".to_string(),
+            sheet_index: 0,
+            sheets_total,
+            placed_count: 0,
+            target_count,
+            fraction: 0.0,
+            elapsed_s: start.elapsed().as_secs_f64(),
+        });
+    }
+
+    'sheets: for sh in sheets {
+        if sh.quantity == 0 || req_need.values().all(|&n| n == 0) {
             continue;
+        }
+        if is_cancelled(cancel) {
+            cancelled = true;
+            break;
         }
         let (full, usable) = sheet_io_shapes(sh, margin, tol);
         let Some(full_bb) = shapes_bbox(&full) else {
@@ -684,7 +857,6 @@ pub fn nest_fft_blf(
             continue;
         }
 
-        // Choose grid resolution bounded safely to avoid OOM on gigantic sheets
         let mut res = base_res;
         let (mut w, mut h, mut pad);
         loop {
@@ -710,7 +882,6 @@ pub fn nest_fft_blf(
         let mut blocked_fft = vec![Complex32::new(0.0, 0.0); h * wc];
         fft.forward(&blocked, &mut blocked_fft);
 
-        // Precompute orientation masks & FFT conjugates once per sheet shape
         let mut orient_cache: BTreeMap<usize, Vec<OrientData>> = BTreeMap::new();
         let mut static_ok_cache: BTreeMap<(usize, usize), Option<Vec<bool>>> = BTreeMap::new();
         let mut prod_buf = vec![Complex32::new(0.0, 0.0); h * wc];
@@ -754,7 +925,11 @@ pub fn nest_fft_blf(
         }
 
         for copy in 0..sh.quantity {
-            if need.values().all(|&n| n == 0) || Instant::now() >= deadline {
+            if is_cancelled(cancel) {
+                cancelled = true;
+                break 'sheets;
+            }
+            if req_need.values().all(|&n| n == 0) || Instant::now() >= deadline {
                 break;
             }
             if copy > 0 && exhausted.contains(&sh.id) {
@@ -780,122 +955,125 @@ pub fn nest_fft_blf(
                 },
             };
 
-            for p in &prepared {
-                while need.get(&p.id).copied().unwrap_or(0) > 0 && Instant::now() < deadline {
-                    if s.dead.contains(&p.id) {
-                        break;
-                    }
-                    let Some(orients) = orient_cache.get(&p.id) else {
-                        s.dead.insert(p.id);
-                        break;
-                    };
-                    if orients.is_empty() {
-                        s.dead.insert(p.id);
-                        break;
-                    }
-                    let has_placed = !s.placed_exact.is_empty();
-                    let use_holes = opts.allow_part_in_part && p.allow_in_hole;
-                    if has_placed {
-                        if use_holes {
-                            fft.forward(&s.occ_holes, &mut occ_holes_fft);
+            for is_filler in [false, true] {
+                for p in &prepared {
+                    while Instant::now() < deadline && !is_cancelled(cancel) {
+                        let avail = if is_filler {
+                            max_need.get(&p.id).copied().unwrap_or(0)
                         } else {
-                            fft.forward(&s.occ_filled, &mut occ_filled_fft);
-                        }
-                    }
-
-                    let mut best: Option<((usize, usize), usize, usize, usize)> = None;
-                    for (oi, od) in orients.iter().enumerate() {
-                        let Some(Some(stat_ok)) = static_ok_cache.get(&(p.id, oi)) else {
-                            continue;
+                            req_need.get(&p.id).copied().unwrap_or(0)
                         };
-                        if has_placed {
-                            let occ_fft = if use_holes {
-                                &occ_holes_fft
-                            } else {
-                                &occ_filled_fft
-                            };
-                            fft.cross_correlate(
-                                occ_fft,
-                                &od.fit_conj_fft,
-                                &mut prod_buf,
-                                &mut work_buf,
-                                &mut corr_buf,
-                            );
+                        if avail == 0 || s.dead.contains(&p.id) {
+                            break;
                         }
-                        // Left-gravity BLF scan: smallest column j, then smallest row i
-                        let r_lim = s.h.saturating_sub(od.mh).saturating_add(1).min(s.h);
-                        let c_lim = s.w.saturating_sub(od.mw).saturating_add(1).min(s.w);
-                        let mut found_pos: Option<(usize, usize)> = None;
-                        'scan_c: for c in 0..c_lim {
-                            if let Some((best_sc, _, _, _)) = best
-                                && c + od.bx0 + od.body_w > best_sc.0
-                            {
-                                break;
-                            }
-                            for r in 0..r_lim {
-                                let idx = r * s.w + c;
-                                if stat_ok[idx] && (!has_placed || corr_buf[idx] < 0.5) {
-                                    found_pos = Some((r, c));
-                                    break 'scan_c;
-                                }
-                            }
-                        }
-                        if let Some((r, c)) = found_pos {
-                            let sc = (c + od.bx0 + od.body_w, r + od.by0);
-                            if best.is_none_or(|b| sc < b.0) {
-                                best = Some((sc, oi, r, c));
-                            }
-                        }
-                    }
-
-                    let Some((_, oi, r, c)) = best else {
-                        s.dead.insert(p.id);
-                        break;
-                    };
-                    let od = &orients[oi];
-                    let tx0 = s.x0 + (c as f64) * s.res - od.ox;
-                    let ty0 = s.y0 + (r as f64) * s.res - od.oy;
-                    let (placed_shapes, tx, ty) = compact_exact(&s, &od.geom, tx0, ty0, spacing);
-
-                    // Verify exact feasibility (keep uncompacted if compaction rejected)
-                    let exact_ok = shapes_bbox(&placed_shapes)
-                        .map(|bb| {
-                            exact_feasible(
-                                &s,
-                                &placed_shapes,
-                                &to_geo_mp(&placed_shapes),
-                                bb,
-                                spacing,
-                            )
-                        })
-                        .unwrap_or(false);
-                    let (final_shapes, ftx, fty) = if exact_ok {
-                        (placed_shapes, tx, ty)
-                    } else {
-                        let raw = transform_io_shapes(&od.geom, 0.0, false, tx0, ty0);
-                        let raw_ok = shapes_bbox(&raw)
-                            .map(|bb| exact_feasible(&s, &raw, &to_geo_mp(&raw), bb, spacing))
-                            .unwrap_or(false);
-                        if !raw_ok {
+                        let Some(orients) = orient_cache.get(&p.id) else {
+                            s.dead.insert(p.id);
+                            break;
+                        };
+                        if orients.is_empty() {
                             s.dead.insert(p.id);
                             break;
                         }
-                        (raw, tx0, ty0)
-                    };
+                        let has_placed = !s.placed_exact.is_empty();
+                        let use_holes = opts.allow_part_in_part && p.allow_in_hole;
+                        if has_placed {
+                            if use_holes {
+                                fft.forward(&s.occ_holes, &mut occ_holes_fft);
+                            } else {
+                                fft.forward(&s.occ_filled, &mut occ_filled_fft);
+                            }
+                        }
 
-                    commit_to_sheet(&mut s, &final_shapes, spacing, opts.allow_part_in_part);
-                    let pl = placement_from_origin(
-                        p.id,
-                        od.angle_deg,
-                        od.mirrored,
-                        p.origin,
-                        (ftx, fty),
-                    );
-                    s.layout.placements.push(pl);
-                    if let Some(n) = need.get_mut(&p.id) {
-                        *n = n.saturating_sub(1);
+                        let mut best: Option<((isize, isize), usize, usize, usize)> = None;
+                        for (oi, od) in orients.iter().enumerate() {
+                            let Some(Some(stat_ok)) = static_ok_cache.get(&(p.id, oi)) else {
+                                continue;
+                            };
+                            if has_placed {
+                                let occ_fft = if use_holes {
+                                    &occ_holes_fft
+                                } else {
+                                    &occ_filled_fft
+                                };
+                                fft.cross_correlate(
+                                    occ_fft,
+                                    &od.fit_conj_fft,
+                                    &mut prod_buf,
+                                    &mut work_buf,
+                                    &mut corr_buf,
+                                );
+                            }
+                            if let Some((sc, r, c)) = scan_best_grid_pos(
+                                &s,
+                                od,
+                                stat_ok,
+                                has_placed,
+                                &corr_buf,
+                                gravity,
+                                best.map(|b| b.0.0),
+                            ) && best.is_none_or(|b| sc < b.0)
+                            {
+                                best = Some((sc, oi, r, c));
+                            }
+                        }
+
+                        let Some((_, oi, r, c)) = best else {
+                            s.dead.insert(p.id);
+                            break;
+                        };
+                        let od = &orients[oi];
+                        let tx0 = s.x0 + (c as f64) * s.res - od.ox;
+                        let ty0 = s.y0 + (r as f64) * s.res - od.oy;
+                        let (placed_shapes, tx, ty) =
+                            compact_exact(&s, &od.geom, tx0, ty0, spacing, gravity);
+
+                        let exact_ok = shapes_bbox(&placed_shapes)
+                            .map(|bb| {
+                                exact_feasible(
+                                    &s,
+                                    &placed_shapes,
+                                    &to_geo_mp(&placed_shapes),
+                                    bb,
+                                    spacing,
+                                )
+                            })
+                            .unwrap_or(false);
+                        let (final_shapes, ftx, fty) = if exact_ok {
+                            (placed_shapes, tx, ty)
+                        } else {
+                            let raw = transform_io_shapes(&od.geom, 0.0, false, tx0, ty0);
+                            let raw_ok = shapes_bbox(&raw)
+                                .map(|bb| exact_feasible(&s, &raw, &to_geo_mp(&raw), bb, spacing))
+                                .unwrap_or(false);
+                            if !raw_ok {
+                                s.dead.insert(p.id);
+                                break;
+                            }
+                            (raw, tx0, ty0)
+                        };
+
+                        commit_to_sheet(&mut s, &final_shapes, spacing, opts.allow_part_in_part);
+                        let pl = placement_from_origin(
+                            p.id,
+                            od.angle_deg,
+                            od.mirrored,
+                            p.origin,
+                            (ftx, fty),
+                        );
+                        s.layout.placements.push(pl);
+                        if !is_filler && let Some(n) = req_need.get_mut(&p.id) {
+                            *n = n.saturating_sub(1);
+                        }
+                        if let Some(n) = max_need.get_mut(&p.id) {
+                            *n = n.saturating_sub(1);
+                        }
+                        *result.placed.entry(p.id).or_insert(0) += 1;
+                        placed_total_all += 1;
                     }
-                    *result.placed.entry(p.id).or_insert(0) += 1;
+                    if is_cancelled(cancel) {
+                        cancelled = true;
+                        break;
+                    }
                 }
             }
 
@@ -909,8 +1087,45 @@ pub fn nest_fft_blf(
                 0.0
             };
             result.layouts.push(s.layout);
+            sheet_cursor += 1;
+
+            if let Some(cb) = progress_cb.as_deref_mut() {
+                let frac = if target_count > 0 {
+                    (placed_total_all.min(target_count) as f64) / (target_count as f64)
+                } else {
+                    1.0
+                };
+                cb(NestProgress {
+                    phase: "nesting".to_string(),
+                    sheet_index: sheet_cursor,
+                    sheets_total,
+                    placed_count: placed_total_all,
+                    target_count,
+                    fraction: frac,
+                    elapsed_s: start.elapsed().as_secs_f64(),
+                });
+            }
         }
     }
 
-    Ok(result)
+    if cancelled {
+        notes.push("cancelled".to_string());
+    }
+    Ok((result, cancelled, gravity, notes))
+}
+
+/// Nest `parts` onto `sheets` via `realfft`-accelerated 2D cross-correlation bottom-left fill.
+pub fn nest_fft_blf(
+    parts: &[NestPart],
+    sheets: &[NestSheet],
+    opts: &NestOptions,
+    cell_mm: f64,
+) -> Result<NestResult, NestError> {
+    let cfg = NestExecutionConfig {
+        options: *opts,
+        cell_mm,
+        ..NestExecutionConfig::default()
+    };
+    let (res, _, _, _) = nest_fft_blf_with_config(parts, sheets, &cfg, None, None)?;
+    Ok(res)
 }

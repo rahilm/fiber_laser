@@ -2,7 +2,7 @@
 //! `rslaser_formats_cad::labels::pdf::PdfDocument`.
 
 use crate::ledger::{
-    AlarmRecord, DaySummary, LedgerSummary, ProductionRecord, atomic_write_bytes,
+    AlarmRecord, DaySummary, JobCostBreakdown, LedgerSummary, ProductionRecord, atomic_write_bytes,
     format_timestamp_utc,
 };
 use rslaser_formats_cad::labels::pdf::{PdfDocument, PdfPage, fit_text};
@@ -373,6 +373,73 @@ pub fn render_production_report_pdf(
     ];
     y = draw_kv_table(&mut doc, y, "Summary Metrics", &kpi_rows, options);
 
+    // Aggregate cost breakdown across jobs that carry cost data.
+    let mut c_machine = 0.0_f64;
+    let mut c_gas = 0.0_f64;
+    let mut c_power = 0.0_f64;
+    let mut c_cut = 0.0_f64;
+    let mut c_pierces = 0.0_f64;
+    let mut c_material = 0.0_f64;
+    let mut c_total = 0.0_f64;
+    let mut has_cost = false;
+    let mut cost_cur = summary.currency.clone();
+    for j in jobs {
+        if let Some(c) = &j.cost {
+            has_cost = true;
+            c_machine += c.machine;
+            c_gas += c.gas;
+            c_power += c.power;
+            c_cut += c.cut;
+            c_pierces += c.pierces;
+            c_material += c.material;
+            c_total += c.total;
+            if cost_cur.is_empty() && !c.currency.is_empty() {
+                cost_cur = c.currency.clone();
+            }
+        }
+    }
+    if has_cost {
+        let cb = JobCostBreakdown {
+            currency: cost_cur,
+            machine: c_machine,
+            gas: c_gas,
+            power: c_power,
+            cut: c_cut,
+            pierces: c_pierces,
+            material: c_material,
+            total: c_total,
+        };
+        let suf = if cb.currency.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", cb.currency)
+        };
+        let cost_rows = vec![
+            ("Machine".to_string(), format!("{:.2}{suf}", cb.machine)),
+            ("Gas".to_string(), format!("{:.2}{suf}", cb.gas)),
+            ("Power".to_string(), format!("{:.2}{suf}", cb.power)),
+            (
+                "Cut / Pierces".to_string(),
+                format!("{:.2} / {:.2}{suf}", cb.cut, cb.pierces),
+            ),
+            ("Material".to_string(), format!("{:.2}{suf}", cb.material)),
+            ("Total".to_string(), format!("{:.2}{suf}", cb.total)),
+        ];
+        y = draw_kv_table(&mut doc, y, "Cost Breakdown", &cost_rows, options);
+    }
+
+    if options.include_alarms && !alarms.is_empty() {
+        let alarm_dur_s: f64 = alarms.iter().map(|a| a.duration_s(None)).sum();
+        let alarm_summary_rows = vec![
+            ("Alarm Events".to_string(), alarms.len().to_string()),
+            (
+                "Total Alarm Duration".to_string(),
+                format_duration_mmss(alarm_dur_s),
+            ),
+        ];
+        y = draw_kv_table(&mut doc, y, "Alarm Summary", &alarm_summary_rows, options);
+    }
+
     if !days.is_empty() {
         let day_cols = [26.0, 14.0, 12.0, 14.0, 24.0, 22.0, 20.0, 18.0, 30.0];
         let day_header = [
@@ -528,6 +595,120 @@ pub fn write_report_pdf(path: &Path, pdf_bytes: &[u8]) -> Result<(), PdfReportEr
     Ok(())
 }
 
+/// One sheet layout row inside a nest summary PDF.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NestSheetPdfRow {
+    pub sheet_name: String,
+    pub width_mm: f64,
+    pub height_mm: f64,
+    pub placed_parts: usize,
+    pub utilisation: f64,
+}
+
+/// Summary input for [`render_nest_summary_pdf`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct NestSummaryPdfInput {
+    pub job_name: String,
+    pub material: String,
+    pub thickness_mm: f64,
+    pub engine: String,
+    pub total_placed: usize,
+    pub total_unplaced: usize,
+    pub avg_utilisation: f64,
+    pub cut_length_mm: f64,
+    pub pierces: usize,
+    pub elapsed_s: f64,
+    pub sheets: Vec<NestSheetPdfRow>,
+}
+
+/// Render an A4 `%PDF-1.4` nest summary report.
+pub fn render_nest_summary_pdf(
+    input: &NestSummaryPdfInput,
+    options: &ProductionReportOptions,
+) -> Result<Vec<u8>, PdfReportError> {
+    let title = if options.title.is_empty() {
+        "rslaser Nest Summary"
+    } else {
+        options.title.as_str()
+    };
+    let mut doc = PdfDocument::new(title, &options.author);
+    let page = doc.page(A4_WIDTH_MM, A4_HEIGHT_MM);
+    let mut y = draw_header(page, title, options);
+
+    let mat = if input.material.is_empty() {
+        "-".to_string()
+    } else {
+        format!("{} ({:.2} mm)", input.material, input.thickness_mm)
+    };
+    let kpis = vec![
+        ("Job".to_string(), input.job_name.clone()),
+        ("Material".to_string(), mat),
+        ("Engine".to_string(), input.engine.clone()),
+        (
+            "Sheets / Placed / Unplaced".to_string(),
+            format!(
+                "{} / {} / {}",
+                input.sheets.len(),
+                input.total_placed,
+                input.total_unplaced
+            ),
+        ),
+        (
+            "Average Utilisation".to_string(),
+            format!("{:.1}%", input.avg_utilisation * 100.0),
+        ),
+        (
+            "Cut Length / Pierces".to_string(),
+            format!("{:.2} m / {}", input.cut_length_mm / 1000.0, input.pierces),
+        ),
+        (
+            "Solve Time".to_string(),
+            format!("{:.2} s", input.elapsed_s),
+        ),
+    ];
+    y = draw_kv_table(&mut doc, y, "Nest Summary", &kpis, options);
+
+    if !input.sheets.is_empty() {
+        let cols = [54.0, 44.0, 26.0, 28.0, 28.0];
+        let header = ["Sheet", "Size (mm)", "Parts", "Util (%)", "Scrap (%)"];
+        if y + 20.0 > BODY_BOTTOM {
+            let p = doc.page(A4_WIDTH_MM, A4_HEIGHT_MM);
+            y = draw_cont_header(p, "Sheet Layouts", options);
+        } else {
+            let p = doc.pages.last_mut().unwrap();
+            y = draw_section_heading(p, y, "Sheet Layouts");
+        }
+        {
+            let p = doc.pages.last_mut().unwrap();
+            y = draw_table_row(p, y, &cols, &header, 8.0, true, true);
+        }
+        for sh in &input.sheets {
+            if y + ROW_H > BODY_BOTTOM {
+                let p = doc.page(A4_WIDTH_MM, A4_HEIGHT_MM);
+                y = draw_cont_header(p, "Sheet Layouts (cont.)", options);
+                y = draw_table_row(p, y, &cols, &header, 8.0, true, true);
+            }
+            let sz = format!("{:.0} x {:.0}", sh.width_mm, sh.height_mm);
+            let parts_s = sh.placed_parts.to_string();
+            let util_s = format!("{:.1}%", sh.utilisation * 100.0);
+            let scrap_s = format!("{:.1}%", (1.0 - sh.utilisation).max(0.0) * 100.0);
+            let p = doc.pages.last_mut().unwrap();
+            y = draw_table_row(
+                p,
+                y,
+                &cols,
+                &[sh.sheet_name.as_str(), &sz, &parts_s, &util_s, &scrap_s],
+                8.0,
+                false,
+                false,
+            );
+        }
+    }
+
+    apply_footers(&mut doc, options);
+    Ok(doc.to_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -566,5 +747,33 @@ mod tests {
         for p in 1..=count {
             assert!(text.contains(&format!("Page {p} of {count}")));
         }
+    }
+
+    #[test]
+    fn nest_summary_pdf_emits_valid_pdf_1_4() {
+        let input = NestSummaryPdfInput {
+            job_name: "Order_42".into(),
+            material: "SS304".into(),
+            thickness_mm: 3.0,
+            engine: "jagua".into(),
+            total_placed: 8,
+            total_unplaced: 1,
+            avg_utilisation: 0.72,
+            cut_length_mm: 12_340.0,
+            pierces: 16,
+            elapsed_s: 0.42,
+            sheets: vec![NestSheetPdfRow {
+                sheet_name: "Sheet 1".into(),
+                width_mm: 3000.0,
+                height_mm: 1500.0,
+                placed_parts: 8,
+                utilisation: 0.72,
+            }],
+        };
+        let pdf = render_nest_summary_pdf(&input, &ProductionReportOptions::default()).unwrap();
+        assert!(pdf.starts_with(b"%PDF-1.4"));
+        assert!(pdf.ends_with(b"%%EOF\n"));
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.contains("Order_42") || pdf.len() > 500);
     }
 }

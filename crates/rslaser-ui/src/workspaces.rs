@@ -2,6 +2,10 @@
 //! `Report`, and `Machine`.
 
 use crate::commands_catalog::{self, HARDWARE_SETTINGS_SECTIONS};
+use crate::design_ui::{
+    CadDialogState, DesignInspectorAction, PropertiesPanel, show_cad_quick_bar,
+    show_empty_canvas_welcome_if_empty,
+};
 use crate::dialogs_wizards::WizardKind;
 use crate::plugin_host_ui::{
     PluginHostUiState, render_plugin_panel_inline, show_slot_contribution_pill,
@@ -9,11 +13,13 @@ use crate::plugin_host_ui::{
 use crate::safety_chrome::{HoldToFireButton, JogPad, SafetyChromeEvent};
 use crate::shell::{DockFoldState, format_machine_coord_ltr};
 use crate::widgets::{
-    DayChart, InheritedField, LeadDiagram, PartList, RunCanvas, SheetView, TechForm,
+    DayChart, InheritedField, LeadDiagram, N_LAYERS, PartList, PartListAction, PartListExtras,
+    RunCanvas, SheetView, TechForm, layer_color,
 };
 use egui::{Color32, RichText, Role, WidgetInfo, vec2};
 use rslaser_canvas::{CadCanvasState, CraftPickKind, DrawToolKind};
 use rslaser_hal::{BufferBoundModel, ExecutionParadigm, MachineCapabilities, MachineProfile};
+use rslaser_model::Document;
 use rslaser_nest::NestJob;
 use rslaser_services::plugin_manager::{ActiveSlotContribution, PluginManager};
 use rslaser_services::usermodes::UserMode;
@@ -100,10 +106,19 @@ pub struct RunWorkspace {
     pub exclusive_active: bool,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ReportWorkspace {
     pub real_sources_only: bool,
     pub period_days: usize,
+}
+
+impl Default for ReportWorkspace {
+    fn default() -> Self {
+        Self {
+            real_sources_only: true,
+            period_days: 30,
+        }
+    }
 }
 
 /// Read-only view model rendered in `Machine -> Connection` and used to adapt tabs/monitors
@@ -213,6 +228,335 @@ pub enum WorkspaceAction {
     RunCommand(String),
     ExportCsv,
     ExportPdf,
+    PartListSelection(Vec<usize>),
+    InspectorActions(Vec<DesignInspectorAction>),
+}
+
+/// Full Design workspace wired to the single-source `Document`, 11-layer swatch panel,
+/// virtualized 8-column `PartList` with `PartListExtras`, interactive `CadCanvasWidget` +
+/// empty-canvas welcome overlay, mode-aware `PropertiesPanel` + `LeadDiagram`, CAD popover
+/// quick bar, `JogPad`, and `LogPanel`.
+#[allow(clippy::too_many_arguments)]
+pub fn show_design_workspace_full(
+    ui: &mut egui::Ui,
+    ws: &mut DesignWorkspace,
+    document: &Document,
+    canvas: &mut CadCanvasState,
+    part_list: &mut PartList,
+    part_list_extras: &mut PartListExtras,
+    design_inspector: &mut PropertiesPanel,
+    lead_diagram: &mut LeadDiagram,
+    cad_dialogs: &mut CadDialogState,
+    jog_pad: &mut JogPad,
+    pendant_contribs: &[ActiveSlotContribution],
+    log_lines: &[String],
+    fold: DockFoldState,
+    now_ms: u64,
+    inherited_fields: &mut [InheritedField],
+) -> Vec<WorkspaceAction> {
+    let mut actions = Vec::new();
+
+    // 2-row priority label-shedding toolbar (13 CAD + 7 craft tools + quick CAD popovers)
+    let compact = fold.toolbar_overflow_menu || ui.available_width() < 900.0;
+    ui.horizontal_wrapped(|ui| {
+        if ui.button(if compact { "Ptr" } else { "Select" }).clicked() {
+            canvas.tools.cancel();
+            ws.status = "Select tool".to_string();
+        }
+        let draw_tools = [
+            (DrawToolKind::Line, "Line"),
+            (DrawToolKind::Polyline, "Poly"),
+            (DrawToolKind::Rect, "Rect"),
+            (DrawToolKind::Circle, "Circ"),
+            (DrawToolKind::Circle3Pt, "C3Pt"),
+            (DrawToolKind::Arc3Pt, "Arc"),
+            (DrawToolKind::ScanArc, "SArc"),
+            (DrawToolKind::Ellipse, "Ellp"),
+            (DrawToolKind::Polygon, "Pgon"),
+            (DrawToolKind::Point, "Pt"),
+            (DrawToolKind::SplineCurve, "Spln"),
+            (DrawToolKind::RoundRect, "RRct"),
+            (DrawToolKind::Star, "Star"),
+        ];
+        if compact {
+            ui.menu_button("Draw", |ui| {
+                for (tool, name) in draw_tools {
+                    if ui.button(name).clicked() {
+                        canvas.tools.install(rslaser_canvas::CanvasTool::draw(tool));
+                        ws.status = format!("Tool: {name}");
+                        ui.close();
+                    }
+                }
+            });
+        } else {
+            for (tool, name) in draw_tools {
+                let active = matches!(
+                    canvas.tools.active,
+                    Some(rslaser_canvas::CanvasTool::Draw { kind, .. }) if kind == tool
+                );
+                if ui.selectable_label(active, name).clicked() {
+                    canvas.tools.install(rslaser_canvas::CanvasTool::draw(tool));
+                    ws.status = format!("Tool: {name}");
+                }
+            }
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        let craft_tools = [
+            (CraftPickKind::StartPoint, "Start"),
+            (CraftPickKind::LeadManual, "Lead"),
+            (CraftPickKind::Bridge, "Bridge"),
+            (CraftPickKind::MicroJointManual, "Joint"),
+            (CraftPickKind::CoolPoint, "Cool"),
+            (CraftPickKind::Segment, "Seg"),
+            (CraftPickKind::HomeRef, "HomeRef"),
+        ];
+        if compact {
+            ui.menu_button("Craft", |ui| {
+                for (c, name) in craft_tools {
+                    if ui.button(name).clicked() {
+                        canvas
+                            .tools
+                            .install(rslaser_canvas::CanvasTool::craft_pick(c));
+                        ui.close();
+                    }
+                }
+            });
+        } else {
+            for (c, name) in craft_tools {
+                let active = matches!(
+                    canvas.tools.active,
+                    Some(rslaser_canvas::CanvasTool::CraftPick { kind, .. }) if kind == c
+                );
+                if ui.selectable_label(active, name).clicked() {
+                    canvas
+                        .tools
+                        .install(rslaser_canvas::CanvasTool::craft_pick(c));
+                }
+            }
+        }
+        ui.separator();
+        if ui.button("Fit").clicked() {
+            canvas.fit_drawing(28.0);
+        }
+        if ui.button("Table").clicked() {
+            canvas.fit_table(28.0);
+        }
+        if ui.button("Undo").clicked() {
+            actions.push(WorkspaceAction::RunCommand("edit.undo".to_string()));
+        }
+        if ui.button("Redo").clicked() {
+            actions.push(WorkspaceAction::RunCommand("edit.redo".to_string()));
+        }
+        ui.separator();
+        show_cad_quick_bar(ui, cad_dialogs);
+    });
+    ui.separator();
+
+    if fold.side_folded {
+        let labels = ["Canvas", "Layers", "Parts", "Props", "Jog", "Log"];
+        ui.horizontal_wrapped(|ui| {
+            for (idx, name) in labels.iter().enumerate() {
+                if ui.selectable_label(ws.side_tab == idx, *name).clicked() {
+                    ws.side_tab = idx;
+                }
+            }
+        });
+        struct FoldedDesignBehavior<'a> {
+            document: &'a Document,
+            canvas: &'a mut CadCanvasState,
+            part_list: &'a mut PartList,
+            part_list_extras: &'a mut PartListExtras,
+            design_inspector: &'a mut PropertiesPanel,
+            lead_diagram: &'a mut LeadDiagram,
+            jog_pad: &'a mut JogPad,
+            pendant_contribs: &'a [ActiveSlotContribution],
+            log_lines: &'a [String],
+            now_ms: u64,
+            inherited_fields: &'a mut [InheritedField],
+            actions: &'a mut Vec<WorkspaceAction>,
+        }
+        impl egui_tiles::Behavior<usize> for FoldedDesignBehavior<'_> {
+            fn tab_title_for_pane(&mut self, pane: &usize) -> egui::WidgetText {
+                let names = ["Canvas", "Layers", "Parts", "Props", "Jog", "Log"];
+                names.get(*pane).copied().unwrap_or("Pane").into()
+            }
+            fn pane_ui(
+                &mut self,
+                ui: &mut egui::Ui,
+                _tile_id: egui_tiles::TileId,
+                pane: &mut usize,
+            ) -> egui_tiles::UiResponse {
+                match *pane {
+                    1 => show_layer_panel_for_doc(ui, self.document),
+                    2 => {
+                        if let Some(PartListAction::SelectionChanged(idxs)) =
+                            self.part_list.show_with_extras(ui, self.part_list_extras)
+                        {
+                            self.actions.push(WorkspaceAction::PartListSelection(idxs));
+                        }
+                    }
+                    3 => {
+                        let ins = self.design_inspector.show(
+                            ui,
+                            self.document,
+                            self.lead_diagram,
+                            self.inherited_fields,
+                        );
+                        if !ins.is_empty() {
+                            self.actions.push(WorkspaceAction::InspectorActions(ins));
+                        }
+                    }
+                    4 => {
+                        for contrib in self.pendant_contribs {
+                            if show_slot_contribution_pill(ui, contrib) {
+                                self.actions.push(WorkspaceAction::OpenPluginWorkspace {
+                                    plugin_id: contrib.plugin_id.clone(),
+                                    workspace_id: contrib.workspace.id.clone(),
+                                });
+                            }
+                        }
+                        if let Some(evt) = self.jog_pad.show(ui, self.now_ms) {
+                            self.actions.push(WorkspaceAction::Safety(evt));
+                        }
+                    }
+                    5 => show_log_panel(ui, self.log_lines),
+                    _ => {
+                        let h = ui.available_height().max(240.0);
+                        let resp = self.canvas.show(ui, Some(vec2(ui.available_width(), h)));
+                        if let Some(cmd) =
+                            show_empty_canvas_welcome_if_empty(ui, self.document, resp.rect)
+                        {
+                            self.actions.push(WorkspaceAction::RunCommand(cmd));
+                        }
+                    }
+                }
+                egui_tiles::UiResponse::None
+            }
+            fn tab_bar_height(&self, _style: &egui::Style) -> f32 {
+                0.0
+            }
+        }
+        let mut tree =
+            egui_tiles::Tree::new_tabs(egui::Id::unique("design_folded_tiles"), vec![ws.side_tab]);
+        let mut behavior = FoldedDesignBehavior {
+            document,
+            canvas,
+            part_list,
+            part_list_extras,
+            design_inspector,
+            lead_diagram,
+            jog_pad,
+            pendant_contribs,
+            log_lines,
+            now_ms,
+            inherited_fields,
+            actions: &mut actions,
+        };
+        tree.ui(&mut behavior, ui);
+    } else {
+        let total_w = ui.available_width();
+        let side_w = (total_w * 0.22).clamp(220.0, 290.0);
+        let center_w = (total_w - side_w * 2.0 - 20.0).max(280.0);
+        let main_h =
+            (ui.available_height() - if fold.bottom_folded { 0.0 } else { 116.0 }).max(240.0);
+
+        ui.horizontal_top(|ui| {
+            // Left dock: 11-layer swatch list + 8-column virtualized PartList
+            ui.vertical(|ui| {
+                ui.set_width(side_w);
+                ui.set_height(main_h);
+                ui.strong("Layers");
+                egui::ScrollArea::vertical()
+                    .id_salt("design_layers_scroll")
+                    .max_height((main_h * 0.28).clamp(80.0, 150.0))
+                    .show(ui, |ui| {
+                        show_layer_panel_for_doc(ui, document);
+                    });
+                ui.separator();
+                ui.strong("Parts");
+                if let Some(PartListAction::SelectionChanged(idxs)) =
+                    part_list.show_with_extras(ui, part_list_extras)
+                {
+                    actions.push(WorkspaceAction::PartListSelection(idxs));
+                }
+            });
+            ui.separator();
+            // Center CAD canvas + empty-canvas welcome actions
+            ui.vertical(|ui| {
+                ui.set_width(center_w);
+                ui.set_height(main_h);
+                let resp = canvas.show(ui, Some(vec2(center_w, main_h)));
+                if let Some(cmd) = show_empty_canvas_welcome_if_empty(ui, document, resp.rect) {
+                    actions.push(WorkspaceAction::RunCommand(cmd));
+                }
+            });
+            ui.separator();
+            // Right dock: mode-aware PropertiesPanel + Quick Jog
+            ui.vertical(|ui| {
+                ui.set_width(side_w);
+                ui.set_height(main_h);
+                ui.strong("Properties");
+                let ins = design_inspector.show(ui, document, lead_diagram, inherited_fields);
+                if !ins.is_empty() {
+                    actions.push(WorkspaceAction::InspectorActions(ins));
+                }
+                ui.separator();
+                ui.strong("Quick Jog");
+                for contrib in pendant_contribs {
+                    if show_slot_contribution_pill(ui, contrib) {
+                        actions.push(WorkspaceAction::OpenPluginWorkspace {
+                            plugin_id: contrib.plugin_id.clone(),
+                            workspace_id: contrib.workspace.id.clone(),
+                        });
+                    }
+                }
+                if let Some(evt) = jog_pad.show(ui, now_ms) {
+                    actions.push(WorkspaceAction::Safety(evt));
+                }
+            });
+        });
+
+        if !fold.bottom_folded {
+            ui.separator();
+            ui.strong("Log");
+            show_log_panel(ui, log_lines);
+        }
+    }
+
+    actions
+}
+
+fn show_layer_panel_for_doc(ui: &mut egui::Ui, doc: &Document) {
+    let mut counts = [0usize; N_LAYERS];
+    for p in &doc.parts {
+        let l = p
+            .layer
+            .unwrap_or(p.craft.layer)
+            .clamp(0, (N_LAYERS - 1) as i32) as usize;
+        counts[l] += 1;
+    }
+    let show_all = counts.iter().all(|&c| c == 0);
+    for l in 0..N_LAYERS {
+        let c = counts[l];
+        if !show_all && c == 0 && !doc.layers.contains_key(&(l as i32)) {
+            continue;
+        }
+        if show_all && l >= 3 {
+            continue;
+        }
+        ui.horizontal(|ui| {
+            let (swatch, _) = ui.allocate_exact_size(vec2(12.0, 12.0), egui::Sense::hover());
+            ui.painter()
+                .rect_filled(swatch, egui::CornerRadius::same(2), layer_color(l as i32));
+            let lbl = if c > 0 {
+                format!("L{l} ({c} part{})", if c == 1 { "" } else { "s" })
+            } else {
+                format!("L{l}")
+            };
+            ui.label(lbl);
+        });
+    }
 }
 
 /// Render the **Design** workspace (`Ctrl+1`): CAD/CAM canvas (`rslaser_canvas`),

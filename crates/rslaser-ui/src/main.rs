@@ -37,6 +37,9 @@ struct Args {
     /// Force RTL layout (keeping machine XYZ strictly LTR)
     #[arg(long)]
     rtl: bool,
+    /// Persistent data directory for config.toml, technology DB, orders, remnants, queue, and reports
+    #[arg(long)]
+    data_dir: Option<std::path::PathBuf>,
     /// Run headless self-check verifying 350 commands, 6 workspaces, 12 ribbon tabs, and exit 0
     #[arg(long)]
     smoke_test: bool,
@@ -67,6 +70,8 @@ fn main() -> eframe::Result<()> {
         user_mode: UserMode::parse(&args.mode),
         use_classic_ribbon: args.classic,
         simulator_mode,
+        demo_mode: args.demo,
+        data_dir: args.data_dir,
         plugins_dir: Some(plugins_dir),
         secret_store: Some(secret_store),
         restore_enabled_plugins: !args.smoke_test,

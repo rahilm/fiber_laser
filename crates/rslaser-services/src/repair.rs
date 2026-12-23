@@ -1,6 +1,7 @@
-//! Drawing import check & repair analyzer (open contours, duplicates, overlaps,
-//! zero-length, tiny segments/objects, self-intersections, unconverted text).
+//! Drawing import check & repair analyzer (open contours, micro-gap endpoint merging,
+//! duplicates, overlaps, zero-length, tiny segments/objects, self-intersections, unconverted text).
 
+use indexmap::IndexMap;
 use rslaser_geom::contour_bbox;
 use rslaser_model::{Contour, Document, Line, Point, Segment};
 use serde::{Deserialize, Serialize};
@@ -27,6 +28,7 @@ pub struct RepairOptions {
     pub tiny_segment_mm: f64,
     pub tiny_object_mm: f64,
     pub fix_open: bool,
+    pub merge_connected: bool,
     pub fix_duplicates: bool,
     pub fix_overlaps: bool,
     pub fix_zero_length: bool,
@@ -43,11 +45,12 @@ impl Default for RepairOptions {
             tiny_segment_mm: 0.01,
             tiny_object_mm: 0.1,
             fix_open: true,
+            merge_connected: true,
             fix_duplicates: true,
             fix_overlaps: true,
             fix_zero_length: true,
             fix_tiny_segments: true,
-            fix_tiny_objects: false,
+            fix_tiny_objects: true,
         }
     }
 }
@@ -90,7 +93,6 @@ fn contour_matches_approx(a: &Contour, b: &Contour, tol: f64) -> bool {
     if pts_a.is_empty() || pts_b.is_empty() {
         return false;
     }
-    // Check forward & reverse point proximity.
     let fwd = pts_a
         .iter()
         .all(|pa| pts_b.iter().any(|pb| pa.dist_to(*pb) <= tol));
@@ -180,9 +182,211 @@ fn has_self_intersection(c: &Contour) -> bool {
     false
 }
 
+fn snap_line_join(chain: &mut [Segment], incoming: &mut [Segment]) {
+    let Some(last) = chain.last_mut() else {
+        return;
+    };
+    let Some(first_in) = incoming.first_mut() else {
+        return;
+    };
+    let gap = last.end().dist_to(first_in.start());
+    if gap <= 1e-9 {
+        return;
+    }
+    match (last, first_in) {
+        (Segment::Line(l_prev), Segment::Line(l_next)) => {
+            // Snap corner at midpoint for clean symmetric line-line joins without adding segments.
+            let mid = Point::new(
+                (l_prev.end.x + l_next.start.x) * 0.5,
+                (l_prev.end.y + l_next.start.y) * 0.5,
+            );
+            l_prev.end = mid;
+            l_next.start = mid;
+        }
+        (Segment::Line(l_prev), arc_next) => {
+            l_prev.end = arc_next.start();
+        }
+        (arc_prev, Segment::Line(l_next)) => {
+            l_next.start = arc_prev.end();
+        }
+        _ => {}
+    }
+}
+
+fn snap_close_chain(chain: &mut Vec<Segment>) {
+    if chain.is_empty() {
+        return;
+    }
+    let start = chain[0].start();
+    let end = chain[chain.len() - 1].end();
+    if start.dist_to(end) <= 1e-9 {
+        return;
+    }
+    let last_idx = chain.len() - 1;
+    if last_idx == 0 {
+        if let Segment::Arc(_) = chain[0] {
+            return;
+        }
+    }
+    if matches!(chain[0], Segment::Line(_)) && matches!(chain[last_idx], Segment::Line(_)) {
+        let mid = Point::new((start.x + end.x) * 0.5, (start.y + end.y) * 0.5);
+        if let Segment::Line(l0) = &mut chain[0] {
+            l0.start = mid;
+        }
+        if let Segment::Line(ln) = &mut chain[last_idx] {
+            ln.end = mid;
+        }
+    } else if let Segment::Line(ln) = &mut chain[last_idx] {
+        ln.end = start;
+    } else if let Segment::Line(l0) = &mut chain[0] {
+        l0.start = end;
+    } else {
+        chain.push(Segment::Line(Line::new(end, start)));
+    }
+}
+
+/// Join open contours whose endpoints lie within `tol` mm (reversing segments when needed),
+/// closing loops whose ends meet within `tol` without adding extra micro-gap segments for lines.
+/// Returns `(merged_contours, merge_or_close_count)`.
+pub fn merge_connected(contours: Vec<Contour>, tol: f64) -> (Vec<Contour>, usize) {
+    let mut closed_out = Vec::new();
+    let mut open_pool: Vec<Contour> = Vec::new();
+    for c in contours {
+        if c.segments.is_empty() {
+            continue;
+        }
+        if c.closed {
+            closed_out.push(c);
+        } else {
+            open_pool.push(c);
+        }
+    }
+
+    let mut used = vec![false; open_pool.len()];
+    let mut actions = 0usize;
+    let mut out = closed_out;
+
+    for i in 0..open_pool.len() {
+        if used[i] {
+            continue;
+        }
+        used[i] = true;
+        let base_craft = open_pool[i].craft.clone();
+        let base_extra = open_pool[i].extra.clone();
+        let mut chain = open_pool[i].segments.clone();
+        let mut joined_any = false;
+
+        // Extend forward from chain end.
+        loop {
+            let tail = chain[chain.len() - 1].end();
+            let mut best: Option<(usize, bool, f64)> = None;
+            for j in 0..open_pool.len() {
+                if used[j] {
+                    continue;
+                }
+                let segs = &open_pool[j].segments;
+                let d_start = tail.dist_to(segs[0].start());
+                if d_start <= tol && best.is_none_or(|(_, _, bd)| d_start < bd) {
+                    best = Some((j, false, d_start));
+                }
+                let d_end = tail.dist_to(segs[segs.len() - 1].end());
+                if d_end <= tol && best.is_none_or(|(_, _, bd)| d_end < bd) {
+                    best = Some((j, true, d_end));
+                }
+            }
+            let Some((j, rev, _)) = best else {
+                break;
+            };
+            used[j] = true;
+            let mut next_segs: Vec<Segment> = if rev {
+                open_pool[j]
+                    .segments
+                    .iter()
+                    .rev()
+                    .map(Segment::reversed)
+                    .collect()
+            } else {
+                open_pool[j].segments.clone()
+            };
+            snap_line_join(&mut chain, &mut next_segs);
+            chain.extend(next_segs);
+            joined_any = true;
+            actions += 1;
+        }
+
+        // Extend backward from chain start.
+        loop {
+            let head = chain[0].start();
+            let mut best: Option<(usize, bool, f64)> = None;
+            for j in 0..open_pool.len() {
+                if used[j] {
+                    continue;
+                }
+                let segs = &open_pool[j].segments;
+                let d_end = head.dist_to(segs[segs.len() - 1].end());
+                if d_end <= tol && best.is_none_or(|(_, _, bd)| d_end < bd) {
+                    best = Some((j, false, d_end));
+                }
+                let d_start = head.dist_to(segs[0].start());
+                if d_start <= tol && best.is_none_or(|(_, _, bd)| d_start < bd) {
+                    best = Some((j, true, d_start));
+                }
+            }
+            let Some((j, rev, _)) = best else {
+                break;
+            };
+            used[j] = true;
+            let mut prev_segs: Vec<Segment> = if rev {
+                open_pool[j]
+                    .segments
+                    .iter()
+                    .rev()
+                    .map(Segment::reversed)
+                    .collect()
+            } else {
+                open_pool[j].segments.clone()
+            };
+            snap_line_join(&mut prev_segs, &mut chain);
+            prev_segs.extend(chain);
+            chain = prev_segs;
+            joined_any = true;
+            actions += 1;
+        }
+
+        let end_gap = chain[0].start().dist_to(chain[chain.len() - 1].end());
+        let is_closed =
+            if end_gap <= tol && (chain.len() >= 2 || matches!(chain[0], Segment::Arc(_))) {
+                snap_close_chain(&mut chain);
+                if joined_any || end_gap <= tol {
+                    actions += 1;
+                }
+                true
+            } else {
+                false
+            };
+
+        let mut merged = Contour::new(chain, is_closed);
+        merged.craft = base_craft;
+        merged.extra = base_extra;
+        out.push(merged);
+    }
+
+    (out, actions)
+}
+
 pub fn analyze(doc: &Document, options: &RepairOptions) -> RepairReport {
     let mut findings = Vec::new();
     let mut items: Vec<(usize, usize, &Contour)> = Vec::new();
+    let mut open_ends: Vec<(usize, usize, Point)> = Vec::new();
+
+    for (pi, part) in doc.parts.iter().enumerate() {
+        for (ci, c) in part.contours.iter().enumerate() {
+            if !c.closed && !c.segments.is_empty() {
+                open_ends.push((pi, ci, c.segments[0].start()));
+                open_ends.push((pi, ci, c.segments[c.segments.len() - 1].end()));
+            }
+        }
+    }
 
     for (pi, part) in doc.parts.iter().enumerate() {
         for (ci, c) in part.contours.iter().enumerate() {
@@ -254,13 +458,26 @@ pub fn analyze(doc: &Document, options: &RepairOptions) -> RepairReport {
                 let start = c.segments[0].start();
                 let end = c.segments[c.segments.len() - 1].end();
                 let gap = start.dist_to(end);
+                let near_other = open_ends
+                    .iter()
+                    .filter(|(opi, oci, _)| !(*opi == pi && *oci == ci))
+                    .map(|(_, _, pt)| start.dist_to(*pt).min(end.dist_to(*pt)))
+                    .reduce(f64::min)
+                    .unwrap_or(f64::INFINITY);
+                let auto_fixable = near_other <= options.join_tol_mm || gap <= options.close_gap_mm;
                 findings.push(Finding {
                     kind: FindingKind::OpenContour,
                     part_index: pi,
                     contour_index: ci,
-                    gap_mm: Some(gap),
-                    message: format!("open contour with gap {gap:.3} mm"),
-                    auto_fixable: gap <= options.close_gap_mm,
+                    gap_mm: Some(if near_other < gap { near_other } else { gap }),
+                    message: if near_other.is_finite() {
+                        format!(
+                            "open contour (gap {gap:.3} mm, nearest other end {near_other:.3} mm)"
+                        )
+                    } else {
+                        format!("open contour with gap {gap:.3} mm")
+                    },
+                    auto_fixable,
                 });
             } else if has_self_intersection(c) {
                 findings.push(Finding {
@@ -400,7 +617,39 @@ pub fn repair(doc: &mut Document, options: &RepairOptions) -> RepairReport {
         }
     }
 
-    // 3. Close open contours whose gap is within close_gap_mm.
+    // 3. Merge connected open contours per layer (handles exploded DXF LINE segments spread
+    //    across multiple Parts or inside one Part).
+    if options.fix_open && options.merge_connected {
+        let mut by_layer: IndexMap<i32, Vec<(usize, Contour)>> = IndexMap::new();
+        for (pi, part) in doc.parts.iter_mut().enumerate() {
+            let layer = part.layer.unwrap_or(part.craft.layer);
+            let mut kept_closed = Vec::new();
+            for c in part.contours.drain(..) {
+                if c.closed {
+                    kept_closed.push(c);
+                } else if !c.segments.is_empty() {
+                    by_layer.entry(layer).or_default().push((pi, c));
+                }
+            }
+            part.contours = kept_closed;
+        }
+
+        for (_layer, entries) in by_layer {
+            if entries.is_empty() {
+                continue;
+            }
+            let owner_pi = entries[0].0;
+            let raw_open: Vec<Contour> = entries.into_iter().map(|(_, c)| c).collect();
+            let (merged, actions) = merge_connected(raw_open, options.join_tol_mm);
+            fixed_count += actions;
+            doc.parts[owner_pi].contours.extend(merged);
+        }
+
+        doc.parts
+            .retain(|p| !p.contours.is_empty() || p.raster.is_some());
+    }
+
+    // 4. Close remaining open contours whose own end-to-end gap is within close_gap_mm.
     if options.fix_open {
         for part in &mut doc.parts {
             for c in &mut part.contours {
@@ -425,4 +674,49 @@ pub fn repair(doc: &mut Document, options: &RepairOptions) -> RepairReport {
     report.fixed_count = fixed_count;
     report.closing_lines = closing_lines;
     report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rslaser_model::{Craft, Part};
+
+    #[test]
+    fn defaults_enable_fix_tiny_objects_and_merge_connected() {
+        let opts = RepairOptions::default();
+        assert!(opts.fix_tiny_objects);
+        assert!(opts.merge_connected);
+        assert!((opts.join_tol_mm - 0.1).abs() < 1e-9);
+    }
+
+    #[test]
+    fn merge_connected_joins_four_dxf_lines_with_micro_gaps_into_one_closed_four_seg_contour() {
+        // 100x60 box with 0.03 mm corner gaps spread across 4 separate Parts.
+        let segs = [
+            Line::new(Point::new(0.0, 0.0), Point::new(99.97, 0.0)),
+            Line::new(Point::new(100.0, 0.0), Point::new(100.0, 59.97)),
+            Line::new(Point::new(100.0, 60.0), Point::new(0.03, 60.0)),
+            Line::new(Point::new(0.0, 60.0), Point::new(0.0, 0.03)),
+        ];
+        let mut doc = Document::new(
+            segs.iter()
+                .enumerate()
+                .map(|(i, l)| {
+                    Part::new(
+                        format!("line_{i}"),
+                        vec![Contour::new(vec![Segment::Line(*l)], false)],
+                        Craft::default(),
+                    )
+                })
+                .collect(),
+            IndexMap::new(),
+        );
+        let rep = repair(&mut doc, &RepairOptions::default());
+        assert!(rep.findings.len() >= 4);
+        assert!(rep.fixed_count >= 4);
+        assert_eq!(doc.parts.len(), 1);
+        assert_eq!(doc.parts[0].contours.len(), 1);
+        assert!(doc.parts[0].contours[0].closed);
+        assert_eq!(doc.parts[0].contours[0].segments.len(), 4);
+    }
 }

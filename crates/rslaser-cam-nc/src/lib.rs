@@ -2,6 +2,7 @@
 //! (serial & `rayon` parallel, `PackedWire` RLE, offline `.enc`, breakpoint resume with re-pierce).
 
 pub mod cam;
+pub(crate) mod dynval;
 pub mod motion;
 pub mod nc;
 

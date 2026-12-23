@@ -1,14 +1,16 @@
 //! `ConfigService`: loads all 1,219 typed descriptors (1,040 registry + 112 app + 67 plugin
-//! settings in `ui_services_catalog.json`), validates ranges/units, persists JSON atomically,
-//! imports/exports XML, and builds `rslaser_cam_nc::nc::Machine`.
+//! settings in `ui_services_catalog.json`), validates ranges/units, persists `config.toml`
+//! (with `config.json` fallback) atomically, imports/exports XML, and builds
+//! `rslaser_cam_nc::nc::Machine`.
 
+use crate::costing::CostRates;
 use indexmap::IndexMap;
 use rslaser_cam_nc::nc::Machine;
 use rslaser_formats_cad::params::XmlParamFile;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 use thiserror::Error;
 
@@ -21,12 +23,141 @@ pub enum ConfigError {
     Io(#[from] std::io::Error),
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("toml error: {0}")]
+    Toml(String),
     #[error("xml error: {0}")]
     Xml(String),
     #[error("unknown config key: {0}")]
     UnknownKey(String),
     #[error("validation failed for '{key}': {reason}")]
     Validation { key: String, reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShellConfig {
+    pub theme: String,
+    pub colorblind_palette: bool,
+    pub classic_ribbon: bool,
+    pub language: String,
+    pub recent_files: Vec<String>,
+    pub recent_commands: Vec<String>,
+}
+
+impl Default for ShellConfig {
+    fn default() -> Self {
+        Self {
+            theme: "dark".to_string(),
+            colorblind_palette: false,
+            classic_ribbon: false,
+            language: "en".to_string(),
+            recent_files: Vec::new(),
+            recent_commands: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UnitsConfig {
+    pub length: String,
+    pub speed: String,
+    pub pressure: String,
+}
+
+impl Default for UnitsConfig {
+    fn default() -> Self {
+        Self {
+            length: "mm".to_string(),
+            speed: "mm/s".to_string(),
+            pressure: "bar".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EditorConfig {
+    pub autosave_secs: u64,
+    pub grid_mm: f64,
+    pub snap_px: f64,
+    pub nudge_mm: f64,
+    pub tool_memory: IndexMap<String, Value>,
+}
+
+impl Default for EditorConfig {
+    fn default() -> Self {
+        Self {
+            autosave_secs: 60,
+            grid_mm: 10.0,
+            snap_px: 8.0,
+            nudge_mm: 1.0,
+            tool_memory: IndexMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MachineConfig {
+    pub active_profile_id: String,
+    pub coord_system: String,
+    pub tool_offsets: IndexMap<String, [f64; 3]>,
+}
+
+impl Default for MachineConfig {
+    fn default() -> Self {
+        Self {
+            active_profile_id: "fscut-main".to_string(),
+            coord_system: "floating".to_string(),
+            tool_offsets: IndexMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsersConfig {
+    pub engineer_pin_hash: String,
+    pub service_pin_hash: String,
+}
+
+/// Typed application settings stored in `<data_dir>/config.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AppSettings {
+    #[serde(default)]
+    pub shell: ShellConfig,
+    #[serde(default)]
+    pub units: UnitsConfig,
+    #[serde(default)]
+    pub editor: EditorConfig,
+    #[serde(default)]
+    pub machine: MachineConfig,
+    #[serde(default)]
+    pub cost: CostRates,
+    #[serde(default)]
+    pub users: UsersConfig,
+}
+
+impl AppSettings {
+    pub fn load_from_data_dir(data_dir: &Path) -> Result<(Self, PathBuf), ConfigError> {
+        let toml_path = data_dir.join("config.toml");
+        if toml_path.exists() {
+            let text = std::fs::read_to_string(&toml_path)?;
+            let parsed: Self =
+                toml::from_str(&text).map_err(|e| ConfigError::Toml(e.to_string()))?;
+            return Ok((parsed, toml_path));
+        }
+        let json_path = data_dir.join("config.json");
+        if json_path.exists() {
+            let bytes = std::fs::read(&json_path)?;
+            let parsed: Self = serde_json::from_slice(&bytes)?;
+            return Ok((parsed, json_path));
+        }
+        Ok((Self::default(), toml_path))
+    }
+
+    pub fn save_to_data_dir(&self, data_dir: &Path) -> Result<PathBuf, ConfigError> {
+        let toml_path = data_dir.join("config.toml");
+        let text = toml::to_string_pretty(self).map_err(|e| ConfigError::Toml(e.to_string()))?;
+        atomic_write_bytes(&toml_path, text.as_bytes())?;
+        Ok(toml_path)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -445,6 +576,99 @@ impl ConfigService {
     pub fn save_json(&self, path: &Path) -> Result<(), ConfigError> {
         let bytes = serde_json::to_vec_pretty(&self.values)?;
         atomic_write_bytes(path, &bytes)
+    }
+
+    pub fn load_toml(&mut self, path: &Path) -> Result<(), ConfigError> {
+        let text = std::fs::read_to_string(path)?;
+        let table: toml::Value =
+            toml::from_str(&text).map_err(|e| ConfigError::Toml(e.to_string()))?;
+        let json_val = serde_json::to_value(table)?;
+        fn flatten_into(prefix: &str, val: Value, dst: &mut IndexMap<String, Value>) {
+            match val {
+                Value::Object(map) => {
+                    for (k, v) in map {
+                        let next_key = if prefix.is_empty() {
+                            k
+                        } else {
+                            format!("{prefix}.{k}")
+                        };
+                        if matches!(v, Value::Object(_)) {
+                            flatten_into(&next_key, v, dst);
+                        } else {
+                            dst.insert(next_key, v);
+                        }
+                    }
+                }
+                other => {
+                    if !prefix.is_empty() {
+                        dst.insert(prefix.to_string(), other);
+                    }
+                }
+            }
+        }
+        let mut flat = IndexMap::new();
+        flatten_into("", json_val, &mut flat);
+        for (k, v) in flat {
+            if let Some(desc) = self.descriptors.get(&k)
+                && desc.default != v
+            {
+                let _ = self.validate_value(&k, &v);
+            }
+            self.values.insert(k, v);
+        }
+        Ok(())
+    }
+
+    pub fn save_toml(&self, path: &Path) -> Result<(), ConfigError> {
+        fn strip_nulls(val: &Value) -> Option<Value> {
+            match val {
+                Value::Null => None,
+                Value::Array(arr) => {
+                    Some(Value::Array(arr.iter().filter_map(strip_nulls).collect()))
+                }
+                Value::Object(map) => {
+                    let mut out = serde_json::Map::new();
+                    for (k, v) in map {
+                        if let Some(sv) = strip_nulls(v) {
+                            out.insert(k.clone(), sv);
+                        }
+                    }
+                    Some(Value::Object(out))
+                }
+                other => Some(other.clone()),
+            }
+        }
+        let mut root = serde_json::Map::new();
+        for (k, v) in &self.values {
+            if let Some(sv) = strip_nulls(v) {
+                root.insert(k.clone(), sv);
+            }
+        }
+        let text = toml::to_string_pretty(&Value::Object(root))
+            .map_err(|e| ConfigError::Toml(e.to_string()))?;
+        atomic_write_bytes(path, text.as_bytes())
+    }
+
+    /// Load `<data_dir>/config.toml`, falling back to `<data_dir>/config.json` if present.
+    pub fn load_from_data_dir(&mut self, data_dir: &Path) -> Result<PathBuf, ConfigError> {
+        let toml_path = data_dir.join("config.toml");
+        if toml_path.exists() {
+            self.load_toml(&toml_path)?;
+            return Ok(toml_path);
+        }
+        let json_path = data_dir.join("config.json");
+        if json_path.exists() {
+            self.load_json(&json_path)?;
+            return Ok(json_path);
+        }
+        Ok(toml_path)
+    }
+
+    /// Persist active values to `<data_dir>/config.toml`.
+    pub fn save_to_data_dir(&self, data_dir: &Path) -> Result<PathBuf, ConfigError> {
+        let toml_path = data_dir.join("config.toml");
+        self.save_toml(&toml_path)?;
+        Ok(toml_path)
     }
 
     pub fn import_xml(&mut self, xml_path: &Path) -> Result<usize, ConfigError> {

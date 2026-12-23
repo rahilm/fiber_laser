@@ -712,8 +712,37 @@ fn egui_kittest_canvas_widget_selection_zoom_pan_and_a11y() {
     state.camera.viewport_logical = [640.0, 480.0];
     state.fit_drawing(24.0);
 
+    // Standalone `-p rslaser-canvas` lacks `egui/default_fonts` unification; install a system TTF font before frame 1.
     let mut harness = Harness::builder()
         .with_size(vec2(640.0, 480.0))
+        .with_context_setup(|ctx| {
+            let mut fonts = egui::FontDefinitions::default();
+            if fonts.font_data.is_empty() {
+                let candidates = [
+                    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+                    "/System/Library/Fonts/Supplemental/Arial.ttf",
+                    "C:\\Windows\\Fonts\\arial.ttf",
+                ];
+                if let Some(bytes) = candidates.iter().find_map(|p| std::fs::read(p).ok()) {
+                    fonts.font_data.insert(
+                        "test_sans".to_string(),
+                        std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+                    );
+                    fonts
+                        .families
+                        .entry(egui::FontFamily::Proportional)
+                        .or_default()
+                        .insert(0, "test_sans".to_string());
+                    fonts
+                        .families
+                        .entry(egui::FontFamily::Monospace)
+                        .or_default()
+                        .insert(0, "test_sans".to_string());
+                    ctx.set_fonts(fonts);
+                }
+            }
+        })
         .build_ui_state(
             |ui, st: &mut CadCanvasState| {
                 ui.add(CadCanvasWidget::new(st));
@@ -1017,4 +1046,275 @@ fn bench_three_backends_300_2700_30000() {
         }
         let _ = (PI, TAU);
     }
+}
+
+#[test]
+fn canvas_extended_parity_snaps_view_sync_overlays_and_shortcuts() {
+    use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, Shape, pos2, vec2};
+    use rslaser_canvas::backends::immediate::push_snap_marker;
+    use rslaser_canvas::backends::wgpu_instanced::build_live_instances;
+    use rslaser_canvas::spatial::segment_intersections;
+
+    // 1. Line-arc and arc-arc analytic intersections.
+    let arc_a = CanvasSegment::arc([10.0, 0.0], [-10.0, 0.0], [0.0, 0.0], true);
+    let line = CanvasSegment::line([0.0, -5.0], [0.0, 15.0]);
+    let la = segment_intersections(&line, &arc_a);
+    assert_eq!(la.len(), 1);
+    assert!((la[0][0]).abs() < 1e-6 && (la[0][1] - 10.0).abs() < 1e-6);
+
+    let arc_b = CanvasSegment::arc([20.0, 0.0], [0.0, 0.0], [10.0, 0.0], true);
+    let aa = segment_intersections(&arc_a, &arc_b);
+    assert_eq!(aa.len(), 1);
+    assert!((aa[0][0] - 5.0).abs() < 1e-6 && (aa[0][1] - 75.0_f64.sqrt()).abs() < 1e-6);
+
+    // 2. All 6 SnapKind marker shapes are pairwise distinct.
+    let mut sigs = Vec::new();
+    let st = egui::Stroke::new(1.5, egui::Color32::WHITE);
+    for kind in [
+        SnapKind::End,
+        SnapKind::Mid,
+        SnapKind::Center,
+        SnapKind::Quadrant,
+        SnapKind::Intersection,
+        SnapKind::Grid,
+    ] {
+        let mut shapes = Vec::new();
+        push_snap_marker(
+            &mut shapes,
+            pos2(100.0, 100.0),
+            kind,
+            st,
+            egui::Color32::WHITE,
+        );
+        let sig: Vec<String> = shapes
+            .iter()
+            .map(|s| match s {
+                Shape::Rect(_) => "rect".into(),
+                Shape::Circle(_) => "circle".into(),
+                Shape::LineSegment { .. } => "line".into(),
+                Shape::Path(p) => format!("path:{}", p.points.len()),
+                _ => "other".into(),
+            })
+            .collect();
+        assert!(
+            !sigs.contains(&sig),
+            "duplicate snap marker signature for {kind:?}: {sig:?}"
+        );
+        sigs.push(sig);
+    }
+
+    // 3. `sync_parts_preserving_view` keeps selected, raster, options, toolpath, and camera.
+    let mut state = CadCanvasState::new(ThemeMode::Dark);
+    let pal = state.theme.palette;
+    let mut scene = CanvasScene::new(&pal);
+    let raster = RasterLayer::from_runs(
+        &[RasterRun {
+            y: 1.0,
+            x0: 0.0,
+            x1: 10.0,
+        }],
+        [0.0, 0.0, 10.0, 10.0],
+        1.0,
+    );
+    let mut p1 = CanvasPart::new(
+        42,
+        "Plate",
+        1,
+        vec![CanvasContour::new(
+            vec![CanvasSegment::line([0.0, 0.0], [50.0, 0.0])],
+            false,
+        )],
+    )
+    .with_raster(raster.clone());
+    p1.selected = true;
+    scene.parts.push(p1);
+    scene.build_demo_toolpath();
+    scene.options.show_bbox = true;
+    scene.options.show_kerf = false;
+    state.set_scene(scene);
+    state.camera.scale = 3.25;
+    state.camera.center_mm = [77.0, 88.0];
+    let saved_tp_len = state.scene.toolpath.segments.len();
+
+    let updated = CanvasPart::new(
+        42,
+        "PlateRenamed",
+        2,
+        vec![CanvasContour::new(
+            vec![CanvasSegment::line([0.0, 0.0], [80.0, 0.0])],
+            false,
+        )],
+    );
+    state.sync_parts_preserving_view(vec![updated]);
+    assert!(state.scene.parts[0].selected);
+    assert_eq!(state.scene.parts[0].name, "PlateRenamed");
+    assert_eq!(state.scene.parts[0].raster.as_ref(), Some(&raster));
+    assert!(state.scene.options.show_bbox);
+    assert!(!state.scene.options.show_kerf);
+    assert_eq!(state.scene.toolpath.segments.len(), saved_tp_len);
+    assert!((state.camera.scale - 3.25).abs() < 1e-12);
+    assert_eq!(state.camera.center_mm, [77.0, 88.0]);
+
+    // 4. `take_tool_output`, `build_live_instances`, rotated Y-ruler, H/?/Ctrl+V, Polygon/Star clamp.
+    let mut poly = CanvasTool::draw(DrawToolKind::Polygon);
+    for _ in 0..100 {
+        poly.key(ToolKey::Char('+'));
+    }
+    poly.click([0.0, 0.0], None);
+    let Some(ToolOutput::Contours(cs)) = poly.click([50.0, 0.0], None) else {
+        panic!("expected polygon contour");
+    };
+    assert_eq!(cs[0].segments.len(), 64);
+
+    let mut live_scene = state.scene.clone();
+    live_scene.live.tool_preview_polylines = vec![vec![[0.0, 0.0], [20.0, 20.0]]];
+    live_scene.live.snap_markers = vec![[20.0, 20.0]];
+    live_scene.live.snap_marker_kinds = vec![SnapKind::Grid];
+    let live_inst = build_live_instances(&live_scene, &state.theme, [0.0, 0.0], &state.camera);
+    assert!(
+        live_inst.len() >= 4,
+        "expected tool preview + grid snap GPU instances"
+    );
+
+    let ctx = egui::Context::default();
+    let mut fonts = egui::FontDefinitions::default();
+    if fonts.font_data.is_empty() {
+        let bytes = std::fs::read("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf").unwrap();
+        fonts.font_data.insert(
+            "test_sans".into(),
+            std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+        );
+        fonts
+            .families
+            .entry(egui::FontFamily::Proportional)
+            .or_default()
+            .insert(0, "test_sans".into());
+        fonts
+            .families
+            .entry(egui::FontFamily::Monospace)
+            .or_default()
+            .insert(0, "test_sans".into());
+        ctx.set_fonts(fonts);
+    }
+
+    let mut wstate = CadCanvasState::new(ThemeMode::Dark);
+    wstate.preferred_backend = rslaser_canvas::BackendKind::TinySkiaCached;
+    wstate.scene = state.scene.clone();
+    wstate.scene.options.show_rulers = true;
+    wstate.camera.viewport_logical = [640.0, 480.0];
+    wstate.camera.scale = 1.0;
+    wstate.camera.center_mm = [200.0, 150.0];
+    wstate.camera.fit_mode = None;
+    let run = |st: &mut CadCanvasState, events: Vec<Event>| {
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(640.0, 480.0))),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            ui.add(CadCanvasWidget::new(st).desired_size(vec2(640.0, 480.0)));
+        });
+        out.textures_delta.clear();
+        out.shapes
+    };
+
+    let shapes = run(&mut wstate, vec![]);
+    let has_rotated_y_tick = shapes.iter().any(|c| match &c.shape {
+        Shape::Text(ts) => (ts.angle + std::f32::consts::FRAC_PI_2).abs() < 1e-4,
+        _ => false,
+    });
+    assert!(
+        has_rotated_y_tick,
+        "expected -90 deg rotated Y-axis ruler tick label"
+    );
+
+    // Ctrl+V must NOT toggle show_move_path.
+    let before_rapid = wstate.scene.options.show_move_path;
+    run(
+        &mut wstate,
+        vec![Event::Key {
+            key: Key::V,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::CTRL,
+        }],
+    );
+    assert_eq!(wstate.scene.options.show_move_path, before_rapid);
+
+    // '?' toggles shortcut help overlay; 'H' fits drawing.
+    run(&mut wstate, vec![Event::Text("?".into())]);
+    assert!(wstate.show_shortcut_help);
+    run(&mut wstate, vec![Event::Text("h".into())]);
+    assert_eq!(
+        wstate.camera.fit_mode,
+        Some(rslaser_canvas::FitMode::Drawing)
+    );
+
+    // CraftPick records hovered_contour + picked_contour and take_tool_output consumes once.
+    wstate
+        .tools
+        .install(CanvasTool::craft_pick(CraftPickKind::StartPoint));
+    let on_line = wstate.camera.world_to_screen([40.0, 0.0]);
+    let lp = pos2(on_line[0] as f32, on_line[1] as f32);
+    run(&mut wstate, vec![Event::PointerMoved(lp)]);
+    assert_eq!(wstate.hovered_contour, Some((42, 0)));
+    run(
+        &mut wstate,
+        vec![Event::PointerButton {
+            pos: lp,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    run(
+        &mut wstate,
+        vec![Event::PointerButton {
+            pos: lp,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    assert!(matches!(wstate.picked_contour, Some((42, 0, _))));
+    assert!(matches!(
+        wstate.take_tool_output(),
+        Some(ToolOutput::CraftPick { .. })
+    ));
+    assert!(wstate.take_tool_output().is_none());
+
+    // MeasureTool press-drag-release stores Measurement with angle_deg()!
+    wstate.tools.install(CanvasTool::measure());
+    let mp0 = wstate.camera.world_to_screen([0.0, 0.0]);
+    let mp1 = wstate.camera.world_to_screen([30.0, 40.0]);
+    let sp0 = pos2(mp0[0] as f32, mp0[1] as f32);
+    let sp1 = pos2(mp1[0] as f32, mp1[1] as f32);
+    run(
+        &mut wstate,
+        vec![
+            Event::PointerMoved(sp0),
+            Event::PointerButton {
+                pos: sp0,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    run(&mut wstate, vec![Event::PointerMoved(sp1)]);
+    run(
+        &mut wstate,
+        vec![Event::PointerButton {
+            pos: sp1,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    let m = wstate
+        .active_measurement
+        .expect("expected active measurement");
+    assert!((m.length - 50.0).abs() < 1.0);
+    assert!(m.angle_deg() > 40.0 && m.angle_deg() < 65.0);
 }

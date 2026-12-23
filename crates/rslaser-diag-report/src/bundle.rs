@@ -405,12 +405,165 @@ fn redact_inline_url(url: &str) -> String {
     out
 }
 
+const INLINE_SECRET_KEYS: &[&str] = &[
+    "x-api-key",
+    "client_secret",
+    "access_token",
+    "auth_token",
+    "api_key",
+    "apikey",
+    "passphrase",
+    "password",
+    "passwd",
+    "secret",
+    "token",
+];
+
+fn redact_inline_kv_secrets(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        let rest = &input[i..];
+        let boundary_ok = i == 0
+            || input[..i]
+                .chars()
+                .next_back()
+                .is_some_and(|c| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
+        let mut matched = false;
+        if boundary_ok {
+            for &key in INLINE_SECRET_KEYS {
+                if rest.len() > key.len()
+                    && rest.as_bytes()[..key.len()].eq_ignore_ascii_case(key.as_bytes())
+                {
+                    let after_key = &rest[key.len()..];
+                    // Allow optional whitespace before `=` or `:`
+                    let ws1 = after_key
+                        .char_indices()
+                        .take_while(|(_, c)| *c == ' ' || *c == '\t')
+                        .map(|(idx, c)| idx + c.len_utf8())
+                        .last()
+                        .unwrap_or(0);
+                    let after_ws1 = &after_key[ws1..];
+                    if let Some(sep_ch) = after_ws1.chars().next()
+                        && (sep_ch == '=' || sep_ch == ':')
+                    {
+                        let after_sep = &after_ws1[sep_ch.len_utf8()..];
+                        let ws2 = after_sep
+                            .char_indices()
+                            .take_while(|(_, c)| *c == ' ' || *c == '\t')
+                            .map(|(idx, c)| idx + c.len_utf8())
+                            .last()
+                            .unwrap_or(0);
+                        let val_start = &after_sep[ws2..];
+                        let val_len = if let Some(quote) = val_start.chars().next()
+                            && (quote == '"' || quote == '\'')
+                        {
+                            val_start[1..]
+                                .find(quote)
+                                .map_or(val_start.len(), |end| end + 2)
+                        } else {
+                            val_start
+                                .char_indices()
+                                .find(|(_, c)| is_bearer_token_delim(*c) || *c == '&')
+                                .map_or(val_start.len(), |(idx, _)| idx)
+                        };
+                        if val_len > 0 && &val_start[..val_len] != REDACTED {
+                            let prefix_len = key.len() + ws1 + sep_ch.len_utf8() + ws2;
+                            out.push_str(&rest[..prefix_len]);
+                            out.push_str(REDACTED);
+                            i += prefix_len + val_len;
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if !matched {
+            let ch = rest.chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn parse_ipv4_prefix(s: &str) -> Option<(usize, &str)> {
+    let bytes = s.as_bytes();
+    let mut pos = 0usize;
+    for oct in 0..4 {
+        let start = pos;
+        let mut val: u32 = 0;
+        let mut digits = 0usize;
+        while pos < bytes.len() && bytes[pos].is_ascii_digit() && digits < 3 {
+            val = val * 10 + (bytes[pos] - b'0') as u32;
+            pos += 1;
+            digits += 1;
+        }
+        if digits == 0 || val > 255 {
+            return None;
+        }
+        if digits > 1 && bytes[start] == b'0' {
+            return None;
+        }
+        if oct < 3 {
+            if pos >= bytes.len() || bytes[pos] != b'.' {
+                return None;
+            }
+            pos += 1;
+        }
+    }
+    if pos < bytes.len() && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'.') {
+        return None;
+    }
+    Some((pos, &s[..pos]))
+}
+
+fn redact_ipv4_secrets(input: &str, card_host: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        let boundary_ok = i == 0
+            || input[..i]
+                .chars()
+                .next_back()
+                .is_some_and(|c| !c.is_ascii_alphanumeric() && c != '.');
+        if boundary_ok
+            && let Some((len, ip)) = parse_ipv4_prefix(&input[i..])
+            && !matches!(ip, "127.0.0.1" | "0.0.0.0")
+            && (card_host.is_empty() || !ip.eq_ignore_ascii_case(card_host))
+        {
+            out.push_str(NETWORK_MARK);
+            out.push_str(REDACTED);
+            i += len;
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 /// Replace any user home directory prefix in free text / logs with `~`,
-/// and scrub inline Bearer tokens and URL credentials/secret query parameters.
+/// scrub inline Bearer tokens, URL credentials/secret query parameters,
+/// inline `key=value` / `key: value` secrets (passwords, API keys, tokens),
+/// and non-loopback IPv4 host/IP literals.
 pub fn redact_text(input: &str) -> String {
     let home_scrubbed = replace_home_prefixes(input);
     let bearer_scrubbed = redact_bearer_tokens(&home_scrubbed);
-    redact_url_secrets_in_text(&bearer_scrubbed)
+    let url_scrubbed = redact_url_secrets_in_text(&bearer_scrubbed);
+    let kv_scrubbed = redact_inline_kv_secrets(&url_scrubbed);
+    redact_ipv4_secrets(&kv_scrubbed, "")
+}
+
+/// Variant of [`redact_text`] that preserves `card_host` verbatim when scrubbing IPv4 literals.
+pub fn redact_text_with_card_host(input: &str, card_host: &str) -> String {
+    let home_scrubbed = replace_home_prefixes(input);
+    let bearer_scrubbed = redact_bearer_tokens(&home_scrubbed);
+    let url_scrubbed = redact_url_secrets_in_text(&bearer_scrubbed);
+    let kv_scrubbed = redact_inline_kv_secrets(&url_scrubbed);
+    redact_ipv4_secrets(&kv_scrubbed, card_host)
 }
 
 fn short_home_path(rest: &str) -> String {
@@ -583,10 +736,10 @@ fn walk_redact(key: &str, value: &Value, card_host: &str, notes: &mut Vec<Redact
                 }
                 return Value::String(marked);
             }
-            if is_host_key(key)
-                && s != card_host
-                && !matches!(s.as_str(), "localhost" | "127.0.0.1" | "::1")
-            {
+            if is_host_key(key) {
+                if s == card_host || matches!(s.as_str(), "localhost" | "127.0.0.1" | "::1") {
+                    return Value::String(s.clone());
+                }
                 notes.push(RedactionNote {
                     key: key.to_string(),
                     reason: "network host".to_string(),
@@ -638,17 +791,42 @@ fn scrub_frame(frame: &FrameRingEntry) -> FrameRingEntry {
     }
 }
 
-fn scrub_value(value: &Value) -> Value {
+fn scrub_value_with_card_host(key: &str, value: &Value, card_host: &str) -> Value {
     match value {
-        Value::String(s) => Value::String(redact_text(s)),
-        Value::Array(arr) => Value::Array(arr.iter().map(scrub_value).collect()),
+        Value::String(s) => {
+            if !card_host.is_empty()
+                && !key.is_empty()
+                && is_host_key(key)
+                && s.eq_ignore_ascii_case(card_host)
+            {
+                Value::String(s.clone())
+            } else {
+                Value::String(redact_text_with_card_host(s, card_host))
+            }
+        }
+        Value::Array(arr) => Value::Array(
+            arr.iter()
+                .map(|v| scrub_value_with_card_host(key, v, card_host))
+                .collect(),
+        ),
         Value::Object(map) => Value::Object(
             map.iter()
-                .map(|(k, v)| (k.clone(), scrub_value(v)))
+                .map(|(k, v)| {
+                    let child = if key.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{key}.{k}")
+                    };
+                    (k.clone(), scrub_value_with_card_host(&child, v, card_host))
+                })
                 .collect(),
         ),
         _ => value.clone(),
     }
+}
+
+fn scrub_value(value: &Value) -> Value {
+    scrub_value_with_card_host("", value, "")
 }
 
 fn safe_name(name: &str) -> String {
@@ -836,9 +1014,13 @@ fn read_tail(path: &Path, cap: usize) -> Result<(Vec<u8>, bool), std::io::Error>
     }
 }
 
-fn dump_json_pretty(value: &Value) -> Result<Vec<u8>, BundleError> {
-    let scrubbed = scrub_value(value);
+fn dump_json_pretty_with_card_host(value: &Value, card_host: &str) -> Result<Vec<u8>, BundleError> {
+    let scrubbed = scrub_value_with_card_host("", value, card_host);
     Ok(serde_json::to_vec_pretty(&scrubbed)?)
+}
+
+fn dump_json_pretty(value: &Value) -> Result<Vec<u8>, BundleError> {
+    dump_json_pretty_with_card_host(value, "")
 }
 
 fn build_system_info() -> Value {
@@ -997,7 +1179,10 @@ fn build_files(sources: &BundleSources) -> Result<BTreeMap<String, Vec<u8>>, Bun
         "load_error": if sources.config_error.is_empty() { Value::Null } else { Value::String(redact_text(&sources.config_error)) },
         "redactions": redacted.notes,
     });
-    files.insert("config.json".to_string(), dump_json_pretty(&config_obj)?);
+    files.insert(
+        "config.json".to_string(),
+        dump_json_pretty_with_card_host(&config_obj, &sources.card_host)?,
+    );
 
     files.insert(
         "machine_parameters.json".to_string(),
@@ -1005,7 +1190,7 @@ fn build_files(sources: &BundleSources) -> Result<BTreeMap<String, Vec<u8>>, Bun
     );
     files.insert(
         "controller.json".to_string(),
-        dump_json_pretty(&build_controller_section(sources))?,
+        dump_json_pretty_with_card_host(&build_controller_section(sources), &sources.card_host)?,
     );
     files.insert(
         "alarm_history.json".to_string(),
@@ -1035,7 +1220,8 @@ fn build_files(sources: &BundleSources) -> Result<BTreeMap<String, Vec<u8>>, Bun
         let take = LOG_FILE_CAP.min(budget);
         match read_tail(&path, take) {
             Ok((raw, truncated)) => {
-                let text = redact_text(&String::from_utf8_lossy(&raw));
+                let text =
+                    redact_text_with_card_host(&String::from_utf8_lossy(&raw), &sources.card_host);
                 let consumed = if truncated { take } else { raw.len() };
                 budget = budget.saturating_sub(consumed);
                 log_manifest.push(json!({
@@ -1340,5 +1526,16 @@ mod tests {
             .read_to_string(&mut params_txt)
             .unwrap();
         assert!(params_txt.contains("\"differs_from_defaults\": 1"));
+    }
+
+    #[test]
+    fn redact_text_scrubs_api_keys_passwords_and_ipv4_hosts() {
+        let s = "api_key=sk_live_987 password: \"hunter2\" Bearer tok_abc connecting 192.168.10.42 ok=1";
+        let out = redact_text(s);
+        assert!(!out.contains("sk_live_987"), "leaked api_key: {out}");
+        assert!(!out.contains("hunter2"), "leaked password: {out}");
+        assert!(!out.contains("tok_abc"), "leaked bearer: {out}");
+        assert!(!out.contains("192.168.10.42"), "leaked IPv4: {out}");
+        assert!(out.contains("ok=1"), "clobbered harmless kv: {out}");
     }
 }

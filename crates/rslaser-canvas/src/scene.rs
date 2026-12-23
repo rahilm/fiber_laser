@@ -2,8 +2,14 @@
 
 use crate::camera::LengthUnit;
 use crate::colors::{CanvasPalette, Rgba};
+use crate::spatial::SnapKind;
+use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::{PI, TAU};
+
+const fn default_true() -> bool {
+    true
+}
 
 /// Above this contour count, omit per-contour markers and degrade tiny contours to a 1px dot.
 pub const LOD_CONTOURS: usize = 3000;
@@ -876,6 +882,7 @@ pub struct LiveOverlay {
     pub tool_preview_polylines: Vec<Vec<[f64; 2]>>,
     pub tool_preview_color: Option<Rgba>,
     pub snap_markers: Vec<[f64; 2]>,
+    pub snap_marker_kinds: Vec<SnapKind>,
 }
 
 impl LiveOverlay {
@@ -889,6 +896,7 @@ impl LiveOverlay {
             tool_preview_polylines: Vec::new(),
             tool_preview_color: None,
             snap_markers: Vec::new(),
+            snap_marker_kinds: Vec::new(),
         }
     }
 
@@ -919,6 +927,14 @@ pub struct ViewOptions {
     pub show_direction: bool,
     pub show_move_path: bool,
     pub show_toolpath: bool,
+    #[serde(default = "default_true")]
+    pub show_leads: bool,
+    #[serde(default = "default_true")]
+    pub show_kerf: bool,
+    #[serde(default = "default_true")]
+    pub show_microjoints: bool,
+    #[serde(default = "default_true")]
+    pub show_pierce_points: bool,
     pub show_rulers: bool,
     pub show_grid: bool,
     pub table_size_mm: [f64; 2],
@@ -935,6 +951,10 @@ impl Default for ViewOptions {
             show_direction: true,
             show_move_path: true,
             show_toolpath: true,
+            show_leads: true,
+            show_kerf: true,
+            show_microjoints: true,
+            show_pierce_points: true,
             show_rulers: true,
             show_grid: false,
             table_size_mm: [3000.0, 1500.0],
@@ -1002,6 +1022,30 @@ impl CanvasScene {
 
     pub fn mark_live_dirty(&mut self) {
         self.live_gen = self.live_gen.wrapping_add(1);
+    }
+
+    /// Replace geometry parts while preserving `selected` flags (by `id`), attached `raster`
+    /// layers (by `id`), `options`, `toolpath`, and `live` overlays without resetting the camera.
+    pub fn sync_parts_preserving_view(&mut self, mut parts: Vec<CanvasPart>) {
+        let mut prev_by_id: IndexMap<u64, (bool, Option<RasterLayer>)> = IndexMap::new();
+        for p in self.parts.drain(..) {
+            prev_by_id.insert(p.id, (p.selected, p.raster));
+        }
+        for part in &mut parts {
+            if let Some((prev_selected, prev_raster)) = prev_by_id.shift_remove(&part.id) {
+                if !part.selected && prev_selected {
+                    part.selected = true;
+                }
+                if part.raster.is_none() {
+                    if let Some(raster) = prev_raster {
+                        part.raster = Some(raster);
+                        part.recompute_bbox();
+                    }
+                }
+            }
+        }
+        self.parts = parts;
+        self.mark_static_dirty();
     }
 
     /// Generate a synthetic multi-part benchmark/test document matching `test_large_drawing.py::big_document`.

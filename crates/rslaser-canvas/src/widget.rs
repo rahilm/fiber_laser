@@ -9,28 +9,77 @@
 //! - Accessible keyboard part cycling (`PgDn` / `PgUp` / `Home` / `End`) and summary string
 //! - Hover tooltip showing part name and layer number (never color alone!)
 
-use crate::backends::immediate::ImmediatePainterBackend;
+use crate::backends::immediate::{ImmediatePainterBackend, push_snap_marker};
 use crate::backends::tinyskia_cached::TinySkiaCachedBackend;
 use crate::backends::wgpu_instanced::{
-    SegmentInstance, WgpuCanvasCallback, build_static_instances,
+    SegmentInstance, WgpuCanvasCallback, build_live_instances, build_static_instances,
 };
 use crate::backends::{BackendKind, CanvasBackend};
-use crate::camera::{Camera2D, FitMode, compute_ruler_ticks};
+use crate::camera::{Camera2D, FitMode, LengthUnit, compute_ruler_ticks};
 use crate::colors::{
     ResolvedTheme, Rgba, SELECTION_CROSSING_COLOR, SELECTION_WINDOW_COLOR, ThemeMode,
 };
-use crate::scene::{CanvasScene, PIERCE_RING_RADIUS_PX, PIERCE_RING_WIDTH_PX, ToolpathRole};
-use crate::spatial::{DEFAULT_PICK_TOL_PX, SpatialIndex};
-use crate::tools::{CanvasToolDriver, ToolButton, ToolKey, ToolMods, ToolOutput};
+use crate::scene::{
+    CanvasPart, CanvasScene, LinePattern, PIERCE_RING_RADIUS_PX, PIERCE_RING_WIDTH_PX, ToolpathRole,
+};
+use crate::spatial::{DEFAULT_PICK_TOL_PX, SnapHit, SnapKind, SpatialIndex};
+use crate::tools::{CanvasToolDriver, Measurement, ToolButton, ToolKey, ToolMods, ToolOutput};
 use egui::{
     Align2, Color32, CornerRadius, FontId, Key, Painter, PointerButton, Pos2, Rect, Response,
     Sense, Shape, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2,
 };
+use std::f32::consts::FRAC_PI_2;
 use std::sync::Arc;
 
 pub const RULER_MIN_PX: f32 = 18.0;
 pub const HUD_LEGEND_AUTO_H: f32 = 700.0;
 pub const HUD_AREA_SHARE: f32 = 0.12;
+pub const TOOL_DRAG_THRESHOLD_PX: f32 = 4.0;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TinySkiaTexKey {
+    view: [u64; 7],
+    pm_size: [u32; 2],
+    static_gen: u64,
+    live_gen: u64,
+    theme_mode: ThemeMode,
+    colorblind: bool,
+    opts_bits: u16,
+    unit: LengthUnit,
+    table_bits: [u64; 2],
+}
+
+impl TinySkiaTexKey {
+    fn from(state: &CadCanvasState, pm_size: [u32; 2]) -> Self {
+        let opts = &state.scene.options;
+        let opts_bits = u16::from(opts.show_grid)
+            | (u16::from(opts.show_leads) << 1)
+            | (u16::from(opts.show_kerf) << 2)
+            | (u16::from(opts.show_microjoints) << 3)
+            | (u16::from(opts.show_pierce_points) << 4)
+            | (u16::from(opts.show_move_path) << 5)
+            | (u16::from(opts.show_toolpath) << 6)
+            | (u16::from(opts.show_index) << 7)
+            | (u16::from(opts.show_start) << 8)
+            | (u16::from(opts.show_direction) << 9)
+            | (u16::from(opts.show_bbox) << 10)
+            | (u16::from(opts.unclosed_red) << 11);
+        Self {
+            view: state.camera.view_cache_key(),
+            pm_size,
+            static_gen: state.scene.static_gen,
+            live_gen: state.scene.live_gen,
+            theme_mode: state.theme.mode,
+            colorblind: state.theme.colorblind_palette,
+            opts_bits,
+            unit: opts.length_unit,
+            table_bits: [
+                opts.table_size_mm[0].to_bits(),
+                opts.table_size_mm[1].to_bits(),
+            ],
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CanvasMode {
@@ -75,11 +124,19 @@ pub struct CadCanvasState {
     pub selection_band: Option<SelectionBandState>,
     pub selection_changed: bool,
     pub last_tool_output: Option<ToolOutput>,
+    pub active_snap: Option<SnapHit>,
+    pub hovered_contour: Option<(u64, usize)>,
+    pub picked_contour: Option<(u64, usize, [f64; 2])>,
+    pub active_measurement: Option<Measurement>,
+    pub show_shortcut_help: bool,
+    pub grid_snap: bool,
     pub last_a11y_announcement: String,
     pub immediate: ImmediatePainterBackend,
     pub tinyskia: TinySkiaCachedBackend,
     tinyskia_tex: Option<TextureHandle>,
     tinyskia_tex_gen: u64,
+    tinyskia_tex_key: Option<TinySkiaTexKey>,
+    tool_drag_origin_px: Option<Pos2>,
     wgpu_static_cache: Option<(u64, Arc<Vec<SegmentInstance>>, [f64; 2])>,
     pub last_active_backend: BackendKind,
 }
@@ -102,14 +159,26 @@ impl CadCanvasState {
             selection_band: None,
             selection_changed: false,
             last_tool_output: None,
+            active_snap: None,
+            hovered_contour: None,
+            picked_contour: None,
+            active_measurement: None,
+            show_shortcut_help: false,
+            grid_snap: false,
             last_a11y_announcement: String::new(),
             immediate: ImmediatePainterBackend::new(),
             tinyskia: TinySkiaCachedBackend::new(),
             tinyskia_tex: None,
             tinyskia_tex_gen: 0,
+            tinyskia_tex_key: None,
+            tool_drag_origin_px: None,
             wgpu_static_cache: None,
             last_active_backend: BackendKind::TinySkiaCached,
         }
+    }
+
+    pub fn take_tool_output(&mut self) -> Option<ToolOutput> {
+        self.last_tool_output.take()
     }
 
     pub fn set_theme(&mut self, mode: ThemeMode, colorblind_palette: bool) {
@@ -117,6 +186,7 @@ impl CadCanvasState {
         self.scene.live.apply_palette(&self.theme.palette);
         self.scene.mark_static_dirty();
         self.tinyskia.invalidate_static();
+        self.tinyskia_tex_key = None;
         self.wgpu_static_cache = None;
     }
 
@@ -126,6 +196,16 @@ impl CadCanvasState {
         self.fit_drawing(28.0);
         self.wgpu_static_cache = None;
         self.tinyskia.invalidate_static();
+        self.tinyskia_tex_key = None;
+    }
+
+    /// Incrementally replace parts while preserving selection (by `id`), attached rasters,
+    /// view options, toolpath overlay, live overlays, and camera zoom/pan.
+    pub fn sync_parts_preserving_view(&mut self, parts: Vec<CanvasPart>) {
+        self.scene.sync_parts_preserving_view(parts);
+        self.spatial.ensure_built(&self.scene);
+        self.wgpu_static_cache = None;
+        self.tinyskia_tex_key = None;
     }
 
     pub fn fit_drawing(&mut self, top_inset_px: f64) {
@@ -249,6 +329,8 @@ impl CadCanvasState {
         }
 
         self.spatial.ensure_built(&self.scene);
+        self.spatial
+            .set_grid_snap(self.scene.options.show_grid || self.grid_snap, None);
         self.handle_input(ui, rect, &response);
 
         // Select backend automatically in Hybrid mode.
@@ -265,13 +347,14 @@ impl CadCanvasState {
             self.paint_wgpu_callback(&painter, rect);
             self.last_active_backend = BackendKind::WgpuInstanced;
         } else if matches!(self.preferred_backend, BackendKind::Immediate) {
-            self.immediate.paint(
+            self.immediate.paint_with_snap_option(
                 ui.ctx(),
                 &painter,
                 rect,
                 &self.camera,
                 &self.scene,
                 &self.theme,
+                false,
             );
             self.last_active_backend = BackendKind::Immediate;
         } else {
@@ -280,6 +363,15 @@ impl CadCanvasState {
         }
 
         // Screen-space overlays drawn crisp in egui on top of every backend.
+        if self
+            .tools
+            .active
+            .as_ref()
+            .is_some_and(|t| t.wants_hover_pick())
+        {
+            self.draw_hovered_contour(&painter, rect);
+        }
+        self.draw_measurement_overlay(&painter, rect);
         if self.scene.options.show_rulers {
             draw_rulers(&painter, rect, &self.camera, &self.scene, &self.theme);
         }
@@ -287,6 +379,10 @@ impl CadCanvasState {
             draw_selection_band(&painter, band);
         }
         self.show_hud(ui, rect);
+        if self.show_shortcut_help {
+            self.show_shortcut_overlay(ui, rect);
+        }
+        self.draw_snap_markers_overlay(ui.ctx(), rect);
 
         // Accessible summary & hover tooltip (part name + layer number).
         let summary = self.a11y_summary();
@@ -328,6 +424,8 @@ impl CadCanvasState {
     }
 
     fn paint_tinyskia_cached(&mut self, ctx: &egui::Context, painter: &Painter, rect: Rect) {
+        let (_origin, pm_size) = self.camera.cache_device_rect();
+        let tex_key = TinySkiaTexKey::from(self, pm_size);
         let prev_static = self.tinyskia.stats().static_rebuilds;
         let prev_under = self.tinyskia.stats().under_rebuilds;
         if self
@@ -338,9 +436,9 @@ impl CadCanvasState {
             let cur_stats = self.tinyskia.stats();
             let changed = self.tinyskia_tex.is_none()
                 || self.tinyskia_tex_gen != self.scene.live_gen
+                || self.tinyskia_tex_key.as_ref() != Some(&tex_key)
                 || cur_stats.static_rebuilds != prev_static
-                || cur_stats.under_rebuilds != prev_under
-                || cur_stats.cached_composites > 0;
+                || cur_stats.under_rebuilds != prev_under;
             if changed {
                 if let Some(img) = self.tinyskia.last_color_image() {
                     if let Some(tex) = &mut self.tinyskia_tex {
@@ -353,6 +451,7 @@ impl CadCanvasState {
                         ));
                     }
                     self.tinyskia_tex_gen = self.scene.live_gen;
+                    self.tinyskia_tex_key = Some(tex_key);
                 }
             }
             if let Some(tex) = &self.tinyskia_tex {
@@ -372,9 +471,23 @@ impl CadCanvasState {
             .drawing_bbox()
             .map(|bb| [0.5 * (bb[0] + bb[2]), 0.5 * (bb[1] + bb[3])])
             .unwrap_or([0.0, 0.0]);
+        let opts = &self.scene.options;
+        let opts_bits = u64::from(opts.show_grid)
+            | (u64::from(opts.show_leads) << 1)
+            | (u64::from(opts.show_kerf) << 2)
+            | (u64::from(opts.show_microjoints) << 3)
+            | (u64::from(opts.show_pierce_points) << 4)
+            | (u64::from(opts.show_move_path) << 5)
+            | (u64::from(opts.show_toolpath) << 6)
+            | (u64::from(opts.show_index) << 7)
+            | (u64::from(opts.show_start) << 8)
+            | (u64::from(opts.show_direction) << 9)
+            | (u64::from(opts.show_bbox) << 10)
+            | (u64::from(opts.unclosed_red) << 11);
         let key = self.scene.static_gen
             ^ (self.theme.mode as u64).rotate_left(16)
-            ^ u64::from(self.theme.colorblind_palette).rotate_left(24);
+            ^ u64::from(self.theme.colorblind_palette).rotate_left(24)
+            ^ opts_bits.rotate_left(32);
         let static_instances = if self
             .wgpu_static_cache
             .as_ref()
@@ -391,12 +504,17 @@ impl CadCanvasState {
             self.wgpu_static_cache = Some((key, built.clone(), origin));
             Some(built)
         };
+        let live_instances = if self.scene.live.has_any() {
+            build_live_instances(&self.scene, &self.theme, origin, &self.camera)
+        } else {
+            Vec::new()
+        };
         let bg = self.theme.palette.background.to_color32();
         painter.rect_filled(rect, 0.0, bg);
         let cb = WgpuCanvasCallback {
             upload_key: key,
             static_instances,
-            live_instances: Vec::new(),
+            live_instances,
             cam_offset_mm: [
                 (self.camera.center_mm[0] - origin[0]) as f32,
                 (self.camera.center_mm[1] - origin[1]) as f32,
@@ -422,26 +540,92 @@ impl CadCanvasState {
         };
         let add = mods.ctrl || mods.shift;
 
-        // Keyboard part navigation when canvas is focused or no text field holds focus.
+        // Keyboard tool modifiers & single-key canvas view toggles when canvas is focused
+        // or no text field holds keyboard focus.
         let want_nav = response.has_focus() || !ui.ctx().egui_wants_keyboard_input();
+        let no_chord = !mods.ctrl && !mods.alt;
         if want_nav {
-            if self.tools.active.is_some() {
-                if input.key_pressed(Key::Escape) {
-                    self.tools.handle_key(ToolKey::Escape);
-                    self.tools.sync_preview(&mut self.scene.live);
-                    self.scene.mark_live_dirty();
-                } else if input.key_pressed(Key::Enter) {
-                    if let (_, Some(out)) = self.tools.handle_key(ToolKey::Return) {
-                        self.last_tool_output = Some(out);
+            let key_actions = collect_key_actions(&input, no_chord);
+            for tk in key_actions {
+                let mut consumed = false;
+                if self.tools.active.is_some() {
+                    let (used, out) = self.tools.handle_key(tk.clone());
+                    consumed = used;
+                    if let Some(o) = out {
+                        if let ToolOutput::Measure(m) = o {
+                            self.active_measurement = Some(m);
+                        }
+                        self.last_tool_output = Some(o);
                     }
-                    self.tools.sync_preview(&mut self.scene.live);
-                    self.scene.mark_live_dirty();
-                } else if input.key_pressed(Key::Backspace) {
-                    self.tools.handle_key(ToolKey::Backspace);
-                    self.tools.sync_preview(&mut self.scene.live);
-                    self.scene.mark_live_dirty();
+                    if self.tools.active.is_none() {
+                        self.tool_drag_origin_px = None;
+                        self.active_snap = None;
+                        self.hovered_contour = None;
+                    }
+                    if used {
+                        self.tools.sync_preview(&mut self.scene.live);
+                        self.scene.mark_live_dirty();
+                    }
                 }
-            } else {
+                if !consumed && no_chord {
+                    match tk {
+                        ToolKey::Char(ch) => match ch.to_ascii_lowercase() {
+                            'v' => {
+                                self.scene.options.show_move_path =
+                                    !self.scene.options.show_move_path;
+                                self.scene.mark_static_dirty();
+                            }
+                            'n' => {
+                                self.scene.options.show_index = !self.scene.options.show_index;
+                                self.scene.mark_static_dirty();
+                            }
+                            'l' => {
+                                self.scene.options.show_leads = !self.scene.options.show_leads;
+                                self.scene.mark_static_dirty();
+                            }
+                            'k' => {
+                                self.scene.options.show_kerf = !self.scene.options.show_kerf;
+                                self.scene.mark_static_dirty();
+                            }
+                            'j' => {
+                                self.scene.options.show_microjoints =
+                                    !self.scene.options.show_microjoints;
+                                self.scene.mark_static_dirty();
+                            }
+                            's' => {
+                                self.scene.options.show_start = !self.scene.options.show_start;
+                                self.scene.mark_static_dirty();
+                            }
+                            'p' => {
+                                self.scene.options.show_pierce_points =
+                                    !self.scene.options.show_pierce_points;
+                                self.scene.mark_static_dirty();
+                            }
+                            'h' => {
+                                let top = if self.scene.options.show_rulers {
+                                    28.0
+                                } else {
+                                    8.0
+                                };
+                                self.fit_drawing(top);
+                            }
+                            '?' => {
+                                self.show_shortcut_help = !self.show_shortcut_help;
+                            }
+                            _ => {}
+                        },
+                        ToolKey::Escape => {
+                            if self.show_shortcut_help {
+                                self.show_shortcut_help = false;
+                            } else if self.active_measurement.is_some() {
+                                self.active_measurement = None;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if self.tools.active.is_none() {
                 if input.key_pressed(Key::PageDown) {
                     self.cycle_part(PartCycleStep::Delta(1));
                 } else if input.key_pressed(Key::PageUp) {
@@ -479,11 +663,24 @@ impl CadCanvasState {
             return;
         }
 
-        // Active CAD interaction tool routing.
+        // Active CAD interaction tool routing (supports BOTH click-click AND press-drag-release).
         if self.tools.active.is_some() {
-            if let Some(pos) = response.hover_pos() {
+            let move_pos = response.hover_pos().or_else(|| {
+                if self.tool_drag_origin_px.is_some() || response.is_pointer_button_down_on() {
+                    input
+                        .pointer
+                        .interact_pos()
+                        .or_else(|| input.pointer.latest_pos())
+                } else {
+                    None
+                }
+            });
+            if let Some(pos) = move_pos {
                 let local = [(pos.x - rect.min.x) as f64, (pos.y - rect.min.y) as f64];
                 let w = self.camera.screen_to_world(local);
+                let prev_snap = self.tools.last_snap_hit;
+                let prev_preview = self.scene.live.tool_preview_polylines.clone();
+                let prev_hover = self.tools.last_hover_hit;
                 self.tools.handle_move(
                     &self.scene,
                     &self.spatial,
@@ -491,11 +688,32 @@ impl CadCanvasState {
                     self.camera.mm_per_px(),
                     mods,
                 );
+                self.active_snap = self.tools.last_snap_hit;
+                self.hovered_contour = self.tools.last_hover_hit.and_then(|h| {
+                    self.scene
+                        .parts
+                        .get(h.part_index)
+                        .map(|p| (p.id, h.contour_index))
+                });
                 self.tools.sync_preview(&mut self.scene.live);
-                self.scene.mark_live_dirty();
+                if self.tools.last_snap_hit != prev_snap
+                    || self.tools.last_hover_hit != prev_hover
+                    || self.scene.live.tool_preview_polylines != prev_preview
+                {
+                    self.scene.mark_live_dirty();
+                }
             }
-            if response.clicked_by(PointerButton::Primary) {
-                if let Some(pos) = response.interact_pointer_pos() {
+
+            if input.pointer.button_pressed(PointerButton::Primary)
+                && response.is_pointer_button_down_on()
+            {
+                response.request_focus();
+                if let Some(pos) = input
+                    .pointer
+                    .press_origin()
+                    .or_else(|| input.pointer.interact_pos())
+                {
+                    self.tool_drag_origin_px = Some(pos);
                     let local = [(pos.x - rect.min.x) as f64, (pos.y - rect.min.y) as f64];
                     let w = self.camera.screen_to_world(local);
                     if let Some(out) = self.tools.handle_press(
@@ -506,12 +724,55 @@ impl CadCanvasState {
                         ToolButton::Left,
                         mods,
                     ) {
-                        self.last_tool_output = Some(out);
+                        self.record_tool_output(out);
+                    }
+                    self.active_snap = self.tools.last_snap_hit;
+                    if self.tools.active.is_none() {
+                        self.tool_drag_origin_px = None;
+                        self.hovered_contour = None;
                     }
                     self.tools.sync_preview(&mut self.scene.live);
                     self.scene.mark_live_dirty();
                 }
             }
+
+            if input.pointer.button_released(PointerButton::Primary) {
+                if let Some(origin) = self.tool_drag_origin_px.take() {
+                    if let Some(pos) = input
+                        .pointer
+                        .interact_pos()
+                        .or_else(|| input.pointer.latest_pos())
+                    {
+                        let drag_dist = origin.distance(pos);
+                        let supports_drag = self
+                            .tools
+                            .active
+                            .as_ref()
+                            .is_some_and(|t| t.supports_drag_release());
+                        if drag_dist >= TOOL_DRAG_THRESHOLD_PX && supports_drag {
+                            let local = [(pos.x - rect.min.x) as f64, (pos.y - rect.min.y) as f64];
+                            let w = self.camera.screen_to_world(local);
+                            if let Some(out) = self.tools.handle_press(
+                                &self.scene,
+                                &self.spatial,
+                                w,
+                                self.camera.mm_per_px(),
+                                ToolButton::Left,
+                                mods,
+                            ) {
+                                self.record_tool_output(out);
+                            }
+                            self.active_snap = self.tools.last_snap_hit;
+                            if self.tools.active.is_none() {
+                                self.hovered_contour = None;
+                            }
+                            self.tools.sync_preview(&mut self.scene.live);
+                            self.scene.mark_live_dirty();
+                        }
+                    }
+                }
+            }
+
             if response.clicked_by(PointerButton::Secondary) {
                 if let Some(pos) = response.interact_pointer_pos() {
                     let local = [(pos.x - rect.min.x) as f64, (pos.y - rect.min.y) as f64];
@@ -524,13 +785,45 @@ impl CadCanvasState {
                         ToolButton::Right,
                         mods,
                     ) {
-                        self.last_tool_output = Some(out);
+                        self.record_tool_output(out);
+                    }
+                    self.active_snap = self.tools.last_snap_hit;
+                    if self.tools.active.is_none() {
+                        self.tool_drag_origin_px = None;
+                        self.hovered_contour = None;
                     }
                     self.tools.sync_preview(&mut self.scene.live);
                     self.scene.mark_live_dirty();
                 }
             }
             return;
+        }
+        self.tool_drag_origin_px = None;
+        self.active_snap = None;
+
+        // Track hovered contour in select mode without dirtying the render cache.
+        if let Some(hover_pos) = response.hover_pos() {
+            let local = [
+                (hover_pos.x - rect.min.x) as f64,
+                (hover_pos.y - rect.min.y) as f64,
+            ];
+            let w = self.camera.screen_to_world(local);
+            self.hovered_contour = self
+                .spatial
+                .pick(
+                    &self.scene.parts,
+                    w,
+                    self.camera.mm_per_px(),
+                    DEFAULT_PICK_TOL_PX,
+                )
+                .and_then(|h| {
+                    self.scene
+                        .parts
+                        .get(h.part_index)
+                        .map(|p| (p.id, h.contour_index))
+                });
+        } else {
+            self.hovered_contour = None;
         }
 
         // Rubber-band Window vs Crossing drag selection.
@@ -591,11 +884,15 @@ impl CadCanvasState {
                 );
                 match hit {
                     None => {
+                        self.picked_contour = None;
                         if !add {
                             self.select_parts(&[], false);
                         }
                     }
                     Some(h) => {
+                        if let Some(part) = self.scene.parts.get(h.part_index) {
+                            self.picked_contour = Some((part.id, h.contour_index, w));
+                        }
                         if add && self.scene.parts[h.part_index].selected {
                             self.scene.parts[h.part_index].selected = false;
                             self.scene.mark_static_dirty();
@@ -607,6 +904,210 @@ impl CadCanvasState {
                 }
             }
         }
+    }
+
+    fn record_tool_output(&mut self, out: ToolOutput) {
+        match &out {
+            ToolOutput::EditPick {
+                point,
+                hit: Some(h),
+                ..
+            }
+            | ToolOutput::CraftPick {
+                point,
+                hit: Some(h),
+                ..
+            } => {
+                if let Some(part) = self.scene.parts.get(h.part_index) {
+                    self.picked_contour = Some((part.id, h.contour_index, *point));
+                }
+            }
+            ToolOutput::Measure(m) => {
+                self.active_measurement = Some(*m);
+            }
+            _ => {}
+        }
+        self.last_tool_output = Some(out);
+    }
+
+    fn draw_hovered_contour(&self, painter: &Painter, rect: Rect) {
+        let Some((part_id, contour_idx)) = self.hovered_contour else {
+            return;
+        };
+        let Some(part) = self.scene.parts.iter().find(|p| p.id == part_id) else {
+            return;
+        };
+        let Some(contour) = part.contours.get(contour_idx) else {
+            return;
+        };
+        let pts = contour.flatten(0.05);
+        if pts.len() < 2 {
+            return;
+        }
+        let spts: Vec<Pos2> = pts
+            .into_iter()
+            .map(|p| {
+                let s = self.camera.world_to_screen(p);
+                pos2(rect.min.x + s[0] as f32, rect.min.y + s[1] as f32)
+            })
+            .collect();
+        let stroke = Stroke::new(2.5, self.theme.palette.selected.to_color32());
+        let clipped = painter.with_clip_rect(rect);
+        if contour.closed {
+            clipped.add(Shape::closed_line(spts, stroke));
+        } else {
+            clipped.add(Shape::line(spts, stroke));
+        }
+    }
+
+    fn draw_measurement_overlay(&self, painter: &Painter, rect: Rect) {
+        let measure = self
+            .tools
+            .active
+            .as_ref()
+            .and_then(|t| t.active_measure_preview())
+            .or(self.active_measurement);
+        let Some(m) = measure else {
+            return;
+        };
+        let s0 = self.camera.world_to_screen(m.p0);
+        let s1 = self.camera.world_to_screen(m.p1);
+        let p0 = pos2(rect.min.x + s0[0] as f32, rect.min.y + s0[1] as f32);
+        let p1 = pos2(rect.min.x + s1[0] as f32, rect.min.y + s1[1] as f32);
+        let pal = &self.theme.palette;
+        let clipped = painter.with_clip_rect(rect);
+        let line_stroke = Stroke::new(1.5, pal.marker.to_color32());
+
+        // Draw dashed line + endpoint ticks when MeasureTool is no longer actively drawing the preview.
+        if self.tools.active.is_none() {
+            let mut seg_shapes = Vec::new();
+            let arr = LinePattern::Dash.dash_array(1.5);
+            let dx = p1.x - p0.x;
+            let dy = p1.y - p0.y;
+            let len = (dx * dx + dy * dy).sqrt();
+            if len > 1e-3 {
+                let ux = dx / len;
+                let uy = dy / len;
+                let mut d = 0.0_f32;
+                let mut idx = 0_usize;
+                while d < len {
+                    let nd = (d + arr[idx % arr.len()]).min(len);
+                    if (idx & 1) == 0 {
+                        seg_shapes.push(Shape::line_segment(
+                            [
+                                pos2(p0.x + ux * d, p0.y + uy * d),
+                                pos2(p0.x + ux * nd, p0.y + uy * nd),
+                            ],
+                            line_stroke,
+                        ));
+                    }
+                    d = nd;
+                    idx += 1;
+                }
+            }
+            for pt in [p0, p1] {
+                seg_shapes.push(Shape::circle_stroke(pt, 4.0, line_stroke));
+            }
+            clipped.extend(seg_shapes);
+        }
+
+        let label = format!(
+            "ΔX {:.2}  ΔY {:.2}  L {:.2} mm  θ {:.1}°",
+            m.dx,
+            m.dy,
+            m.length,
+            m.angle_deg()
+        );
+        let mid = pos2(0.5 * (p0.x + p1.x), 0.5 * (p0.y + p1.y) - 10.0);
+        let bg = pal.background.with_alpha(230).to_color32();
+        let fg = pal.cut.to_color32();
+        let border = pal.marker.to_color32();
+        let galley = clipped.layout_no_wrap(label, FontId::monospace(11.0), fg);
+        let box_rect = Rect::from_center_size(mid, galley.size() + vec2(10.0, 6.0));
+        clipped.rect(
+            box_rect,
+            CornerRadius::same(4),
+            bg,
+            Stroke::new(1.0, border),
+            StrokeKind::Inside,
+        );
+        clipped.galley(box_rect.min + vec2(5.0, 3.0), galley, fg);
+    }
+
+    fn draw_snap_markers_overlay(&self, ctx: &egui::Context, rect: Rect) {
+        if self.scene.live.snap_markers.is_empty() {
+            return;
+        }
+        let painter = ctx
+            .layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::unique("rslaser_canvas_snap_overlay"),
+            ))
+            .with_clip_rect(rect);
+        let m_color = self.theme.palette.marker.to_color32();
+        let m_stroke = Stroke::new(1.5, m_color);
+        let mut shapes = Vec::with_capacity(self.scene.live.snap_markers.len() * 3);
+        for (i, &mp) in self.scene.live.snap_markers.iter().enumerate() {
+            let s = self.camera.world_to_screen(mp);
+            let center = pos2(rect.min.x + s[0] as f32, rect.min.y + s[1] as f32);
+            let kind = self
+                .scene
+                .live
+                .snap_marker_kinds
+                .get(i)
+                .copied()
+                .unwrap_or(SnapKind::End);
+            push_snap_marker(&mut shapes, center, kind, m_stroke, m_color);
+        }
+        painter.extend(shapes);
+    }
+
+    fn show_shortcut_overlay(&self, ui: &Ui, rect: Rect) {
+        let pal = self.theme.palette;
+        let bg = pal.background.with_alpha(235).to_color32();
+        let fg = pal.cut.to_color32();
+        let border = pal.table.to_color32();
+        let pos = pos2(
+            (rect.max.x - 240.0).max(rect.min.x + 8.0),
+            rect.min.y + 26.0,
+        );
+        egui::Area::new(egui::Id::unique("rslaser_canvas_shortcuts"))
+            .fixed_pos(pos)
+            .order(egui::Order::Foreground)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::new()
+                    .fill(bg)
+                    .stroke(Stroke::new(1.0, border))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(egui::Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.label(egui::RichText::new("Canvas Shortcuts").strong().color(fg));
+                        for (k, desc) in [
+                            ("V", "Toggle rapids / travel"),
+                            ("N", "Toggle order numbers"),
+                            ("L", "Toggle leads"),
+                            ("K", "Toggle kerf"),
+                            ("J", "Toggle micro-joints"),
+                            ("S", "Toggle start points"),
+                            ("P", "Toggle pierce points"),
+                            ("H", "Fit drawing"),
+                            ("?", "Toggle this legend"),
+                            ("a / l / c", "Polyline arc / line / close"),
+                            ("+ / -", "Polygon / Star sides (3..64)"),
+                            ("Backspace", "Undo last vertex"),
+                            ("Enter", "Finish open contour"),
+                            ("Esc", "Cancel active tool"),
+                            ("PgDn/PgUp", "Cycle parts"),
+                        ] {
+                            ui.label(
+                                egui::RichText::new(format!("{k:>9}  {desc}"))
+                                    .monospace()
+                                    .small()
+                                    .color(fg),
+                            );
+                        }
+                    });
+            });
     }
 
     fn show_hud(&mut self, ui: &mut Ui, rect: Rect) {
@@ -923,14 +1424,11 @@ pub fn draw_rulers(
                     [pos2(rect.min.x, y), pos2(rect.min.x + r, y)],
                     stroke,
                 ));
-                shapes.push(Shape::text(
-                    fonts,
-                    pos2(rect.min.x + 2.0, y - 2.0),
-                    Align2::LEFT_BOTTOM,
-                    label.clone(),
-                    font.clone(),
-                    fg,
-                ));
+                let galley = fonts.layout_no_wrap(label.clone(), font.clone(), fg);
+                let mut ts =
+                    egui::epaint::TextShape::new(pos2(rect.min.x + 2.0, y - 2.0), galley, fg);
+                ts.angle = -FRAC_PI_2;
+                shapes.push(Shape::Text(ts));
             }
         }
         // Unit corner box
@@ -950,4 +1448,92 @@ pub fn draw_rulers(
     });
 
     painter.with_clip_rect(rect).extend(shapes);
+}
+
+/// Collect deduplicated tool and canvas shortcut key actions for the current frame.
+/// Skips `Ctrl`/`Cmd`/`Alt` chords so global shortcuts (`Ctrl+C`, `Ctrl+S`, etc.) pass through.
+fn collect_key_actions(input: &egui::InputState, no_chord: bool) -> Vec<ToolKey> {
+    let mut actions = Vec::new();
+    let mut seen_chars: Vec<char> = Vec::new();
+
+    if no_chord {
+        for ev in &input.raw.events {
+            if let egui::Event::Text(text) = ev {
+                for raw_ch in text.chars() {
+                    let ch = match raw_ch {
+                        '=' | '+' => '+',
+                        '-' => '-',
+                        '?' => '?',
+                        c => c.to_ascii_lowercase(),
+                    };
+                    if !seen_chars.contains(&ch) {
+                        seen_chars.push(ch);
+                        actions.push(ToolKey::Char(ch));
+                    }
+                }
+            }
+        }
+    }
+
+    for ev in &input.raw.events {
+        let egui::Event::Key {
+            key,
+            pressed: true,
+            repeat: false,
+            modifiers,
+            ..
+        } = ev
+        else {
+            continue;
+        };
+        if modifiers.ctrl || modifiers.command || modifiers.alt {
+            continue;
+        }
+        match key {
+            Key::Escape => actions.push(ToolKey::Escape),
+            Key::Enter => actions.push(ToolKey::Return),
+            Key::Backspace => actions.push(ToolKey::Backspace),
+            Key::Delete => actions.push(ToolKey::Delete),
+            Key::A
+            | Key::L
+            | Key::C
+            | Key::V
+            | Key::N
+            | Key::K
+            | Key::J
+            | Key::S
+            | Key::P
+            | Key::H
+            | Key::Plus
+            | Key::Equals
+            | Key::Minus
+            | Key::Slash
+                if no_chord =>
+            {
+                let ch = match key {
+                    Key::A => 'a',
+                    Key::L => 'l',
+                    Key::C => 'c',
+                    Key::V => 'v',
+                    Key::N => 'n',
+                    Key::K => 'k',
+                    Key::J => 'j',
+                    Key::S => 's',
+                    Key::P => 'p',
+                    Key::H => 'h',
+                    Key::Plus | Key::Equals => '+',
+                    Key::Minus => '-',
+                    Key::Slash if modifiers.shift => '?',
+                    _ => continue,
+                };
+                if !seen_chars.contains(&ch) {
+                    seen_chars.push(ch);
+                    actions.push(ToolKey::Char(ch));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    actions
 }

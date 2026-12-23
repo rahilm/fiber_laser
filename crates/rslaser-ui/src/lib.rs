@@ -7,8 +7,13 @@
 
 pub mod app;
 pub mod commands_catalog;
+pub mod design_ui;
 pub mod dialogs_wizards;
+pub mod icons;
+pub mod nest_orders_report_ui;
 pub mod plugin_host_ui;
+pub mod process_ui;
+pub mod run_machine_ui;
 pub mod safety_chrome;
 pub mod shell;
 pub mod widgets;

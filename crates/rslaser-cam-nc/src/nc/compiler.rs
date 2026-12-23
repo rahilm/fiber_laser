@@ -6,7 +6,7 @@ use crate::motion::{
 };
 use crate::nc::machine::Machine;
 use crate::nc::packed::PackedWire;
-use crate::nc::process::{ProcessConfig, ProcessSequencer};
+use crate::nc::process::{ProcessConfig, ProcessSequencer, layer_curves};
 use rayon::prelude::*;
 use rslaser_model::{Document, LayerParams, Point, py312_fsum};
 use rslaser_parity_ports::manu::ManuEncoder;
@@ -295,7 +295,28 @@ pub(crate) fn compile_items(
                 let pc = &planned[plan_idx];
                 plan_idx += 1;
                 durations.push(pc.duration);
-                emit_samples(&mut emitter, &pc.samples, &pc.gaps, None, None);
+                let path_layer = moves.first().map_or(cur_layer, |p| match p {
+                    CutPrimitive::Line(m) => m.layer,
+                    CutPrimitive::Arc(a) => a.layer,
+                });
+                let (duty_curve, freq_curve) = doc
+                    .layers
+                    .get(&path_layer)
+                    .map(|lp| {
+                        let (dc, fc) = layer_curves(lp);
+                        (
+                            dc.and_then(|c| c.to_sampling_curve()),
+                            fc.and_then(|c| c.to_sampling_curve()),
+                        )
+                    })
+                    .unwrap_or((None, None));
+                emit_samples(
+                    &mut emitter,
+                    &pc.samples,
+                    &pc.gaps,
+                    duty_curve.as_ref(),
+                    freq_curve.as_ref(),
+                );
                 emitter.pos = [pc.end_pos.x, pc.end_pos.y];
             }
             CompileChunk::Item(it) => match it {

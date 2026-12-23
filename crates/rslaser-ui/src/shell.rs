@@ -1,21 +1,55 @@
-//! Application shell chrome: 10-menu bar, `TopBar`, left workspace rail, `Ctrl+K` fuzzy
-//! `CommandPalette`, Classic 12-tab `Ribbon`, `DockPolicy` half-screen `683×875` folding,
-//! 4 themes (`Light`/`Dark`/`HighContrast`/`System`) + Okabe-Ito, and live 11-lang + RTL
-//! support keeping machine XYZ readouts strictly LTR (`U+200E`).
+//! Application shell chrome: 10-menu hierarchical bar (exact Python `menu_spec.py`
+//! taxonomy), `TopBar`, role-hiding SVG `WorkspaceRail`, adaptive contextual
+//! `WorkspaceToolbar` (`fit_toolbar`), `Ctrl+K` fuzzy `CommandPalette` with starred recents,
+//! Classic 12-tab `Ribbon` with `File` corner menu / framed groups / 3-row grids / split
+//! dropdowns, bottom `StatusBar`, `DockPolicy` half-screen `683×875` folding, 19+ semantic
+//! `ThemeTokens` across 4 themes (`Light`/`Dark`/`HighContrast`/`System`) + Okabe-Ito, and
+//! live 11-lang + RTL support keeping machine XYZ readouts strictly LTR (`U+200E`).
 
-use crate::commands_catalog::{self, RibbonTabSpec};
+use crate::commands_catalog::{self, MenuNode, RibbonButtonSpec, RibbonTabSpec};
+use crate::icons;
 use crate::workspaces::WorkspaceId;
 use egui::{
-    Align, Color32, CornerRadius, Key, Layout, Margin, RichText, Role, Stroke, Vec2, WidgetInfo,
-    vec2,
+    Align, Color32, CornerRadius, FontId, Key, Layout, Margin, Rect, RichText, Role, Stroke, Ui,
+    WidgetInfo, pos2, vec2,
 };
+use rslaser_canvas::colors::{COLORBLIND_DARK_HEX, Rgba};
 use rslaser_i18n::LANGUAGES;
+use rslaser_machine::SafetyState;
 use rslaser_services::usermodes::UserMode;
 use serde::{Deserialize, Serialize};
 
+/// Exact Python `rslaser/ui/shell/menu_spec.py` 10-menu taxonomy.
 pub const MENU_NAMES: [&str; 10] = [
-    "File", "Edit", "Draw", "Arrange", "CAM", "Nest", "Machine", "View", "Tools", "Help",
+    "File",
+    "Edit",
+    "View",
+    "Draw",
+    "Process",
+    "Workspace",
+    "Machine",
+    "Tools",
+    "Window",
+    "Help",
 ];
+
+/// Spacing grid (logical px) matching Python `rslaser/ui/style.py`.
+pub const SP0: f32 = 0.0;
+pub const SP1: f32 = 4.0;
+pub const SP2: f32 = 8.0;
+pub const SP3: f32 = 16.0;
+pub const SP4: f32 = 24.0;
+pub const SP5: f32 = 32.0;
+
+/// Icon sizes (logical px) matching Python `rslaser/ui/style.py`.
+pub const ICON_S: f32 = 16.0;
+pub const ICON_M: f32 = 20.0;
+pub const ICON_L: f32 = 28.0;
+
+/// Minimum control target heights (logical px) matching Python `rslaser/ui/style.py`.
+pub const TARGET: f32 = 32.0;
+pub const TARGET_TOUCH: f32 = 44.0;
+pub const TARGET_RUN: f32 = 56.0;
 
 pub const CANVAS_MIN: f32 = 260.0;
 pub const CANVAS_COMFORT: f32 = 480.0;
@@ -42,6 +76,278 @@ impl AppTheme {
             Self::HighContrast => "High contrast",
             Self::System => "System",
         }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Dark => "dark",
+            Self::HighContrast => "high_contrast",
+            Self::System => "system",
+        }
+    }
+}
+
+/// Complete semantic UI token set matching Python `rslaser/ui/shell/theme.py` `THEMES`
+/// (19+ core roles plus chrome/focus/control borders).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThemeTokens {
+    pub danger: Color32,
+    pub on_danger: Color32,
+    pub danger_fill: Color32,
+    pub warning: Color32,
+    pub warning_fill: Color32,
+    pub on_warning: Color32,
+    pub info: Color32,
+    pub info_fill: Color32,
+    pub on_info: Color32,
+    pub success: Color32,
+    pub success_fill: Color32,
+    pub on_success: Color32,
+    pub window: Color32,
+    pub base: Color32,
+    pub alt_base: Color32,
+    pub text: Color32,
+    pub muted: Color32,
+    pub button: Color32,
+    pub button_text: Color32,
+    pub border: Color32,
+    pub control_border: Color32,
+    pub accent: Color32,
+    pub accent_text: Color32,
+    pub tooltip: Color32,
+    pub tooltip_text: Color32,
+    pub disabled: Color32,
+    pub rail: Color32,
+    pub rail_checked: Color32,
+    pub topbar: Color32,
+    pub focus: Color32,
+    pub link: Color32,
+    pub placeholder: Color32,
+}
+
+fn c_hex(hex: &str) -> Color32 {
+    Rgba::from_hex(hex).to_color32()
+}
+
+impl ThemeTokens {
+    /// Resolve concrete tokens for `Light`, `Dark`, or `HighContrast` (`System` resolves
+    /// to `Dark` when no `egui::Context` is supplied).
+    pub fn for_theme(theme: AppTheme) -> Self {
+        match theme {
+            AppTheme::Light => Self {
+                danger: c_hex("#c62828"),
+                on_danger: c_hex("#ffffff"),
+                danger_fill: c_hex("#c62828"),
+                warning: c_hex("#9a4a06"),
+                warning_fill: c_hex("#fff4e5"),
+                on_warning: c_hex("#7a3a04"),
+                info: c_hex("#1b5fc1"),
+                info_fill: c_hex("#e8f0fc"),
+                on_info: c_hex("#123f80"),
+                success: c_hex("#2f7d32"),
+                success_fill: c_hex("#e8f5e9"),
+                on_success: c_hex("#1e5420"),
+                window: c_hex("#f3f4f6"),
+                base: c_hex("#ffffff"),
+                alt_base: c_hex("#f6f7f9"),
+                text: c_hex("#1d2127"),
+                muted: c_hex("#59616d"),
+                button: c_hex("#e8eaee"),
+                button_text: c_hex("#1d2127"),
+                border: c_hex("#c4c9d1"),
+                control_border: c_hex("#7d8590"),
+                accent: c_hex("#1b5fc1"),
+                accent_text: c_hex("#ffffff"),
+                tooltip: c_hex("#ffffe8"),
+                tooltip_text: c_hex("#1d2127"),
+                disabled: c_hex("#737a85"),
+                rail: c_hex("#e4e7ec"),
+                rail_checked: c_hex("#ffffff"),
+                topbar: c_hex("#ffffff"),
+                focus: c_hex("#1b5fc1"),
+                link: c_hex("#1b5fc1"),
+                placeholder: c_hex("#6b7280"),
+            },
+            AppTheme::Dark | AppTheme::System => Self {
+                danger: c_hex("#ef5350"),
+                on_danger: c_hex("#ffffff"),
+                danger_fill: c_hex("#c62828"),
+                warning: c_hex("#f59e0b"),
+                warning_fill: c_hex("#3a2a10"),
+                on_warning: c_hex("#ffd089"),
+                info: c_hex("#7fb0ff"),
+                info_fill: c_hex("#16243a"),
+                on_info: c_hex("#cfe0ff"),
+                success: c_hex("#66bb6a"),
+                success_fill: c_hex("#163a1a"),
+                on_success: c_hex("#c8e6c9"),
+                window: c_hex("#1f2226"),
+                base: c_hex("#16181b"),
+                alt_base: c_hex("#1c1f23"),
+                text: c_hex("#e6e8eb"),
+                muted: c_hex("#a3aab4"),
+                button: c_hex("#2b2f35"),
+                button_text: c_hex("#e6e8eb"),
+                border: c_hex("#3d434b"),
+                control_border: c_hex("#747c87"),
+                accent: c_hex("#4d8ff0"),
+                accent_text: c_hex("#0b0d10"),
+                tooltip: c_hex("#2b2f35"),
+                tooltip_text: c_hex("#e6e8eb"),
+                disabled: c_hex("#7f8690"),
+                rail: c_hex("#181a1d"),
+                rail_checked: c_hex("#2f343b"),
+                topbar: c_hex("#181a1d"),
+                focus: c_hex("#7fb0ff"),
+                link: c_hex("#7fb0ff"),
+                placeholder: c_hex("#8b929c"),
+            },
+            AppTheme::HighContrast => Self {
+                danger: c_hex("#ff5252"),
+                on_danger: c_hex("#ffffff"),
+                danger_fill: c_hex("#c62828"),
+                warning: c_hex("#ffd400"),
+                warning_fill: c_hex("#000000"),
+                on_warning: c_hex("#ffd400"),
+                info: c_hex("#00e5ff"),
+                info_fill: c_hex("#000000"),
+                on_info: c_hex("#00e5ff"),
+                success: c_hex("#69f0ae"),
+                success_fill: c_hex("#000000"),
+                on_success: c_hex("#69f0ae"),
+                window: Color32::BLACK,
+                base: Color32::BLACK,
+                alt_base: c_hex("#0a0a0a"),
+                text: Color32::WHITE,
+                muted: Color32::WHITE,
+                button: Color32::BLACK,
+                button_text: Color32::WHITE,
+                border: Color32::WHITE,
+                control_border: Color32::WHITE,
+                accent: c_hex("#ffd400"),
+                accent_text: Color32::BLACK,
+                tooltip: Color32::BLACK,
+                tooltip_text: Color32::WHITE,
+                disabled: c_hex("#b0b0b0"),
+                rail: Color32::BLACK,
+                rail_checked: c_hex("#ffd400"),
+                topbar: Color32::BLACK,
+                focus: c_hex("#00e5ff"),
+                link: c_hex("#00e5ff"),
+                placeholder: c_hex("#d0d0d0"),
+            },
+        }
+    }
+
+    pub fn role_color(self, role: &str) -> Color32 {
+        match role {
+            "danger" => self.danger,
+            "on_danger" => self.on_danger,
+            "danger_fill" => self.danger_fill,
+            "warning" => self.warning,
+            "warning_fill" => self.warning_fill,
+            "on_warning" => self.on_warning,
+            "info" => self.info,
+            "info_fill" => self.info_fill,
+            "on_info" => self.on_info,
+            "success" => self.success,
+            "success_fill" => self.success_fill,
+            "on_success" => self.on_success,
+            "muted" => self.muted,
+            "text" => self.text,
+            "window" => self.window,
+            "base" => self.base,
+            "border" => self.border,
+            "accent" => self.accent,
+            "accent_text" => self.accent_text,
+            _ => self.text,
+        }
+    }
+}
+
+/// Resolve `AppTheme::System` honoring `RSLASER_HIGH_CONTRAST` env override (`1`/`true`/`yes`/`on`).
+pub fn effective_theme(ctx: &egui::Context, theme: AppTheme) -> AppTheme {
+    match theme {
+        AppTheme::System => {
+            if let Ok(raw) = std::env::var("RSLASER_HIGH_CONTRAST") {
+                let norm = raw.trim().to_ascii_lowercase();
+                if matches!(norm.as_str(), "1" | "true" | "yes" | "on") {
+                    return AppTheme::HighContrast;
+                }
+                if matches!(norm.as_str(), "0" | "false" | "no" | "off") {
+                    return match ctx.theme() {
+                        egui::Theme::Light => AppTheme::Light,
+                        egui::Theme::Dark => AppTheme::Dark,
+                    };
+                }
+            }
+            match ctx.theme() {
+                egui::Theme::Light => AppTheme::Light,
+                egui::Theme::Dark => AppTheme::Dark,
+            }
+        }
+        other => other,
+    }
+}
+
+/// Infer the active `AppTheme` directly from `ctx.global_style().visuals` so theme-aware
+/// widgets (`StateBanner`, `RunBar`, `StatusBar`, `ClassicRibbon`) follow live switches
+/// with zero extra plumbing.
+pub fn current_theme_from_ctx(ctx: &egui::Context) -> AppTheme {
+    ctx.data(|d| d.get_temp::<AppTheme>(egui::Id::unique("rslaser_active_theme")))
+        .unwrap_or_else(|| {
+            let v = ctx.global_style().visuals.clone();
+            if v.window_fill == Color32::BLACK && v.panel_fill == Color32::BLACK {
+                AppTheme::HighContrast
+            } else if v.dark_mode {
+                AppTheme::Dark
+            } else {
+                AppTheme::Light
+            }
+        })
+}
+
+/// Verbatim port of Python `rslaser/ui/shell/theme.py` `STATE_TOKENS`: returns `(fill, text)`
+/// meeting WCAG AA (`>= 5.4:1`, mostly AAA `>= 7:1`) across `Light`, `Dark`, and `HighContrast`.
+pub fn state_tokens(theme: AppTheme, kind: &str) -> (Color32, Color32) {
+    match theme {
+        AppTheme::Light => match kind {
+            "READY" | "DISARMED" | "DRY-RUN" | "HOLD" | "NOT-HOMED" => {
+                (c_hex("#e3e7ed"), c_hex("#1d2127"))
+            }
+            "SIMULATOR" => (c_hex("#5b3cc4"), Color32::WHITE),
+            "OFFLINE" => (c_hex("#c9ced6"), c_hex("#1d2127")),
+            "RUNNING" => (c_hex("#3d4450"), Color32::WHITE),
+            "ARMED" => (c_hex("#f5b400"), c_hex("#1d2127")),
+            "ALARM" | "E-STOP" => (c_hex("#c62828"), Color32::WHITE),
+            "FAULT" => (c_hex("#7f0000"), Color32::WHITE),
+            _ => (c_hex("#c9ced6"), c_hex("#1d2127")),
+        },
+        AppTheme::Dark | AppTheme::System => match kind {
+            "READY" | "DISARMED" | "DRY-RUN" | "HOLD" | "NOT-HOMED" => {
+                (c_hex("#353a42"), c_hex("#e6e8eb"))
+            }
+            "SIMULATOR" => (c_hex("#b9a8ff"), Color32::BLACK),
+            "OFFLINE" => (c_hex("#2a2e34"), c_hex("#c4c9d1")),
+            "RUNNING" => (c_hex("#4b5568"), Color32::WHITE),
+            "ARMED" => (c_hex("#ffb300"), Color32::BLACK),
+            "ALARM" | "E-STOP" => (c_hex("#c62828"), Color32::WHITE),
+            "FAULT" => (c_hex("#8e0000"), Color32::WHITE),
+            _ => (c_hex("#2a2e34"), c_hex("#c4c9d1")),
+        },
+        AppTheme::HighContrast => match kind {
+            "READY" | "DISARMED" | "DRY-RUN" | "HOLD" | "NOT-HOMED" => {
+                (Color32::BLACK, Color32::WHITE)
+            }
+            "SIMULATOR" => (c_hex("#d0c4ff"), Color32::BLACK),
+            "OFFLINE" => (Color32::BLACK, c_hex("#d0d0d0")),
+            "RUNNING" => (Color32::WHITE, Color32::BLACK),
+            "ARMED" => (c_hex("#ffd400"), Color32::BLACK),
+            "ALARM" | "E-STOP" => (c_hex("#d50000"), Color32::WHITE),
+            "FAULT" => (c_hex("#7f0000"), Color32::WHITE),
+            _ => (Color32::BLACK, c_hex("#d0d0d0")),
+        },
     }
 }
 
@@ -100,83 +406,88 @@ pub fn is_half_screen_folded(viewport_w: f32, viewport_h: f32) -> bool {
     policy.evaluate(viewport_w, viewport_h).side_folded
 }
 
+/// Dark-safe Okabe-Ito 8-color palette matching `rslaser_canvas::colors::COLORBLIND_DARK_HEX`
+/// (bluish green, sky blue, reddish purple, yellow, blue, orange, vermillion, grey) — every
+/// entry meets >= 3.69:1 WCAG contrast on `#16181b` and >= 3.90:1 on `#0f1216`.
 pub fn okabe_ito_palette() -> [egui::Color32; 8] {
     [
-        egui::Color32::from_rgb(0x00, 0x00, 0x00),
-        egui::Color32::from_rgb(0xE6, 0x9F, 0x00),
-        egui::Color32::from_rgb(0x56, 0xB4, 0xE9),
-        egui::Color32::from_rgb(0x00, 0x9E, 0x73),
-        egui::Color32::from_rgb(0xF0, 0xE4, 0x42),
-        egui::Color32::from_rgb(0x00, 0x72, 0xB2),
-        egui::Color32::from_rgb(0xD5, 0x5E, 0x00),
-        egui::Color32::from_rgb(0xCC, 0x79, 0xA7),
+        c_hex(COLORBLIND_DARK_HEX[0]), // #009966 bluish green
+        c_hex(COLORBLIND_DARK_HEX[1]), // #55bbee sky blue
+        c_hex(COLORBLIND_DARK_HEX[2]), // #cc77aa reddish purple
+        c_hex(COLORBLIND_DARK_HEX[3]), // #eedd33 yellow
+        c_hex(COLORBLIND_DARK_HEX[4]), // #0077bb blue
+        c_hex(COLORBLIND_DARK_HEX[7]), // #dd9922 orange
+        c_hex(COLORBLIND_DARK_HEX[8]), // #bb5500 vermillion
+        c_hex(COLORBLIND_DARK_HEX[9]), // #bbbbaa grey
     ]
 }
 
-/// Apply one of the 4 WCAG-verified themes matching `rebuild/rslaser/ui/shell/theme.py`.
+/// Apply one of the 4 WCAG-verified themes matching `rslaser/ui/shell/theme.py`.
 pub fn apply_theme(ctx: &egui::Context, theme: AppTheme) {
-    let effective = match theme {
-        AppTheme::System => match ctx.theme() {
-            egui::Theme::Light => AppTheme::Light,
-            egui::Theme::Dark => AppTheme::Dark,
-        },
-        other => other,
-    };
+    let effective = effective_theme(ctx, theme);
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("rslaser_active_theme"), effective));
+    let tokens = ThemeTokens::for_theme(effective);
 
     let mut visuals = match effective {
         AppTheme::Light => {
             let mut v = egui::Visuals::light();
-            v.panel_fill = Color32::from_rgb(0xF3, 0xF4, 0xF6);
-            v.window_fill = Color32::from_rgb(0xFF, 0xFF, 0xFF);
-            v.extreme_bg_color = Color32::from_rgb(0xFF, 0xFF, 0xFF);
-            v.faint_bg_color = Color32::from_rgb(0xF6, 0xF7, 0xF9);
-            v.override_text_color = Some(Color32::from_rgb(0x1D, 0x21, 0x27));
-            v.selection.bg_fill = Color32::from_rgb(0x1B, 0x5F, 0xC1);
-            v.selection.stroke = Stroke::new(1.0, Color32::WHITE);
-            v.widgets.noninteractive.bg_stroke =
-                Stroke::new(1.0, Color32::from_rgb(0x7D, 0x85, 0x90));
-            v.widgets.inactive.bg_fill = Color32::from_rgb(0xE8, 0xEA, 0xEE);
-            v.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0x7D, 0x85, 0x90));
-            v.widgets.hovered.bg_stroke = Stroke::new(1.5, Color32::from_rgb(0x1B, 0x5F, 0xC1));
-            v.hyperlink_color = Color32::from_rgb(0x1B, 0x5F, 0xC1);
+            v.panel_fill = tokens.window;
+            v.window_fill = tokens.window;
+            v.extreme_bg_color = tokens.base;
+            v.faint_bg_color = tokens.alt_base;
+            v.override_text_color = None;
+            v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, tokens.text);
+            v.widgets.inactive.fg_stroke = Stroke::new(1.0, tokens.text);
+            v.widgets.hovered.fg_stroke = Stroke::new(1.0, tokens.text);
+            v.widgets.active.fg_stroke = Stroke::new(1.0, tokens.text);
+            v.selection.bg_fill = tokens.accent;
+            v.selection.stroke = Stroke::new(1.0, tokens.accent_text);
+            v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, tokens.control_border);
+            v.widgets.inactive.bg_fill = tokens.button;
+            v.widgets.inactive.bg_stroke = Stroke::new(1.0, tokens.control_border);
+            v.widgets.hovered.bg_stroke = Stroke::new(1.5, tokens.focus);
+            v.hyperlink_color = tokens.link;
             v
         }
         AppTheme::Dark | AppTheme::System => {
             let mut v = egui::Visuals::dark();
-            v.panel_fill = Color32::from_rgb(0x1F, 0x22, 0x26);
-            v.window_fill = Color32::from_rgb(0x16, 0x18, 0x1B);
-            v.extreme_bg_color = Color32::from_rgb(0x12, 0x14, 0x17);
-            v.faint_bg_color = Color32::from_rgb(0x1C, 0x1F, 0x23);
-            v.override_text_color = Some(Color32::from_rgb(0xE6, 0xE8, 0xEB));
-            v.selection.bg_fill = Color32::from_rgb(0x4D, 0x8F, 0xF0);
-            v.selection.stroke = Stroke::new(1.0, Color32::from_rgb(0x0B, 0x0D, 0x10));
-            v.widgets.noninteractive.bg_stroke =
-                Stroke::new(1.0, Color32::from_rgb(0x3D, 0x43, 0x4B));
-            v.widgets.inactive.bg_fill = Color32::from_rgb(0x2B, 0x2F, 0x35);
-            v.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0x74, 0x7C, 0x87));
-            v.widgets.hovered.bg_stroke = Stroke::new(1.5, Color32::from_rgb(0x7F, 0xB0, 0xFF));
-            v.hyperlink_color = Color32::from_rgb(0x7F, 0xB0, 0xFF);
+            v.panel_fill = tokens.window;
+            v.window_fill = tokens.base; // #16181b
+            v.extreme_bg_color = Color32::from_rgb(0x16, 0x18, 0x1B); // #16181b
+            v.faint_bg_color = tokens.alt_base;
+            v.override_text_color = None;
+            v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, tokens.text);
+            v.widgets.inactive.fg_stroke = Stroke::new(1.0, tokens.text);
+            v.widgets.hovered.fg_stroke = Stroke::new(1.0, tokens.text);
+            v.widgets.active.fg_stroke = Stroke::new(1.0, tokens.text);
+            v.selection.bg_fill = tokens.accent;
+            v.selection.stroke = Stroke::new(1.0, tokens.accent_text);
+            v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, tokens.border);
+            v.widgets.inactive.bg_fill = tokens.button;
+            v.widgets.inactive.bg_stroke = Stroke::new(1.0, tokens.control_border);
+            v.widgets.hovered.bg_stroke = Stroke::new(1.5, tokens.focus);
+            v.hyperlink_color = tokens.link;
             v
         }
         AppTheme::HighContrast => {
-            // "Safety glasses": pure black, crisp white >= 3:1 borders, amber accent, cyan focus
             let mut v = egui::Visuals::dark();
             v.panel_fill = Color32::BLACK;
             v.window_fill = Color32::BLACK;
             v.extreme_bg_color = Color32::BLACK;
-            v.faint_bg_color = Color32::from_rgb(0x0A, 0x0A, 0x0A);
-            v.override_text_color = Some(Color32::WHITE);
-            v.selection.bg_fill = Color32::from_rgb(0xFF, 0xD4, 0x00);
+            v.faint_bg_color = tokens.alt_base;
+            v.override_text_color = None;
+            v.widgets.noninteractive.fg_stroke = Stroke::new(1.5, Color32::WHITE);
+            v.selection.bg_fill = tokens.accent;
             v.selection.stroke = Stroke::new(2.0, Color32::BLACK);
             v.widgets.noninteractive.bg_stroke = Stroke::new(1.5, Color32::WHITE);
             v.widgets.inactive.bg_fill = Color32::BLACK;
             v.widgets.inactive.bg_stroke = Stroke::new(1.5, Color32::WHITE);
             v.widgets.inactive.fg_stroke = Stroke::new(1.5, Color32::WHITE);
             v.widgets.hovered.bg_fill = Color32::from_rgb(0x1E, 0x1E, 0x1E);
-            v.widgets.hovered.bg_stroke = Stroke::new(2.0, Color32::from_rgb(0x00, 0xE5, 0xFF));
-            v.widgets.active.bg_fill = Color32::from_rgb(0xFF, 0xD4, 0x00);
+            v.widgets.hovered.bg_stroke = Stroke::new(2.0, tokens.focus);
+            v.widgets.active.bg_fill = tokens.accent;
             v.widgets.active.fg_stroke = Stroke::new(2.0, Color32::BLACK);
-            v.hyperlink_color = Color32::from_rgb(0x00, 0xE5, 0xFF);
+            v.hyperlink_color = tokens.link;
             v
         }
     };
@@ -208,14 +519,149 @@ pub fn disabled_reason(active: UserMode, required: UserMode) -> Option<String> {
     }
 }
 
+// -------------------------------------------------------------------------
+// Fuzzy Subsequence Command Search (port of Python `services/command_search.py`)
+// -------------------------------------------------------------------------
+
+fn is_word_boundary(chars: &[char], idx: usize) -> bool {
+    if idx == 0 {
+        return true;
+    }
+    let prev = chars[idx - 1];
+    let cur = chars[idx];
+    !prev.is_alphanumeric() || (prev.is_lowercase() && cur.is_uppercase())
+}
+
+/// Dynamic-programming subsequence fuzzy scorer matching Python `command_search.score()`.
+/// Returns `(score, matched_char_positions)` where `score == 0.0` means no match.
+pub fn fuzzy_score(query: &str, text: &str) -> (f64, Vec<usize>) {
+    let q_chars: Vec<char> = query
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(|c| c.to_lowercase())
+        .collect();
+    if q_chars.is_empty() {
+        return (1.0, Vec::new());
+    }
+    let orig_chars: Vec<char> = text.chars().collect();
+    let t_chars: Vec<char> = text.chars().flat_map(|c| c.to_lowercase()).collect();
+    let same_len = t_chars.len() == orig_chars.len();
+    let n = q_chars.len();
+    let m = t_chars.len();
+    if n > m {
+        return (0.0, Vec::new());
+    }
+
+    let neg = f64::NEG_INFINITY;
+    let bonus: Vec<f64> = (0..m)
+        .map(|j| {
+            let b = if same_len {
+                is_word_boundary(&orig_chars, j)
+            } else {
+                is_word_boundary(&t_chars, j)
+            };
+            if b { 3.0 } else { 1.0 }
+        })
+        .collect();
+
+    let mut prev: Vec<f64> = (0..m)
+        .map(|j| {
+            if t_chars[j] == q_chars[0] {
+                bonus[j]
+            } else {
+                neg
+            }
+        })
+        .collect();
+    let mut back: Vec<Vec<isize>> = vec![vec![-1; m]];
+
+    for i in 1..n {
+        let mut cur = vec![neg; m];
+        let mut bk = vec![-1isize; m];
+        let mut run_best = neg;
+        let mut run_k: isize = -1;
+        for j in 0..m {
+            if j >= 2 && prev[j - 2] != neg {
+                let v = prev[j - 2] + 0.05 * ((j - 1) as f64);
+                if v > run_best {
+                    run_best = v;
+                    run_k = (j - 2) as isize;
+                }
+            }
+            if t_chars[j] != q_chars[i] {
+                continue;
+            }
+            let mut best = neg;
+            let mut k: isize = -1;
+            if j >= 1 && prev[j - 1] != neg {
+                best = prev[j - 1] + 1.5;
+                k = (j - 1) as isize;
+            }
+            if run_best != neg {
+                let v = run_best - 0.05 * (j as f64);
+                if v > best {
+                    best = v;
+                    k = run_k;
+                }
+            }
+            if k >= 0 {
+                cur[j] = best + bonus[j];
+                bk[j] = k;
+            }
+        }
+        back.push(bk);
+        prev = cur;
+    }
+
+    let mut j_end = 0usize;
+    let mut best = neg;
+    for (j, &val) in prev.iter().enumerate() {
+        if val > best {
+            best = val;
+            j_end = j;
+        }
+    }
+    if best == neg {
+        return (0.0, Vec::new());
+    }
+
+    let mut pos = vec![j_end];
+    for i in (1..n).rev() {
+        let p = back[i][*pos.last().unwrap()];
+        if p < 0 {
+            break;
+        }
+        pos.push(p as usize);
+    }
+    pos.reverse();
+
+    let q_str: String = q_chars.iter().collect();
+    let t_str: String = t_chars.iter().collect();
+    if t_str.starts_with(&q_str) {
+        best += 3.0;
+    } else if t_str.contains(&q_str) {
+        best += 1.5;
+    }
+    best -= 0.01 * (m as f64);
+    (best.max(0.01), if same_len { pos } else { Vec::new() })
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CommandPalette {
     pub open: bool,
     pub query: String,
     pub selected_index: usize,
+    pub recent_commands: Vec<String>,
+    last_query: String,
 }
 
 impl CommandPalette {
+    pub fn record_recent(&mut self, cmd_id: &str) {
+        self.recent_commands.retain(|c| c != cmd_id);
+        self.recent_commands.insert(0, cmd_id.to_string());
+        self.recent_commands.truncate(12);
+    }
+
     pub fn show(&mut self, ctx: &egui::Context, mode: UserMode) -> Option<String> {
         if !self.open {
             return None;
@@ -224,85 +670,198 @@ impl CommandPalette {
         let mut triggered = None;
         let mut close_now = false;
 
-        let q = self.query.trim().to_ascii_lowercase();
-        let matches: Vec<_> = commands_catalog::all_commands()
-            .iter()
-            .filter(|cmd| {
-                q.is_empty()
-                    || cmd.id.to_ascii_lowercase().contains(&q)
-                    || cmd.label.to_ascii_lowercase().contains(&q)
-                    || cmd.owner.to_ascii_lowercase().contains(&q)
-                    || cmd.placement.workspace.to_ascii_lowercase().contains(&q)
-            })
-            .take(40)
-            .collect();
-
-        if self.selected_index >= matches.len() && !matches.is_empty() {
-            self.selected_index = matches.len() - 1;
+        if self.query != self.last_query {
+            self.selected_index = 0;
+            self.last_query = self.query.clone();
         }
 
-        if ctx.input(|i| i.key_pressed(Key::ArrowDown)) && !matches.is_empty() {
-            self.selected_index = (self.selected_index + 1).min(matches.len() - 1);
+        let q = self.query.trim();
+        let mut ranked: Vec<(&commands_catalog::CatalogCommand, f64, bool, usize)> = Vec::new();
+        for cmd in commands_catalog::all_commands() {
+            if !mode.allows(cmd.min_mode) {
+                continue;
+            }
+            let recent_pos = self.recent_commands.iter().position(|r| r == &cmd.id);
+            let is_recent = recent_pos.is_some();
+            if q.is_empty() {
+                ranked.push((cmd, 1.0, is_recent, recent_pos.unwrap_or(usize::MAX)));
+                continue;
+            }
+            let (s_label, _) = fuzzy_score(q, &cmd.label);
+            let (s_id, _) = fuzzy_score(q, &cmd.id);
+            let (s_ws, _) = if cmd.placement.workspace.is_empty() {
+                (0.0, Vec::new())
+            } else {
+                let (s, p) = fuzzy_score(q, &cmd.placement.workspace);
+                (s * 0.5, p)
+            };
+            let (s_owner, _) = fuzzy_score(q, &cmd.owner);
+            let mut best = s_label.max(s_id * 0.9).max(s_ws).max(s_owner * 0.4);
+            if best <= 0.0 {
+                continue;
+            }
+            if let Some(rp) = recent_pos {
+                best += 4.0 - 0.1 * (rp.min(30) as f64);
+            }
+            ranked.push((cmd, best, is_recent, recent_pos.unwrap_or(usize::MAX)));
+        }
+
+        if q.is_empty() {
+            ranked.sort_by(|a, b| {
+                (!a.2)
+                    .cmp(&(!b.2))
+                    .then_with(|| a.3.cmp(&b.3))
+                    .then_with(|| a.0.label.to_lowercase().cmp(&b.0.label.to_lowercase()))
+            });
+        } else {
+            ranked.sort_by(|a, b| {
+                b.1.total_cmp(&a.1)
+                    .then_with(|| a.0.label.to_lowercase().cmp(&b.0.label.to_lowercase()))
+            });
+        }
+        ranked.truncate(60);
+
+        if self.selected_index >= ranked.len() && !ranked.is_empty() {
+            self.selected_index = ranked.len() - 1;
+        }
+
+        if ctx.input(|i| i.key_pressed(Key::ArrowDown)) && !ranked.is_empty() {
+            self.selected_index = (self.selected_index + 1).min(ranked.len() - 1);
         }
         if ctx.input(|i| i.key_pressed(Key::ArrowUp)) && self.selected_index > 0 {
             self.selected_index -= 1;
         }
         if ctx.input(|i| i.key_pressed(Key::Enter)) {
-            if let Some(cmd) = matches.get(self.selected_index) {
-                if mode.allows(cmd.min_mode) {
-                    triggered = Some(cmd.id.clone());
-                    close_now = true;
-                }
+            if let Some((cmd, _, _, _)) = ranked.get(self.selected_index) {
+                triggered = Some(cmd.id.clone());
+                self.record_recent(&cmd.id);
+                close_now = true;
             }
         }
+
+        let tokens = ThemeTokens::for_theme(current_theme_from_ctx(ctx));
 
         egui::Window::new("Command Palette (Ctrl+K)")
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_TOP, vec2(0.0, 96.0))
-            .fixed_size(vec2(540.0, 380.0))
+            .fixed_size(vec2(560.0, 400.0))
             .show(ctx, |ui| {
                 let edit = ui.add(
                     egui::TextEdit::singleline(&mut self.query)
-                        .hint_text("Search 350 commands by label, ID, or workspace…")
+                        .hint_text("Search 350 commands (fuzzy, e.g. 'krf', 'frm', 'dxf')…")
                         .desired_width(f32::INFINITY),
                 );
                 if edit.changed() {
                     self.selected_index = 0;
+                    self.last_query = self.query.clone();
                 }
-                edit.request_focus();
+                if !edit.has_focus() {
+                    edit.request_focus();
+                }
 
                 ui.separator();
                 egui::ScrollArea::vertical()
-                    .max_height(290.0)
+                    .max_height(300.0)
                     .show(ui, |ui| {
-                        for (idx, cmd) in matches.iter().enumerate() {
-                            let reason = disabled_reason(mode, cmd.min_mode);
-                            let allowed = reason.is_none();
+                        for (idx, (cmd, _score, is_recent, _)) in ranked.iter().enumerate() {
                             let selected = idx == self.selected_index;
-                            let row_text = if cmd.shortcut.is_empty() {
-                                format!("{}  [{}]", cmd.label, cmd.id)
+                            let star = if *is_recent { "* " } else { "" };
+                            let right_meta = if cmd.shortcut.is_empty() {
+                                cmd.id.clone()
                             } else {
-                                format!("{}  [{}]  ({})", cmd.label, cmd.id, cmd.shortcut)
+                                format!("{}  {}", cmd.id, cmd.shortcut)
                             };
-                            let resp = ui
-                                .add_enabled(allowed, egui::Button::selectable(selected, row_text));
-                            if let Some(r) = reason {
-                                resp.on_disabled_hover_text(r);
-                            } else if resp.clicked() {
+                            let icon_name = if *is_recent {
+                                "star"
+                            } else {
+                                icons::command_icon_name(&cmd.id).unwrap_or("arrow-right")
+                            };
+                            let tint = if *is_recent {
+                                tokens.warning
+                            } else {
+                                ui.visuals().text_color()
+                            };
+                            let row_h = 26.0;
+                            let (row_rect, resp) = ui.allocate_exact_size(
+                                vec2(ui.available_width(), row_h),
+                                egui::Sense::click(),
+                            );
+                            let acc = format!("{star}{} ({})", cmd.label, cmd.id);
+                            resp.widget_info(move || {
+                                WidgetInfo::labeled(Role::Button, true, acc.clone())
+                            });
+                            if ui.is_rect_visible(row_rect) {
+                                if selected || resp.hovered() {
+                                    let bg = if selected {
+                                        ui.visuals().selection.bg_fill.gamma_multiply(0.32)
+                                    } else {
+                                        ui.visuals().widgets.hovered.bg_fill
+                                    };
+                                    ui.painter()
+                                        .rect_filled(row_rect, CornerRadius::same(4), bg);
+                                }
+                                let icon_rect = Rect::from_center_size(
+                                    pos2(row_rect.min.x + 14.0, row_rect.center().y),
+                                    vec2(ICON_S, ICON_S),
+                                );
+                                icons::paint_icon_at(
+                                    ui.ctx(),
+                                    ui.painter(),
+                                    icon_rect,
+                                    icon_name,
+                                    tint,
+                                );
+                                let text_col = ui.visuals().text_color();
+                                let left_text = format!("{star}{}", cmd.label);
+                                let left_g = ui.painter().layout_no_wrap(
+                                    left_text,
+                                    FontId::proportional(13.0),
+                                    text_col,
+                                );
+                                ui.painter().galley(
+                                    pos2(
+                                        row_rect.min.x + 28.0,
+                                        row_rect.center().y - left_g.size().y * 0.5,
+                                    ),
+                                    left_g,
+                                    text_col,
+                                );
+                                let right_g = ui.painter().layout_no_wrap(
+                                    right_meta,
+                                    FontId::monospace(11.0),
+                                    tokens.muted,
+                                );
+                                ui.painter().galley(
+                                    pos2(
+                                        row_rect.max.x - right_g.size().x - 8.0,
+                                        row_rect.center().y - right_g.size().y * 0.5,
+                                    ),
+                                    right_g,
+                                    tokens.muted,
+                                );
+                            }
+                            if resp.clicked() {
                                 triggered = Some(cmd.id.clone());
+                                self.record_recent(&cmd.id);
                                 close_now = true;
                             }
                         }
-                        if matches.is_empty() {
-                            ui.label(RichText::new("No matching commands").weak());
+                        if ranked.is_empty() {
+                            ui.label(
+                                RichText::new(format!(
+                                    "No command matches '{}'",
+                                    self.query.trim()
+                                ))
+                                .weak(),
+                            );
                         }
                     });
 
                 ui.separator();
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(format!("{} / 350 commands matched", matches.len()))
+                        RichText::new(format!("{} command(s) matched", ranked.len()))
                             .small()
                             .weak(),
                     );
@@ -324,42 +883,232 @@ impl CommandPalette {
 #[derive(Debug, Clone, Default)]
 pub struct MenuBar {
     pub menus: Vec<String>,
+    pub recent_files: Vec<String>,
+    pub undo_label: Option<String>,
+    pub active_theme: Option<AppTheme>,
+    pub show_classic_ribbon: bool,
+    pub panel_states: Vec<(String, String, bool)>,
 }
 
 impl MenuBar {
     pub fn show(&mut self, ui: &mut egui::Ui, mode: UserMode) -> Option<String> {
+        let recent = self.recent_files.clone();
+        let undo = self.undo_label.clone();
+        let theme = self.active_theme;
+        self.show_with_context(ui, mode, theme, &recent, undo.as_deref())
+    }
+
+    pub fn show_with_context(
+        &mut self,
+        ui: &mut egui::Ui,
+        mode: UserMode,
+        active_theme: Option<AppTheme>,
+        recent_files: &[String],
+        undo_label: Option<&str>,
+    ) -> Option<String> {
         let mut clicked_cmd = None;
+        let layout = commands_catalog::menu_layout();
+        let active_th = active_theme.unwrap_or_else(|| current_theme_from_ctx(ui.ctx()));
+
         egui::containers::menu::MenuBar::new().ui(ui, |ui| {
-            for menu_name in MENU_NAMES {
-                ui.menu_button(menu_name, |ui| {
+            for menu in layout {
+                if !commands_catalog::commands_for_menu(&menu.title)
+                    .iter()
+                    .any(|cmd| mode.allows(cmd.min_mode))
+                {
+                    continue;
+                }
+                ui.menu_button(&menu.title, |ui| {
                     egui::ScrollArea::vertical()
-                        .max_height(420.0)
+                        .max_height(460.0)
                         .show(ui, |ui| {
-                            let items = commands_catalog::commands_for_menu(menu_name);
-                            if items.is_empty() {
-                                ui.label(RichText::new("No commands").weak());
-                            }
-                            for cmd in items {
-                                let reason = disabled_reason(mode, cmd.min_mode);
-                                let text = if cmd.shortcut.is_empty() {
-                                    cmd.label.clone()
-                                } else {
-                                    format!("{}  {}", cmd.label, cmd.shortcut)
-                                };
-                                let btn = egui::Button::new(text);
-                                let resp = ui.add_enabled(reason.is_none(), btn);
-                                if let Some(r) = reason {
-                                    resp.on_disabled_hover_text(r);
-                                } else if resp.clicked() {
-                                    clicked_cmd = Some(cmd.id.clone());
-                                    ui.close();
-                                }
-                            }
+                            self.render_menu_nodes(
+                                ui,
+                                &menu.items,
+                                mode,
+                                active_th,
+                                recent_files,
+                                undo_label,
+                                &mut clicked_cmd,
+                            );
                         });
                 });
             }
         });
         clicked_cmd
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_menu_nodes(
+        &self,
+        ui: &mut egui::Ui,
+        nodes: &[MenuNode],
+        mode: UserMode,
+        active_theme: AppTheme,
+        recent_files: &[String],
+        undo_label: Option<&str>,
+        clicked_cmd: &mut Option<String>,
+    ) {
+        let text_col = ui.visuals().text_color();
+        for node in nodes {
+            match node {
+                MenuNode::Separator => {
+                    ui.separator();
+                }
+                MenuNode::Command(id) => {
+                    self.render_menu_command(
+                        ui,
+                        id,
+                        mode,
+                        active_theme,
+                        undo_label,
+                        text_col,
+                        clicked_cmd,
+                    );
+                }
+                MenuNode::Submenu {
+                    id,
+                    title,
+                    head,
+                    items,
+                } => {
+                    ui.menu_button(title, |ui| {
+                        if id == "recent" {
+                            if recent_files.is_empty() {
+                                ui.add_enabled(false, egui::Button::new("No recent files"));
+                            } else {
+                                for path in recent_files {
+                                    let name = std::path::Path::new(path)
+                                        .file_name()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or(path.as_str());
+                                    if ui.button(name).on_hover_text(path).clicked() {
+                                        *clicked_cmd = Some("file.open".to_string());
+                                        ui.close();
+                                    }
+                                }
+                            }
+                            return;
+                        }
+                        if id == "docks" {
+                            if self.panel_states.is_empty() {
+                                for (pid, plabel) in [
+                                    ("partlist.show", "Part list"),
+                                    ("props.show", "Properties"),
+                                    ("diag.log", "Log"),
+                                ] {
+                                    if ui.button(plabel).clicked() {
+                                        *clicked_cmd = Some(pid.to_string());
+                                        ui.close();
+                                    }
+                                }
+                            } else {
+                                for (pid, plabel, visible) in &self.panel_states {
+                                    let mark = if *visible { "[x] " } else { "   " };
+                                    if ui.button(format!("{mark}{plabel}")).clicked() {
+                                        *clicked_cmd = Some(pid.clone());
+                                        ui.close();
+                                    }
+                                }
+                            }
+                            return;
+                        }
+                        if let Some(h) = head {
+                            self.render_menu_command(
+                                ui,
+                                h,
+                                mode,
+                                active_theme,
+                                undo_label,
+                                text_col,
+                                clicked_cmd,
+                            );
+                            if !items.is_empty() {
+                                ui.separator();
+                            }
+                        }
+                        self.render_menu_nodes(
+                            ui,
+                            items,
+                            mode,
+                            active_theme,
+                            recent_files,
+                            undo_label,
+                            clicked_cmd,
+                        );
+                    });
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_menu_command(
+        &self,
+        ui: &mut egui::Ui,
+        id: &str,
+        mode: UserMode,
+        active_theme: AppTheme,
+        undo_label: Option<&str>,
+        text_col: Color32,
+        clicked_cmd: &mut Option<String>,
+    ) {
+        let Some(cmd) = commands_catalog::find_command(id) else {
+            return;
+        };
+        let reason = disabled_reason(mode, cmd.min_mode);
+        let allowed = reason.is_none();
+        let is_checked = match id {
+            "shell.theme_light" => active_theme == AppTheme::Light,
+            "shell.theme_dark" => active_theme == AppTheme::Dark,
+            "shell.theme_high_contrast" => active_theme == AppTheme::HighContrast,
+            "shell.theme_system" => active_theme == AppTheme::System,
+            "shell.classic_ribbon" => self.show_classic_ribbon,
+            _ => false,
+        };
+        let label = if id == "edit.undo"
+            && let Some(step) = undo_label
+            && !step.is_empty()
+        {
+            format!("Undo {step}")
+        } else {
+            cmd.label.clone()
+        };
+        let display = if cmd.shortcut.is_empty() {
+            label
+        } else {
+            format!("{label}   {}", cmd.shortcut)
+        };
+        let icon_name = if is_checked {
+            "circle-check"
+        } else {
+            icons::command_icon_name(id).unwrap_or("point")
+        };
+        let tint = if is_checked {
+            ThemeTokens::for_theme(active_theme).accent
+        } else {
+            text_col
+        };
+        let resp = ui.add_enabled_ui(allowed, |ui| {
+            icons::icon_text_button(
+                ui,
+                icon_name,
+                ICON_S,
+                display,
+                tint,
+                vec2(180.0, 24.0),
+                Some(Color32::TRANSPARENT),
+                Some(Stroke::NONE),
+                is_checked,
+            )
+        });
+        let inner = resp.inner;
+        if let Some(r) = reason {
+            inner.on_disabled_hover_text(r);
+        } else if inner.clicked() {
+            *clicked_cmd = Some(cmd.id.clone());
+            ui.close();
+        }
     }
 }
 
@@ -398,32 +1147,84 @@ impl TopBar {
         rtl: bool,
         dirty: bool,
     ) -> Option<TopBarAction> {
+        self.show_with_context(ui, mode, theme, language, rtl, dirty, None, false, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn show_with_context(
+        &mut self,
+        ui: &mut egui::Ui,
+        mode: UserMode,
+        theme: AppTheme,
+        language: &str,
+        rtl: bool,
+        dirty: bool,
+        safety_state: Option<&SafetyState>,
+        simulator: bool,
+        unconfigured_interlocks: usize,
+    ) -> Option<TopBarAction> {
         self.dirty = dirty;
         let mut action = None;
+        let eff = effective_theme(ui.ctx(), theme);
+        let tokens = ThemeTokens::for_theme(eff);
+        let compact = ui.available_width() < 1100.0;
+
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(SP2, SP1);
+
+            // File icon + filename + " ●" dirty marker
+            icons::show_icon(ui, "file-text", ICON_S, tokens.muted);
             let title_text = if dirty {
-                format!("* {}", self.title)
+                format!("{} *", self.title)
             } else {
                 self.title.clone()
             };
-            ui.label(RichText::new(title_text).strong().size(14.0));
+            ui.label(RichText::new(title_text).strong().size(13.5));
             ui.separator();
 
-            let search_btn = ui
-                .button("Commands (Ctrl+K)")
-                .on_hover_text("Open fuzzy command palette across all 350 commands");
-            search_btn
+            // Search trigger with Tabler SVG icon
+            let search_resp = icons::icon_text_button(
+                ui,
+                "zoom-in",
+                ICON_S,
+                if compact {
+                    "Search"
+                } else {
+                    "Commands   Ctrl+K"
+                },
+                tokens.text,
+                vec2(if compact { 88.0 } else { 190.0 }, 28.0),
+                Some(tokens.base),
+                Some(Stroke::new(1.0, tokens.control_border)),
+                false,
+            )
+            .on_hover_text("Open fuzzy command palette across all 350 commands (Ctrl+K)");
+            search_resp
                 .widget_info(|| WidgetInfo::labeled(Role::Button, true, "Open command palette"));
-            if search_btn.clicked() {
+            if search_resp.clicked() {
                 action = Some(TopBarAction::OpenPalette);
             }
 
-            if ui
-                .selectable_label(self.use_classic_ribbon, "Classic Ribbon")
-                .clicked()
-            {
-                self.use_classic_ribbon = !self.use_classic_ribbon;
-                action = Some(TopBarAction::ToggleClassicRibbon);
+            if !compact {
+                let ribbon_resp = icons::icon_text_button(
+                    ui,
+                    "layout-dashboard",
+                    ICON_S,
+                    "Classic Ribbon",
+                    if self.use_classic_ribbon {
+                        tokens.accent
+                    } else {
+                        tokens.text
+                    },
+                    vec2(116.0, 28.0),
+                    None,
+                    None,
+                    self.use_classic_ribbon,
+                );
+                if ribbon_resp.clicked() {
+                    self.use_classic_ribbon = !self.use_classic_ribbon;
+                    action = Some(TopBarAction::ToggleClassicRibbon);
+                }
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -492,6 +1293,62 @@ impl TopBar {
                 mode_resp.response.widget_info(|| {
                     WidgetInfo::labeled(Role::ComboBox, true, "User mode selector")
                 });
+
+                // Interlocks chip (neutral outlined pill with SVG alert-triangle icon)
+                if unconfigured_interlocks > 0 {
+                    let text = if compact {
+                        unconfigured_interlocks.to_string()
+                    } else {
+                        format!("Interlocks: {unconfigured_interlocks} unset")
+                    };
+                    let resp = icons::icon_text_button(
+                        ui,
+                        icons::state_icon_name("interlock").unwrap_or("alert-triangle"),
+                        ICON_S,
+                        text,
+                        tokens.text,
+                        vec2(0.0, 22.0),
+                        Some(tokens.base),
+                        Some(Stroke::new(1.0, tokens.muted)),
+                        false,
+                    )
+                    .on_hover_text("Open Safety I/O configuration");
+                    if resp.clicked() {
+                        action = Some(TopBarAction::Command("machine.safety_io".to_string()));
+                    }
+                }
+
+                // Secondary safety chips when requested (SVG icons only, zero ASCII brackets)
+                if simulator {
+                    let (bg, fg) = state_tokens(eff, "SIMULATOR");
+                    icons::state_chip(
+                        ui,
+                        icons::state_icon_name("simulator").unwrap_or("device-desktop"),
+                        if compact { "" } else { "SIMULATOR" },
+                        bg,
+                        fg,
+                        ICON_S,
+                    );
+                }
+                if let Some(st) = safety_state {
+                    let (kind, icon_key, word) = match st {
+                        SafetyState::Armed { .. } => ("ARMED", "armed", "ARMED"),
+                        SafetyState::Running { armed: false } => ("DRY-RUN", "dry_run", "DRY-RUN"),
+                        SafetyState::Fault(_) => ("FAULT", "fault", "FAULT"),
+                        _ => ("", "", ""),
+                    };
+                    if !kind.is_empty() {
+                        let (bg, fg) = state_tokens(eff, kind);
+                        icons::state_chip(
+                            ui,
+                            icons::state_icon_name(icon_key).unwrap_or("circle-dot"),
+                            if compact { "" } else { word },
+                            bg,
+                            fg,
+                            ICON_S,
+                        );
+                    }
+                }
             });
         });
         action
@@ -504,46 +1361,49 @@ pub struct WorkspaceRail {
 }
 
 impl WorkspaceRail {
+    /// Render role-filtered workspace buttons with bundled Tabler SVG icons.
+    /// Workspaces above `mode` are **hidden completely** (never rendered disabled or locked).
     pub fn show(&mut self, ui: &mut egui::Ui, mode: UserMode) -> Option<WorkspaceId> {
         let mut chosen = None;
-        let compact_labels = ui.available_height() < 520.0;
+        let icon_only = ui.available_width() < 56.0 || ui.available_height() < 380.0;
+        let compact_h = ui.available_height() < 520.0;
+        let tokens = ThemeTokens::for_theme(current_theme_from_ctx(ui.ctx()));
+
         ui.vertical_centered(|ui| {
             ui.spacing_mut().item_spacing = vec2(0.0, 6.0);
             for (idx, ws) in WorkspaceId::ALL.iter().enumerate() {
-                let allowed = mode.allows(ws.min_mode());
+                if !mode.allows(ws.min_mode()) {
+                    continue;
+                }
                 let active = self.active == *ws;
-                let glyph = match ws {
-                    WorkspaceId::Design => "DES",
-                    WorkspaceId::Process => "PRC",
-                    WorkspaceId::Nest => "NST",
-                    WorkspaceId::Run => "RUN",
-                    WorkspaceId::Report => "RPT",
-                    WorkspaceId::Machine => "MCH",
-                };
-                let label = if compact_labels {
-                    if allowed {
-                        glyph.to_string()
-                    } else {
-                        "LOCK".to_string()
-                    }
-                } else if allowed {
-                    format!("{glyph}\n{}", ws.title())
+                let icon_name = icons::workspace_icon_name(*ws);
+                let tint = if active { tokens.accent } else { tokens.text };
+                let acc_label = format!("{} workspace (Ctrl+{})", ws.title(), idx + 1);
+                let resp = if icon_only {
+                    icons::icon_only_button(
+                        ui,
+                        icon_name,
+                        ICON_M,
+                        &acc_label,
+                        tint,
+                        vec2(40.0, 38.0),
+                        active,
+                    )
                 } else {
-                    format!("LOCK\n{}", ws.title())
-                };
-                let btn = egui::Button::new(RichText::new(label).size(11.0))
-                    .selected(active)
-                    .min_size(Vec2::new(56.0, if compact_labels { 40.0 } else { 48.0 }));
-                let resp = ui.add_enabled(allowed, btn);
-                let title = format!("{} workspace (Ctrl+{})", ws.title(), idx + 1);
-                resp.widget_info(move || WidgetInfo::labeled(Role::Button, allowed, title.clone()));
-                if !allowed {
-                    resp.on_disabled_hover_text(format!(
-                        "{} requires {} mode",
+                    icons::icon_under_label_button(
+                        ui,
+                        icon_name,
+                        if compact_h { ICON_M } else { 22.0 },
                         ws.title(),
-                        ws.min_mode().as_str()
-                    ));
-                } else if resp
+                        &acc_label,
+                        tint,
+                        vec2(58.0, if compact_h { 44.0 } else { 52.0 }),
+                        active,
+                        false,
+                        10.5,
+                    )
+                };
+                if resp
                     .on_hover_text(format!("{} (Ctrl+{})", ws.title(), idx + 1))
                     .clicked()
                 {
@@ -553,6 +1413,275 @@ impl WorkspaceRail {
             }
         });
         chosen
+    }
+}
+
+/// Contextual toolbar item rendered inside `WorkspaceToolbar`.
+#[derive(Debug, Clone, Copy)]
+pub struct WorkspaceToolbarItem {
+    pub cmd: &'static str,
+    pub label: &'static str,
+    pub icon: &'static str,
+    pub primary: bool,
+}
+
+/// Adaptive contextual toolbar (`fit_toolbar`) that progressively sheds non-primary
+/// text labels into icon-only buttons on narrow viewports before wrapping.
+#[derive(Debug, Clone, Default)]
+pub struct WorkspaceToolbar;
+
+impl WorkspaceToolbar {
+    pub fn items_for(ws: WorkspaceId) -> &'static [WorkspaceToolbarItem] {
+        match ws {
+            WorkspaceId::Design => &[
+                WorkspaceToolbarItem {
+                    cmd: "file.open",
+                    label: "Open",
+                    icon: "folder-open",
+                    primary: true,
+                },
+                WorkspaceToolbarItem {
+                    cmd: "file.import",
+                    label: "Import",
+                    icon: "file-import",
+                    primary: true,
+                },
+                WorkspaceToolbarItem {
+                    cmd: "file.save",
+                    label: "Save",
+                    icon: "device-floppy",
+                    primary: true,
+                },
+                WorkspaceToolbarItem {
+                    cmd: "edit.undo",
+                    label: "Undo",
+                    icon: "arrow-back-up",
+                    primary: false,
+                },
+                WorkspaceToolbarItem {
+                    cmd: "edit.redo",
+                    label: "Redo",
+                    icon: "arrow-forward-up",
+                    primary: false,
+                },
+                WorkspaceToolbarItem {
+                    cmd: "view.zoom_fit",
+                    label: "Fit",
+                    icon: "zoom-reset",
+                    primary: false,
+                },
+                WorkspaceToolbarItem {
+                    cmd: "draw.line",
+                    label: "Line",
+                    icon: "line",
+                    primary: false,
+                },
+                WorkspaceToolbarItem {
+                    cmd: "draw.rect",
+                    label: "Rect",
+                    icon: "square",
+                    primary: false,
+                },
+                WorkspaceToolbarItem {
+                    cmd: "draw.circle",
+                    label: "Circle",
+                    icon: "circle",
+                    primary: false,
+                },
+            ],
+            WorkspaceId::Process => &[
+                WorkspaceToolbarItem {
+                    cmd: "process.apply",
+                    label: "Apply",
+                    icon: "checks",
+                    primary: true,
+                },
+                WorkspaceToolbarItem {
+                    cmd: "craft.lead",
+                    label: "Leads",
+                    icon: "arrow-ramp-right",
+                    primary: true,
+                },
+                WorkspaceToolbarItem {
+                    cmd: "craft.kerf",
+                    label: "Kerf",
+                    icon: "brackets-contain",
+                    primary: false,
+                },
+                WorkspaceToolbarItem {
+                    cmd: "craft.microjoint",
+                    label: "Micro-joint",
+                    icon: "link",
+                    primary: false,
+                },
+                WorkspaceToolbarItem {
+                    cmd: "sort.run",
+                    label: "Sort",
+                    icon: "arrows-sort",
+                    primary: false,
+                },
+            ],
+            WorkspaceId::Nest => &[
+                WorkspaceToolbarItem {
+                    cmd: "nest.import_part",
+                    label: "Import part",
+                    icon: "puzzle",
+                    primary: true,
+                },
+                WorkspaceToolbarItem {
+                    cmd: "nest.add_sheet",
+                    label: "Add sheet",
+                    icon: "square-plus",
+                    primary: false,
+                },
+                WorkspaceToolbarItem {
+                    cmd: "nest.run",
+                    label: "Nest",
+                    icon: "layout-board-split",
+                    primary: true,
+                },
+                WorkspaceToolbarItem {
+                    cmd: "nest.to_main",
+                    label: "Apply to Design",
+                    icon: "transfer-in",
+                    primary: false,
+                },
+            ],
+            WorkspaceId::Run => &[
+                WorkspaceToolbarItem {
+                    cmd: "run.frame",
+                    label: "Frame",
+                    icon: "frame",
+                    primary: true,
+                },
+                WorkspaceToolbarItem {
+                    cmd: "run.dry_run",
+                    label: "Dry run",
+                    icon: "route",
+                    primary: true,
+                },
+                WorkspaceToolbarItem {
+                    cmd: "preview.play",
+                    label: "Preview",
+                    icon: "player-play",
+                    primary: false,
+                },
+            ],
+            WorkspaceId::Report => &[
+                WorkspaceToolbarItem {
+                    cmd: "diag.work_report",
+                    label: "Work report",
+                    icon: "report-analytics",
+                    primary: true,
+                },
+                WorkspaceToolbarItem {
+                    cmd: "diag.device_report",
+                    label: "Device report",
+                    icon: "report",
+                    primary: false,
+                },
+            ],
+            WorkspaceId::Machine => &[
+                WorkspaceToolbarItem {
+                    cmd: "machine.home",
+                    label: "Home",
+                    icon: "home",
+                    primary: true,
+                },
+                WorkspaceToolbarItem {
+                    cmd: "machine.edge_seek",
+                    label: "Edge seek",
+                    icon: "radar-2",
+                    primary: false,
+                },
+                WorkspaceToolbarItem {
+                    cmd: "hw.reconnect",
+                    label: "Reconnect",
+                    icon: "plug-connected",
+                    primary: false,
+                },
+                WorkspaceToolbarItem {
+                    cmd: "machine.safety_io",
+                    label: "Safety I/O",
+                    icon: "alert-triangle",
+                    primary: false,
+                },
+            ],
+        }
+    }
+
+    /// Adaptive fit decision: returns `(show_label_for_item[i])` minimizing label shedding.
+    pub fn fit_toolbar(items: &[WorkspaceToolbarItem], avail_width: f32) -> Vec<bool> {
+        let est_full: f32 = items
+            .iter()
+            .map(|it| 36.0 + (it.label.len() as f32) * 7.2 + 8.0)
+            .sum();
+        if est_full <= avail_width {
+            return vec![true; items.len()];
+        }
+        let est_primary_only: f32 = items
+            .iter()
+            .map(|it| {
+                if it.primary {
+                    36.0 + (it.label.len() as f32) * 7.2 + 8.0
+                } else {
+                    34.0
+                }
+            })
+            .sum();
+        if est_primary_only <= avail_width {
+            return items.iter().map(|it| it.primary).collect();
+        }
+        vec![false; items.len()]
+    }
+
+    pub fn show(&self, ui: &mut egui::Ui, ws: WorkspaceId, mode: UserMode) -> Option<String> {
+        let items = Self::items_for(ws);
+        let show_labels = Self::fit_toolbar(items, ui.available_width());
+        let tokens = ThemeTokens::for_theme(current_theme_from_ctx(ui.ctx()));
+        let mut clicked = None;
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(SP1, SP1);
+            for (item, show_lbl) in items.iter().zip(show_labels) {
+                let reason = commands_catalog::find_command(item.cmd)
+                    .and_then(|c| disabled_reason(mode, c.min_mode));
+                let allowed = reason.is_none();
+                let resp = ui
+                    .add_enabled_ui(allowed, |ui| {
+                        if show_lbl {
+                            icons::icon_text_button(
+                                ui,
+                                item.icon,
+                                ICON_S,
+                                item.label,
+                                tokens.text,
+                                vec2(0.0, TARGET - 4.0),
+                                None,
+                                None,
+                                false,
+                            )
+                        } else {
+                            icons::icon_only_button(
+                                ui,
+                                item.icon,
+                                ICON_S,
+                                item.label,
+                                tokens.text,
+                                vec2(30.0, TARGET - 4.0),
+                                false,
+                            )
+                        }
+                    })
+                    .inner;
+                if let Some(r) = reason {
+                    resp.on_disabled_hover_text(r);
+                } else if resp.on_hover_text(item.label).clicked() {
+                    clicked = Some(item.cmd.to_string());
+                }
+            }
+        });
+        clicked
     }
 }
 
@@ -582,17 +1711,25 @@ impl ClassicRibbon {
             self.active_tab = 0;
         }
 
+        let tokens = ThemeTokens::for_theme(current_theme_from_ctx(ui.ctx()));
         let mut clicked = None;
+
         egui::Frame::new()
-            .fill(ui.visuals().faint_bg_color)
-            .stroke(Stroke::new(
-                1.0,
-                ui.visuals().widgets.noninteractive.bg_stroke.color,
-            ))
+            .fill(tokens.alt_base)
+            .stroke(Stroke::new(1.0, tokens.border))
             .inner_margin(Margin::symmetric(8, 4))
             .show(ui, |ui| {
-                // Tab header strip (12 tabs)
+                // Tab header strip: File corner menu button + 12 tabs
                 ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(SP1, 2.0);
+                    let file_btn =
+                        ui.menu_button(RichText::new("File v").strong().color(tokens.text), |ui| {
+                            self.render_file_corner_menu(ui, mode, tokens.text, &mut clicked);
+                        });
+                    file_btn.response.on_hover_text("File menu");
+
+                    ui.separator();
+
                     for (idx, tab) in self.tabs.iter().enumerate() {
                         if ui
                             .selectable_label(idx == self.active_tab, &tab.title)
@@ -603,30 +1740,527 @@ impl ClassicRibbon {
                     }
                 });
                 ui.separator();
-                // Buttons of the active ribbon tab
+
+                // Framed group boxes for the active ribbon tab
                 if let Some(tab) = self.tabs.get(self.active_tab) {
-                    ui.horizontal_wrapped(|ui| {
-                        for btn in &tab.buttons {
-                            let cmd_meta = commands_catalog::find_command(&btn.cmd);
-                            let reason = cmd_meta.and_then(|c| disabled_reason(mode, c.min_mode));
-                            let label = if btn.text.is_empty() {
-                                cmd_meta
-                                    .map(|c| c.label.as_str())
-                                    .unwrap_or(btn.cmd.as_str())
-                            } else {
-                                btn.text.as_str()
-                            };
-                            let resp = ui.add_enabled(reason.is_none(), egui::Button::new(label));
-                            if let Some(r) = reason {
-                                resp.on_disabled_hover_text(r);
-                            } else if resp.clicked() {
-                                clicked = Some(btn.cmd.clone());
-                            }
-                        }
-                    });
+                    egui::ScrollArea::horizontal()
+                        .id_salt(("ribbon_tab_scroll", self.active_tab))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
+                                let group_specs = commands_catalog::ribbon_group_specs(&tab.title);
+                                let mut placed = vec![false; tab.buttons.len()];
+
+                                if !group_specs.is_empty() {
+                                    for g in group_specs {
+                                        let mut entries: Vec<(&RibbonButtonSpec, bool, usize)> =
+                                            Vec::new();
+                                        for &(cmd_id, large) in g.buttons {
+                                            if let Some(idx) =
+                                                tab.buttons.iter().position(|b| b.cmd == cmd_id)
+                                            {
+                                                if !placed[idx] {
+                                                    placed[idx] = true;
+                                                    entries.push((&tab.buttons[idx], large, idx));
+                                                }
+                                            }
+                                        }
+                                        if !entries.is_empty() {
+                                            self.render_ribbon_group(
+                                                ui,
+                                                &tab.title,
+                                                g.caption,
+                                                &entries,
+                                                mode,
+                                                &tokens,
+                                                &mut clicked,
+                                            );
+                                        }
+                                    }
+                                }
+
+                                // Trailing group for ungrouped buttons or tabs without group_specs
+                                let mut leftover: Vec<(&RibbonButtonSpec, bool, usize)> =
+                                    Vec::new();
+                                for (idx, b) in tab.buttons.iter().enumerate() {
+                                    if !placed[idx] {
+                                        leftover.push((b, true, idx));
+                                    }
+                                }
+                                if !leftover.is_empty() {
+                                    let cap = if group_specs.is_empty() {
+                                        tab.title.as_str()
+                                    } else {
+                                        "More"
+                                    };
+                                    self.render_ribbon_group(
+                                        ui,
+                                        &tab.title,
+                                        cap,
+                                        &leftover,
+                                        mode,
+                                        &tokens,
+                                        &mut clicked,
+                                    );
+                                }
+                            });
+                        });
                 }
             });
 
+        clicked
+    }
+
+    fn render_file_corner_menu(
+        &self,
+        ui: &mut Ui,
+        mode: UserMode,
+        text_col: Color32,
+        clicked: &mut Option<String>,
+    ) {
+        for item in commands_catalog::file_menu() {
+            if item.cmd == "-" {
+                ui.separator();
+                continue;
+            }
+            let Some(cmd) = commands_catalog::find_command(&item.cmd) else {
+                continue;
+            };
+            let reason = disabled_reason(mode, cmd.min_mode);
+            let icon_name = icons::command_icon_name(&cmd.id).unwrap_or("point");
+            let resp = ui
+                .add_enabled_ui(reason.is_none(), |ui| {
+                    icons::icon_text_button(
+                        ui,
+                        icon_name,
+                        ICON_S,
+                        &cmd.label,
+                        text_col,
+                        vec2(170.0, 24.0),
+                        Some(Color32::TRANSPARENT),
+                        Some(Stroke::NONE),
+                        false,
+                    )
+                })
+                .inner;
+            if let Some(r) = reason {
+                resp.on_disabled_hover_text(r);
+            } else if resp.clicked() {
+                *clicked = Some(cmd.id.clone());
+                ui.close();
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_ribbon_group(
+        &self,
+        ui: &mut Ui,
+        tab_title: &str,
+        caption: &str,
+        entries: &[(&RibbonButtonSpec, bool, usize)],
+        mode: UserMode,
+        tokens: &ThemeTokens,
+        clicked: &mut Option<String>,
+    ) {
+        egui::Frame::new()
+            .fill(tokens.window)
+            .stroke(Stroke::new(1.0, tokens.border))
+            .corner_radius(CornerRadius::same(4))
+            .inner_margin(Margin::symmetric(5, 3))
+            .show(ui, |ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
+                        let mut small_batch: Vec<(&RibbonButtonSpec, usize)> = Vec::new();
+                        for &(btn, large, idx) in entries {
+                            if large {
+                                if !small_batch.is_empty() {
+                                    self.flush_small_grid(
+                                        ui,
+                                        tab_title,
+                                        &small_batch,
+                                        mode,
+                                        tokens,
+                                        clicked,
+                                    );
+                                    small_batch.clear();
+                                }
+                                self.render_large_ribbon_button(
+                                    ui, tab_title, btn, idx, mode, tokens, clicked,
+                                );
+                            } else {
+                                small_batch.push((btn, idx));
+                            }
+                        }
+                        if !small_batch.is_empty() {
+                            self.flush_small_grid(
+                                ui,
+                                tab_title,
+                                &small_batch,
+                                mode,
+                                tokens,
+                                clicked,
+                            );
+                        }
+                    });
+                    // Bottom group caption (do NOT use Layout::top_down(Center) inside horizontal — expands to full width)
+                    ui.label(RichText::new(caption).size(10.5).color(tokens.muted));
+                });
+            });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_large_ribbon_button(
+        &self,
+        ui: &mut Ui,
+        tab_title: &str,
+        btn: &RibbonButtonSpec,
+        idx: usize,
+        mode: UserMode,
+        tokens: &ThemeTokens,
+        clicked: &mut Option<String>,
+    ) {
+        let cmd_meta = commands_catalog::find_command(&btn.cmd);
+        let reason = cmd_meta.and_then(|c| disabled_reason(mode, c.min_mode));
+        let allowed = reason.is_none();
+        let label = if btn.text.is_empty() {
+            cmd_meta
+                .map(|c| c.label.as_str())
+                .unwrap_or(btn.cmd.as_str())
+        } else {
+            btn.text.as_str()
+        };
+        let icon_name = icons::command_icon_name(&btn.cmd).unwrap_or("point");
+        let tint = icons::command_color_role(&btn.cmd)
+            .map(|r| tokens.role_color(r))
+            .unwrap_or(tokens.text);
+
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+            let resp = ui
+                .add_enabled_ui(allowed, |ui| {
+                    icons::icon_under_label_button(
+                        ui,
+                        icon_name,
+                        32.0,
+                        label,
+                        label,
+                        tint,
+                        vec2(52.0, 68.0),
+                        false,
+                        true,
+                        10.5,
+                    )
+                })
+                .inner;
+            if let Some(ref r) = reason {
+                resp.on_disabled_hover_text(r);
+            } else if resp.on_hover_text(label).clicked() {
+                *clicked = Some(btn.cmd.clone());
+            }
+
+            if !btn.menu.is_empty() {
+                ui.push_id((tab_title, &btn.cmd, idx, "dd"), |ui| {
+                    let dd = ui.menu_button(RichText::new("v").size(10.0), |ui| {
+                        self.render_split_menu(ui, &btn.menu, mode, tokens.text, clicked);
+                    });
+                    let more_lbl = format!("More options for {label}");
+                    dd.response.widget_info({
+                        let lbl = more_lbl.clone();
+                        move || WidgetInfo::labeled(Role::Button, true, lbl.clone())
+                    });
+                    dd.response.on_hover_text(more_lbl);
+                });
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn flush_small_grid(
+        &self,
+        ui: &mut Ui,
+        tab_title: &str,
+        small: &[(&RibbonButtonSpec, usize)],
+        mode: UserMode,
+        tokens: &ThemeTokens,
+        clicked: &mut Option<String>,
+    ) {
+        let cols = small.len().div_ceil(3);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
+            for col in 0..cols {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(0.0, 1.0);
+                    for row in 0..3 {
+                        let i = col * 3 + row;
+                        let Some(&(btn, idx)) = small.get(i) else {
+                            continue;
+                        };
+                        let cmd_meta = commands_catalog::find_command(&btn.cmd);
+                        let reason = cmd_meta.and_then(|c| disabled_reason(mode, c.min_mode));
+                        let label = if btn.text.is_empty() {
+                            cmd_meta
+                                .map(|c| c.label.as_str())
+                                .unwrap_or(btn.cmd.as_str())
+                        } else {
+                            btn.text.as_str()
+                        };
+                        let icon_name = icons::command_icon_name(&btn.cmd).unwrap_or("point");
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(1.0, 0.0);
+                            let resp = ui
+                                .add_enabled_ui(reason.is_none(), |ui| {
+                                    icons::icon_text_button(
+                                        ui,
+                                        icon_name,
+                                        ICON_S,
+                                        RichText::new(label).size(11.0),
+                                        tokens.text,
+                                        vec2(0.0, 22.0),
+                                        Some(Color32::TRANSPARENT),
+                                        Some(Stroke::NONE),
+                                        false,
+                                    )
+                                })
+                                .inner;
+                            if let Some(ref r) = reason {
+                                resp.on_disabled_hover_text(r);
+                            } else if resp.on_hover_text(label).clicked() {
+                                *clicked = Some(btn.cmd.clone());
+                            }
+                            if !btn.menu.is_empty() {
+                                ui.push_id((tab_title, &btn.cmd, idx, "sdd"), |ui| {
+                                    let dd = ui.menu_button(RichText::new("v").size(10.0), |ui| {
+                                        self.render_split_menu(
+                                            ui,
+                                            &btn.menu,
+                                            mode,
+                                            tokens.text,
+                                            clicked,
+                                        );
+                                    });
+                                    let more_lbl = format!("More options for {label}");
+                                    dd.response.widget_info({
+                                        let lbl = more_lbl.clone();
+                                        move || WidgetInfo::labeled(Role::Button, true, lbl.clone())
+                                    });
+                                    dd.response.on_hover_text(more_lbl);
+                                });
+                            }
+                        });
+                    }
+                });
+            }
+        });
+    }
+
+    fn render_split_menu(
+        &self,
+        ui: &mut Ui,
+        items: &[String],
+        mode: UserMode,
+        text_col: Color32,
+        clicked: &mut Option<String>,
+    ) {
+        for sub_id in items {
+            let cmd_meta = commands_catalog::find_command(sub_id);
+            let reason = cmd_meta.and_then(|c| disabled_reason(mode, c.min_mode));
+            let label = cmd_meta
+                .map(|c| c.label.as_str())
+                .unwrap_or(sub_id.as_str());
+            let icon_name = icons::command_icon_name(sub_id).unwrap_or("point");
+            let resp = ui
+                .add_enabled_ui(reason.is_none(), |ui| {
+                    icons::icon_text_button(
+                        ui,
+                        icon_name,
+                        ICON_S,
+                        label,
+                        text_col,
+                        vec2(150.0, 22.0),
+                        Some(Color32::TRANSPARENT),
+                        Some(Stroke::NONE),
+                        false,
+                    )
+                })
+                .inner;
+            if let Some(r) = reason {
+                resp.on_disabled_hover_text(r);
+            } else if resp.clicked() {
+                *clicked = Some(sub_id.clone());
+                ui.close();
+            }
+        }
+    }
+}
+
+/// Bottom telemetry status bar matching Python `mainwindow.py` status bar:
+/// transient message on the left + 6 right-hand SVG-icon chips with narrow auto-hide.
+#[derive(Debug, Clone)]
+pub struct StatusBar {
+    pub message: String,
+    pub motion_state: String,
+    pub follower_state: String,
+    pub laser_state: String,
+    pub head_xyz_mm: [f64; 3],
+    pub speed_mm_s: f64,
+    pub cursor_xy_mm: Option<[f64; 2]>,
+    pub rtl: bool,
+}
+
+impl Default for StatusBar {
+    fn default() -> Self {
+        Self {
+            message: "Ready".to_string(),
+            motion_state: "IDLE".to_string(),
+            follower_state: "OFF".to_string(),
+            laser_state: "OFF".to_string(),
+            head_xyz_mm: [0.0, 0.0, 0.0],
+            speed_mm_s: 0.0,
+            cursor_xy_mm: Some([0.0, 0.0]),
+            rtl: false,
+        }
+    }
+}
+
+impl StatusBar {
+    pub fn show(&self, ui: &mut egui::Ui) {
+        let tokens = ThemeTokens::for_theme(current_theme_from_ctx(ui.ctx()));
+        let w = ui.available_width();
+        let show_cursor = w >= 900.0;
+        let show_speed = w >= 760.0;
+        let show_follower = w >= 640.0;
+        let show_laser = w >= 560.0;
+
+        egui::Frame::new()
+            .fill(tokens.window)
+            .stroke(Stroke::new(1.0, tokens.border))
+            .inner_margin(Margin::symmetric(8, 3))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(SP2, 0.0);
+                    let msg = if self.message.is_empty() {
+                        "Ready"
+                    } else {
+                        self.message.as_str()
+                    };
+                    ui.label(RichText::new(msg).small().color(tokens.muted));
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing = vec2(10.0, 0.0);
+
+                        if show_cursor && let Some([cx, cy]) = self.cursor_xy_mm {
+                            ui.label(
+                                RichText::new(format!("Cursor: {cx:.1}, {cy:.1} mm"))
+                                    .monospace()
+                                    .small()
+                                    .color(tokens.text),
+                            );
+                            icons::show_icon(ui, "crosshair", 14.0, tokens.muted);
+                            ui.separator();
+                        }
+
+                        // Machine XYZ coordinates (strictly LTR isolated in RTL languages)
+                        let z_str = format_machine_coord_ltr("Z", self.head_xyz_mm[2], self.rtl);
+                        let y_str = format_machine_coord_ltr("Y", self.head_xyz_mm[1], self.rtl);
+                        let x_str = format_machine_coord_ltr("X", self.head_xyz_mm[0], self.rtl);
+                        ui.label(
+                            RichText::new(format!("{x_str}  {y_str}  {z_str}"))
+                                .monospace()
+                                .small()
+                                .color(tokens.text),
+                        );
+
+                        if show_speed {
+                            ui.separator();
+                            ui.label(
+                                RichText::new(format!("{:.0} mm/s", self.speed_mm_s))
+                                    .monospace()
+                                    .small()
+                                    .color(tokens.muted),
+                            );
+                            icons::show_icon(ui, "gauge", 14.0, tokens.muted);
+                        }
+
+                        if show_laser {
+                            ui.separator();
+                            ui.label(
+                                RichText::new(format!("LASER: {}", self.laser_state))
+                                    .small()
+                                    .color(tokens.text),
+                            );
+                            let icon_name = if self.laser_state.eq_ignore_ascii_case("on")
+                                || self.laser_state.eq_ignore_ascii_case("armed")
+                            {
+                                "bolt"
+                            } else {
+                                "bolt-off"
+                            };
+                            icons::show_icon(ui, icon_name, 14.0, tokens.muted);
+                        }
+
+                        if show_follower {
+                            ui.separator();
+                            ui.label(
+                                RichText::new(format!("ZF: {}", self.follower_state))
+                                    .small()
+                                    .color(tokens.text),
+                            );
+                            icons::show_icon(ui, "arrow-autofit-height", 14.0, tokens.muted);
+                        }
+
+                        ui.separator();
+                        ui.label(
+                            RichText::new(format!("MC: {}", self.motion_state))
+                                .small()
+                                .strong()
+                                .color(tokens.text),
+                        );
+                        let mc_icon = match self.motion_state.to_ascii_uppercase().as_str() {
+                            "RUN" | "RUNNING" => "player-play",
+                            "HOLD" | "PAUSED" => "player-pause",
+                            "ALARM" | "FAULT" => "alert-triangle",
+                            _ => "circle-dot",
+                        };
+                        icons::show_icon(ui, mc_icon, 14.0, tokens.muted);
+                    });
+                });
+            });
+    }
+}
+
+/// Optional dismissible notice strip rendered above the `RunBar` when kept settings exist.
+#[derive(Debug, Clone, Default)]
+pub struct KeptNotice {
+    pub text: String,
+    pub dismissed: bool,
+}
+
+impl KeptNotice {
+    pub fn show(&mut self, ui: &mut egui::Ui) -> bool {
+        if self.text.is_empty() || self.dismissed {
+            return false;
+        }
+        let tokens = ThemeTokens::for_theme(current_theme_from_ctx(ui.ctx()));
+        let mut clicked = false;
+        egui::Frame::new()
+            .fill(tokens.info_fill)
+            .stroke(Stroke::new(1.0, tokens.info))
+            .inner_margin(Margin::symmetric(10, 4))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    icons::show_icon(ui, "info-circle", ICON_S, tokens.on_info);
+                    ui.label(RichText::new(&self.text).small().color(tokens.on_info));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button("Dismiss").clicked() {
+                            self.dismissed = true;
+                            clicked = true;
+                        }
+                    });
+                });
+            });
         clicked
     }
 }
@@ -641,8 +2275,11 @@ pub struct ShellState {
     pub menu_bar: MenuBar,
     pub top_bar: TopBar,
     pub rail: WorkspaceRail,
+    pub toolbar: WorkspaceToolbar,
     pub ribbon: ClassicRibbon,
+    pub status_bar: StatusBar,
     pub palette: CommandPalette,
+    pub kept_notice: KeptNotice,
 }
 
 impl Default for ShellState {
@@ -655,6 +2292,7 @@ impl Default for ShellState {
             dock_policy: DockPolicy::default(),
             menu_bar: MenuBar {
                 menus: MENU_NAMES.iter().map(|s| (*s).to_string()).collect(),
+                ..Default::default()
             },
             top_bar: TopBar {
                 title: "rslaser".to_string(),
@@ -662,12 +2300,15 @@ impl Default for ShellState {
                 dirty: false,
             },
             rail: WorkspaceRail::default(),
+            toolbar: WorkspaceToolbar,
             ribbon: ClassicRibbon {
                 visible: false,
                 active_tab: 0,
                 tabs: commands_catalog::ribbon_tabs(),
             },
+            status_bar: StatusBar::default(),
             palette: CommandPalette::default(),
+            kept_notice: KeptNotice::default(),
         }
     }
 }

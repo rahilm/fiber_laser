@@ -21,6 +21,7 @@ use crate::scene::{
     ARROW_CHEVRON_PX, CanvasScene, CanvasSegment, HAIRLINE_PX, KERF_BAND_MIN_PX, LEAD_GLYPH_MIN_PX,
     LinePattern, PIERCE_RING_RADIUS_PX, PIERCE_RING_WIDTH_PX, START_DOT_RADIUS_PX, ToolpathRole,
 };
+use crate::spatial::SnapKind;
 use bytemuck::{Pod, Zeroable};
 use egui_wgpu::wgpu;
 use std::borrow::Cow;
@@ -649,11 +650,11 @@ pub fn build_static_instances(
     for role in ToolpathRole::ALL_ORDERED {
         let visible = match role {
             ToolpathRole::Rapid => show_rapid,
-            ToolpathRole::Cut | ToolpathRole::BadLead => true,
-            ToolpathRole::Kerf
-            | ToolpathRole::Gap
-            | ToolpathRole::LeadOut
-            | ToolpathRole::LeadIn => show_tp,
+            ToolpathRole::Cut => true,
+            ToolpathRole::BadLead => scene.options.show_leads,
+            ToolpathRole::Kerf => show_tp && scene.options.show_kerf,
+            ToolpathRole::Gap => show_tp && scene.options.show_microjoints,
+            ToolpathRole::LeadOut | ToolpathRole::LeadIn => show_tp && scene.options.show_leads,
         };
         if !visible {
             continue;
@@ -704,18 +705,20 @@ pub fn build_static_instances(
         let scale = cam.map(|c| c.scale).unwrap_or(1.0);
         for mk in &scene.toolpath.marks {
             if mk.lead_length_mm > 0.0 {
-                out.push(SegmentInstance {
-                    p0: rel(mk.pierce),
-                    p1: [0.0, 0.0],
-                    bulge: 0.0,
-                    width_px: 0.0,
-                    rgba: pack_rgba(pal.pierce),
-                    flags: SHAPE_RING << FLAG_SHAPE_SHIFT,
-                    extra0: PIERCE_RING_RADIUS_PX as f32,
-                    extra1: PIERCE_RING_WIDTH_PX as f32,
-                    anchor: [0.0, 0.0],
-                });
-                if mk.lead_length_mm * scale < LEAD_GLYPH_MIN_PX {
+                if scene.options.show_pierce_points {
+                    out.push(SegmentInstance {
+                        p0: rel(mk.pierce),
+                        p1: [0.0, 0.0],
+                        bulge: 0.0,
+                        width_px: 0.0,
+                        rgba: pack_rgba(pal.pierce),
+                        flags: SHAPE_RING << FLAG_SHAPE_SHIFT,
+                        extra0: PIERCE_RING_RADIUS_PX as f32,
+                        extra1: PIERCE_RING_WIDTH_PX as f32,
+                        anchor: [0.0, 0.0],
+                    });
+                }
+                if scene.options.show_leads && mk.lead_length_mm * scale < LEAD_GLYPH_MIN_PX {
                     let [dx, dy] = mk.lead_direction.unwrap_or([1.0, 0.0]);
                     let len_mm = LEAD_GLYPH_MIN_PX / scale.max(1e-9);
                     let end = [mk.start[0] - dx * len_mm, mk.start[1] - dy * len_mm];
@@ -801,6 +804,28 @@ fn build_trail_instances(
             });
         }
     }
+}
+
+/// Build all live-layer GPU instances (cut trail, sim trails, preview overlay, tool preview,
+/// distinct snap indicators, and laser head crosshair).
+pub fn build_live_instances(
+    scene: &CanvasScene,
+    theme: &ResolvedTheme,
+    origin_mm: [f64; 2],
+    cam: &Camera2D,
+) -> Vec<SegmentInstance> {
+    let mut out = Vec::new();
+    build_trail_instances(
+        &scene.live.cut_track,
+        0..scene.live.cut_track.chunks.len(),
+        origin_mm,
+        &mut out,
+    );
+    for tr in &scene.live.sim_trails {
+        build_trail_instances(tr, 0..tr.chunks.len(), origin_mm, &mut out);
+    }
+    build_live_non_trail_instances(scene, theme, origin_mm, cam, &mut out);
+    out
 }
 
 fn build_live_non_trail_instances(
@@ -895,18 +920,92 @@ fn build_live_non_trail_instances(
     }
 
     let mc = pack_rgba(pal.marker);
-    for &mp in &scene.live.snap_markers {
-        out.push(SegmentInstance {
-            p0: rel(mp),
-            p1: [0.0, 0.0],
-            bulge: 0.0,
-            width_px: 0.0,
-            rgba: mc,
-            flags: SHAPE_RECT_OUTLINE << FLAG_SHAPE_SHIFT,
-            extra0: 5.0,
-            extra1: 1.5,
-            anchor: [0.0, 0.0],
-        });
+    let r_mm = 5.5 / cam.scale.max(1e-9);
+    let line_inst = |a: [f64; 2], b: [f64; 2]| SegmentInstance {
+        p0: rel(a),
+        p1: rel(b),
+        bulge: 0.0,
+        width_px: 1.5,
+        rgba: mc,
+        flags: 0,
+        extra0: 0.0,
+        extra1: 0.0,
+        anchor: [0.0, 0.0],
+    };
+    for (i, &mp) in scene.live.snap_markers.iter().enumerate() {
+        let kind = scene
+            .live
+            .snap_marker_kinds
+            .get(i)
+            .copied()
+            .unwrap_or(SnapKind::End);
+        match kind {
+            SnapKind::End => {
+                out.push(SegmentInstance {
+                    p0: rel(mp),
+                    p1: [0.0, 0.0],
+                    bulge: 0.0,
+                    width_px: 0.0,
+                    rgba: mc,
+                    flags: SHAPE_RECT_OUTLINE << FLAG_SHAPE_SHIFT,
+                    extra0: 5.0,
+                    extra1: 1.5,
+                    anchor: [0.0, 0.0],
+                });
+            }
+            SnapKind::Mid => {
+                let top = [mp[0], mp[1] + r_mm];
+                let br = [mp[0] + r_mm, mp[1] - r_mm * 0.78];
+                let bl = [mp[0] - r_mm, mp[1] - r_mm * 0.78];
+                out.push(line_inst(top, br));
+                out.push(line_inst(br, bl));
+                out.push(line_inst(bl, top));
+            }
+            SnapKind::Center => {
+                out.push(SegmentInstance {
+                    p0: rel(mp),
+                    p1: [0.0, 0.0],
+                    bulge: 0.0,
+                    width_px: 0.0,
+                    rgba: mc,
+                    flags: SHAPE_RING << FLAG_SHAPE_SHIFT,
+                    extra0: 5.5,
+                    extra1: 1.5,
+                    anchor: [0.0, 0.0],
+                });
+            }
+            SnapKind::Quadrant => {
+                let t = [mp[0], mp[1] + r_mm];
+                let r = [mp[0] + r_mm, mp[1]];
+                let b = [mp[0], mp[1] - r_mm];
+                let l = [mp[0] - r_mm, mp[1]];
+                out.push(line_inst(t, r));
+                out.push(line_inst(r, b));
+                out.push(line_inst(b, l));
+                out.push(line_inst(l, t));
+            }
+            SnapKind::Intersection => {
+                let d = r_mm * 0.9;
+                out.push(line_inst([mp[0] - d, mp[1] - d], [mp[0] + d, mp[1] + d]));
+                out.push(line_inst([mp[0] - d, mp[1] + d], [mp[0] + d, mp[1] - d]));
+            }
+            SnapKind::Grid => {
+                let d = r_mm * 0.85;
+                out.push(SegmentInstance {
+                    p0: rel(mp),
+                    p1: [0.0, 0.0],
+                    bulge: 0.0,
+                    width_px: 0.0,
+                    rgba: mc,
+                    flags: SHAPE_DOT << FLAG_SHAPE_SHIFT,
+                    extra0: 1.8,
+                    extra1: 0.0,
+                    anchor: [0.0, 0.0],
+                });
+                out.push(line_inst([mp[0] - d, mp[1]], [mp[0] + d, mp[1]]));
+                out.push(line_inst([mp[0], mp[1] - d], [mp[0], mp[1] + d]));
+            }
+        }
     }
 
     if let Some(head) = scene.live.head_mm {
@@ -954,6 +1053,22 @@ struct UploadKey {
     theme_mode: crate::colors::ThemeMode,
     colorblind: bool,
     show_grid: bool,
+    opts_bits: u16,
+}
+
+fn view_opts_bits(opts: &crate::scene::ViewOptions) -> u16 {
+    u16::from(opts.show_grid)
+        | (u16::from(opts.show_leads) << 1)
+        | (u16::from(opts.show_kerf) << 2)
+        | (u16::from(opts.show_microjoints) << 3)
+        | (u16::from(opts.show_pierce_points) << 4)
+        | (u16::from(opts.show_move_path) << 5)
+        | (u16::from(opts.show_toolpath) << 6)
+        | (u16::from(opts.show_index) << 7)
+        | (u16::from(opts.show_start) << 8)
+        | (u16::from(opts.show_direction) << 9)
+        | (u16::from(opts.show_bbox) << 10)
+        | (u16::from(opts.unclosed_red) << 11)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1102,6 +1217,7 @@ impl WgpuInstancedBackend {
             theme_mode: theme.mode,
             colorblind: theme.colorblind_palette,
             show_grid: scene.options.show_grid,
+            opts_bits: view_opts_bits(&scene.options),
         };
         if self.static_buf.is_some()
             && self.upload_key.as_ref() == Some(&ukey)

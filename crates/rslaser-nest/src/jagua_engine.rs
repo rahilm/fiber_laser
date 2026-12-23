@@ -3,16 +3,20 @@
 //! Supports:
 //! - Rectangular sheets and irregular remnant polygons with interior cutout holes.
 //! - Spacing / kerf inflation (`spacing_mm / 2`) and edge margin deflation (`margin_mm`).
-//! - Arbitrary discrete rotations & mirror variants per part.
-//! - Part-in-part nesting via nested `jagua-rs` hole sub-container `Layout`s.
-//! - Deterministic multi-start Bottom-Left-Fill + slide compaction + local-search compression.
+//! - Arbitrary discrete rotations, mirror variants, and grain lock per part.
+//! - Disjoint multi-piece solids within a single `NestPart` (all pieces checked & placed atomically).
+//! - Part-in-part nesting via nested `jagua-rs` hole sub-container `Layout`s (island-aware).
+//! - Gravity directions (`Left`, `Bottom`, `Right`, `Top`, `Auto`), per-part priority & `max_quantity`.
+//! - Deterministic multi-start fill + slide compaction + local-search compression, progress & cancel.
 
 use crate::model::{
-    NestError, NestOptions, NestPart, NestResult, NestSheet, Placement, SheetLayout,
+    NestError, NestExecutionConfig, NestGravity, NestOptions, NestPart, NestProgress, NestResult,
+    NestSheet, Placement, SheetLayout,
 };
 use crate::shapes::{
-    IoRing, IoShapes, allowed_orientations, clean_ring, contour_ring, ensure_ccw_ring,
-    offset_io_shapes, orient_xy, recognize_shapes, shapes_area, sheet_io_shapes, signed_ring_area,
+    IoRing, IoShapes, clean_ring, contour_ring, ensure_ccw_ring, ensure_cw_ring, offset_io_shapes,
+    orient_xy, point_in_ring, recognize_shapes_with_depth, shape_area, shapes_area,
+    sheet_io_shapes, signed_ring_area,
 };
 use jagua_rs::collision_detection::CDEConfig;
 use jagua_rs::collision_detection::hazards::filter::NoFilter;
@@ -27,6 +31,7 @@ use jagua_rs::io::ext_repr::{
 use jagua_rs::io::import::Importer;
 use rslaser_model::Contour;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 const TOL_FLATTEN: f64 = 0.25;
@@ -60,15 +65,25 @@ fn to_ext_spolygon(ring: &[[f64; 2]]) -> Option<ExtSPolygon> {
 #[derive(Clone)]
 struct HoleTemplate {
     ring: IoRing,
+    islands: Vec<IoRing>,
+}
+
+#[derive(Clone)]
+struct OrientedPiece {
+    item: Arc<Item>,
+    /// Offset from the variant's reference piece (`pieces[0]`) centered origin.
+    rel_x: f32,
+    rel_y: f32,
 }
 
 #[derive(Clone)]
 struct OrientedVariant {
     angle_deg: f64,
     mirrored: bool,
-    item: Arc<Item>,
-    /// Centroid of the oriented outer ring in un-shifted coords.
-    /// `jagua-rs` centers `item` by subtracting `(cx, cy)`, so a `jagua-rs`
+    pieces: Vec<OrientedPiece>,
+    union_bbox: Rect,
+    /// Centroid of piece 0's oriented outer ring in un-shifted coords.
+    /// `jagua-rs` centers `pieces[0].item` by subtracting `(cx, cy)`, so a `jagua-rs`
     /// placement at `(tx, ty)` maps to `Placement { x: tx - cx, y: ty - cy, angle_deg, mirrored }`.
     cx: f64,
     cy: f64,
@@ -77,24 +92,26 @@ struct OrientedVariant {
 
 struct PreparedPart {
     id: usize,
+    priority: i32,
     net_area: f64,
     bbox_area: f64,
     max_dim: f64,
     height: f64,
     quantity: usize,
+    max_quantity: usize,
     allow_in_hole: bool,
     variants: Vec<OrientedVariant>,
 }
 
 struct HoleContainer {
     layout: Layout,
-    placed_keys: Vec<(PItemKey, usize, usize)>, // (key, part_idx, variant_idx)
+    placed_keys: Vec<(Vec<PItemKey>, usize, usize)>,
 }
 
 #[derive(Clone)]
 struct PlacedRecord {
     in_hole: Option<usize>,
-    key: PItemKey,
+    keys: Vec<PItemKey>,
     part_idx: usize,
     variant_idx: usize,
     tx: f32,
@@ -103,21 +120,42 @@ struct PlacedRecord {
 
 fn make_importer(spacing_mm: f64) -> Result<Importer, NestError> {
     let sep = spacing_mm.max(0.0) as f32;
-    Importer::new(cde_cfg(), None, None)
+    Importer::new(cde_cfg(), Some(0.001), None)
         .with_min_item_separation(sep)
         .map_err(|e| NestError::Geometry(format!("jagua importer error: {e}")))
 }
 
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+}
+
+fn rect_union(a: Rect, b: Rect) -> Rect {
+    Rect::try_new(
+        a.x_min.min(b.x_min),
+        a.y_min.min(b.y_min),
+        a.x_max.max(b.x_max),
+        a.y_max.max(b.y_max),
+    )
+    .unwrap_or(a)
+}
+
 fn prepare_parts(
     parts: &[NestPart],
-    opts: &NestOptions,
+    config: &NestExecutionConfig,
     importer: &Importer,
 ) -> Result<Vec<PreparedPart>, NestError> {
     let mut prepared = Vec::new();
     let mut item_idx = 0usize;
 
     for np in parts {
-        if np.quantity == 0 || np.parts.is_empty() {
+        let req_qty = np.quantity;
+        let max_qty = config
+            .max_quantity
+            .get(&np.id)
+            .copied()
+            .unwrap_or(req_qty)
+            .max(req_qty);
+        if max_qty == 0 || np.parts.is_empty() {
             continue;
         }
         let all_contours: Vec<Contour> = np
@@ -125,81 +163,169 @@ fn prepare_parts(
             .iter()
             .flat_map(|p| p.contours.iter().cloned())
             .collect();
-        let recognized = recognize_shapes(&all_contours);
+        let recognized = recognize_shapes_with_depth(&all_contours, TOL_FLATTEN);
         if recognized.is_empty() {
             continue;
         }
-        // Primary outer shape: largest recognized shape (multi-piece parts keep largest outer
-        // or union bounding envelope if disjoint).
-        let main = &recognized[0];
-        let base_outer = clean_ring(&contour_ring(&main.outer, TOL_FLATTEN), 1e-4);
-        if base_outer.len() < 3 || signed_ring_area(&base_outer).abs() <= 1e-6 {
+
+        // Depth-0 shapes are disjoint exterior solids that must ALL be collision-checked.
+        // Depth >= 2 shapes are nested islands inside holes of a depth-0 solid.
+        let mut base_solids: Vec<(IoRing, Vec<IoRing>)> = Vec::new();
+        let mut nested_islands: Vec<IoRing> = Vec::new();
+        let mut total_net_area = 0.0_f64;
+
+        for (rs, depth) in &recognized {
+            let outer = clean_ring(&contour_ring(&rs.outer, TOL_FLATTEN), 1e-4);
+            if outer.len() < 3 || signed_ring_area(&outer).abs() <= 1e-6 {
+                continue;
+            }
+            total_net_area += rs.area;
+            if *depth == 0 {
+                let holes: Vec<IoRing> = rs
+                    .holes
+                    .iter()
+                    .map(|h| ensure_ccw_ring(clean_ring(&contour_ring(h, TOL_FLATTEN), 1e-4)))
+                    .filter(|r| r.len() >= 3 && signed_ring_area(r).abs() > 1e-4)
+                    .collect();
+                base_solids.push((ensure_ccw_ring(outer), holes));
+            } else {
+                nested_islands.push(ensure_ccw_ring(outer));
+            }
+        }
+        if base_solids.is_empty() {
             continue;
         }
-        let base_holes: Vec<IoRing> = main
-            .holes
+
+        let base_holes_with_islands: Vec<(IoRing, Vec<IoRing>)> = base_solids
             .iter()
-            .map(|h| ensure_ccw_ring(clean_ring(&contour_ring(h, TOL_FLATTEN), 1e-4)))
-            .filter(|r| r.len() >= 3 && signed_ring_area(r).abs() > 1e-4)
+            .flat_map(|(_, hs)| hs.iter())
+            .map(|h| {
+                let inside: Vec<IoRing> = nested_islands
+                    .iter()
+                    .filter(|isl| isl.first().is_some_and(|&pt| point_in_ring(pt, h)))
+                    .cloned()
+                    .collect();
+                (h.clone(), inside)
+            })
             .collect();
 
-        let orients = allowed_orientations(np, opts);
+        let orients = config.allowed_orientations_for(np);
         let mut variants = Vec::new();
 
         for (angle_deg, mirrored) in orients {
-            let mut o_outer: IoRing = base_outer
-                .iter()
-                .map(|&p| orient_xy(p, angle_deg, mirrored))
-                .collect();
-            if mirrored {
-                o_outer.reverse();
+            let mut pieces: Vec<OrientedPiece> = Vec::with_capacity(base_solids.len());
+            let mut ref_cx = 0.0_f64;
+            let mut ref_cy = 0.0_f64;
+            let mut union_bbox: Option<Rect> = None;
+            let mut all_ok = true;
+
+            for (s_idx, (base_outer, _)) in base_solids.iter().enumerate() {
+                let mut o_outer: IoRing = base_outer
+                    .iter()
+                    .map(|&p| orient_xy(p, angle_deg, mirrored))
+                    .collect();
+                if mirrored {
+                    o_outer.reverse();
+                }
+                let Some(ext_sp) = to_ext_spolygon(&o_outer) else {
+                    all_ok = false;
+                    break;
+                };
+                let ext_item = ExtItem {
+                    id: ((np.id as u64) << 24) | ((variants.len() as u64) << 12) | (s_idx as u64),
+                    orientation: ExtOrientation {
+                        rotation: ExtRotation::Discrete { angles: vec![0.0] },
+                        reflection_axes: Vec::new(),
+                    },
+                    shape: ExtShape::SimplePolygon(ext_sp),
+                    min_quality: None,
+                };
+                let item = match importer.import_item(&ext_item, item_idx) {
+                    Ok(it) => it,
+                    Err(_) => {
+                        all_ok = false;
+                        break;
+                    }
+                };
+                item_idx += 1;
+                let pre = item.shape_orig().pre_transform.translation();
+                let cx = -(pre.0 as f64);
+                let cy = -(pre.1 as f64);
+                if s_idx == 0 {
+                    ref_cx = cx;
+                    ref_cy = cy;
+                }
+                let rel_x = (cx - ref_cx) as f32;
+                let rel_y = (cy - ref_cy) as f32;
+                let pb = item.shape_cd().bbox();
+                let shifted_bb = Rect::try_new(
+                    pb.x_min + rel_x,
+                    pb.y_min + rel_y,
+                    pb.x_max + rel_x,
+                    pb.y_max + rel_y,
+                )
+                .unwrap_or(pb);
+                union_bbox = Some(match union_bbox {
+                    None => shifted_bb,
+                    Some(prev) => rect_union(prev, shifted_bb),
+                });
+                pieces.push(OrientedPiece { item, rel_x, rel_y });
             }
-            let Some(ext_sp) = to_ext_spolygon(&o_outer) else {
+
+            if !all_ok || pieces.is_empty() {
+                continue;
+            }
+            let Some(ub) = union_bbox else {
                 continue;
             };
-            let ext_item = ExtItem {
-                id: ((np.id as u64) << 16) | (variants.len() as u64),
-                orientation: ExtOrientation {
-                    rotation: ExtRotation::Discrete { angles: vec![0.0] },
-                    reflection_axes: Vec::new(),
-                },
-                shape: ExtShape::SimplePolygon(ext_sp),
-                min_quality: None,
-            };
-            let item = match importer.import_item(&ext_item, item_idx) {
-                Ok(it) => it,
-                Err(_) => continue,
-            };
-            item_idx += 1;
-            let pre = item.shape_orig().pre_transform.translation();
-            let cx = -(pre.0 as f64);
-            let cy = -(pre.1 as f64);
 
-            // Transform interior holes into the item's centered local coordinates
+            // Transform interior holes (and any nested islands) into piece 0's centered local coords
             let mut holes = Vec::new();
-            for h in &base_holes {
+            for (h, isls) in &base_holes_with_islands {
                 let mut oh: IoRing = h
                     .iter()
                     .map(|&p| {
                         let q = orient_xy(p, angle_deg, mirrored);
-                        [q[0] - cx, q[1] - cy]
+                        [q[0] - ref_cx, q[1] - ref_cy]
                     })
                     .collect();
                 if mirrored {
                     oh.reverse();
                 }
                 let oh = ensure_ccw_ring(clean_ring(&oh, 1e-4));
-                if oh.len() >= 3 && signed_ring_area(&oh).abs() > 1.0 {
-                    holes.push(HoleTemplate { ring: oh });
+                if oh.len() < 3 || signed_ring_area(&oh).abs() <= 1.0 {
+                    continue;
                 }
+                let mut t_isls = Vec::new();
+                for isl in isls {
+                    let mut oi: IoRing = isl
+                        .iter()
+                        .map(|&p| {
+                            let q = orient_xy(p, angle_deg, mirrored);
+                            [q[0] - ref_cx, q[1] - ref_cy]
+                        })
+                        .collect();
+                    if mirrored {
+                        oi.reverse();
+                    }
+                    let oi = ensure_ccw_ring(clean_ring(&oi, 1e-4));
+                    if oi.len() >= 3 && signed_ring_area(&oi).abs() > 1.0 {
+                        t_isls.push(oi);
+                    }
+                }
+                holes.push(HoleTemplate {
+                    ring: oh,
+                    islands: t_isls,
+                });
             }
 
             variants.push(OrientedVariant {
                 angle_deg,
                 mirrored,
-                item,
-                cx,
-                cy,
+                pieces,
+                union_bbox: ub,
+                cx: ref_cx,
+                cy: ref_cy,
                 holes,
             });
         }
@@ -207,16 +333,19 @@ fn prepare_parts(
         if variants.is_empty() {
             continue;
         }
-        let bb = variants[0].item.shape_orig().bbox();
+        let bb = variants[0].union_bbox;
         let w = (bb.x_max - bb.x_min) as f64;
         let h = (bb.y_max - bb.y_min) as f64;
+        let priority = config.priority.get(&np.id).copied().unwrap_or(0);
         prepared.push(PreparedPart {
             id: np.id,
-            net_area: main.area,
+            priority,
+            net_area: total_net_area,
             bbox_area: w * h,
             max_dim: w.max(h),
             height: h,
-            quantity: np.quantity,
+            quantity: req_qty,
+            max_quantity: max_qty,
             allow_in_hole: np.allow_in_hole,
             variants,
         });
@@ -249,7 +378,6 @@ fn build_sheet_container(
     } else {
         full
     };
-    // Choose the largest connected component if offsetting split the remnant
     let primary = adjusted
         .iter()
         .max_by(|a, b| crate::shapes::shape_area(a).total_cmp(&crate::shapes::shape_area(b)))
@@ -277,27 +405,71 @@ fn build_sheet_container(
 
 fn build_hole_container(
     hole_id: u64,
-    ring_local: &[[f64; 2]],
+    hole: &HoleTemplate,
     tx: f32,
     ty: f32,
-    importer: &Importer,
+    half_sep: f64,
+    spacing_mm: f64,
+    hole_importer: &Importer,
 ) -> Option<Container> {
-    let shifted: IoRing = ring_local
-        .iter()
-        .map(|p| [p[0] + tx as f64, p[1] + ty as f64])
-        .collect();
-    let outer = to_ext_spolygon(&shifted)?;
-    let ext = ExtContainer {
-        id: hole_id,
-        shape: ExtShape::SimplePolygon(outer),
-        zones: Vec::new(),
+    let shifted_outer: IoRing = ensure_ccw_ring(
+        hole.ring
+            .iter()
+            .map(|p| [p[0] + tx as f64, p[1] + ty as f64])
+            .collect(),
+    );
+    let mut hole_shape: Vec<IoRing> = Vec::with_capacity(1 + hole.islands.len());
+    hole_shape.push(shifted_outer);
+    for isl in &hole.islands {
+        let shifted_isl: IoRing = ensure_cw_ring(
+            isl.iter()
+                .map(|p| [p[0] + tx as f64, p[1] + ty as f64])
+                .collect(),
+        );
+        if shifted_isl.len() >= 3 && signed_ring_area(&shifted_isl).abs() > 1.0 {
+            hole_shape.push(shifted_isl);
+        }
+    }
+    // Items placed into this hole sub-container are already inflated by `+half_sep` via the main
+    // `importer`. Pre-deflate the hole boundary by `-half_sep` (and inflate any islands by
+    // `+half_sep`) using `i_overlay`, then import with the zero-separation `hole_importer` so
+    // total wall-to-part clearance is `2 * half_sep == spacing_mm` without triggering `jagua-rs`
+    // deflate self-intersections on dense circular chord chains.
+    let raw_shapes = vec![hole_shape];
+    let adjusted: IoShapes = if half_sep > 1e-6 {
+        offset_io_shapes(&raw_shapes, -half_sep, true)
+    } else {
+        raw_shapes
     };
-    importer.import_container(&ext).ok()
+    let primary = adjusted
+        .iter()
+        .max_by(|a, b| shape_area(a).total_cmp(&shape_area(b)))?;
+
+    let try_import = |min_edge: f64| -> Option<Container> {
+        let outer = to_ext_spolygon(&clean_ring(&primary[0], min_edge))?;
+        let mut inner = Vec::new();
+        for isl in &primary[1..] {
+            if let Some(sp) = to_ext_spolygon(&clean_ring(isl, min_edge)) {
+                inner.push(sp);
+            }
+        }
+        let ext = ExtContainer {
+            id: hole_id,
+            shape: if inner.is_empty() {
+                ExtShape::SimplePolygon(outer)
+            } else {
+                ExtShape::Polygon(ExtPolygon { outer, inner })
+            },
+            zones: Vec::new(),
+        };
+        hole_importer.import_container(&ext).ok()
+    };
+
+    try_import(0.25).or_else(|| try_import((spacing_mm * 1.25).max(0.5)))
 }
 
-/// Test whether `item` at `(tx, ty)` collides in `layout` (using surrogate fail-fast first).
 #[inline]
-fn collides(layout: &Layout, item: &Item, tx: f32, ty: f32) -> bool {
+fn collides_item(layout: &Layout, item: &Item, tx: f32, ty: f32) -> bool {
     let dtrans = DTransformation::new(0.0, (tx, ty));
     let trans = dtrans.compose();
     let cde = layout.cde();
@@ -309,34 +481,62 @@ fn collides(layout: &Layout, item: &Item, tx: f32, ty: f32) -> bool {
     cde.detect_poly_collision(&transformed, &NoFilter)
 }
 
-/// Slide a feasible position `(tx, ty)` toward `-x` and `-y` by binary halving down to `SLIDE_TOL`.
-fn slide_bottom_left(
+#[inline]
+fn collides_variant(layout: &Layout, var: &OrientedVariant, tx: f32, ty: f32) -> bool {
+    var.pieces
+        .iter()
+        .any(|pc| collides_item(layout, &pc.item, tx + pc.rel_x, ty + pc.rel_y))
+}
+
+fn place_variant(layout: &mut Layout, var: &OrientedVariant, tx: f32, ty: f32) -> Vec<PItemKey> {
+    var.pieces
+        .iter()
+        .map(|pc| {
+            layout.place_item(
+                &pc.item,
+                DTransformation::new(0.0, (tx + pc.rel_x, ty + pc.rel_y)),
+            )
+        })
+        .collect()
+}
+
+/// Slide a feasible position `(tx, ty)` toward the gravity corner by binary halving down to `SLIDE_TOL`.
+#[allow(clippy::too_many_arguments)]
+fn slide_toward(
     layout: &Layout,
-    item: &Item,
+    var: &OrientedVariant,
     mut tx: f32,
     mut ty: f32,
-    x_min: f32,
-    y_min: f32,
-    left_first: bool,
+    x_lo: f32,
+    x_hi: f32,
+    y_lo: f32,
+    y_hi: f32,
+    gravity: NestGravity,
 ) -> (f32, f32) {
     let cbbox = layout.cde().bbox();
     let initial_step = (cbbox.x_max - cbbox.x_min)
         .max(cbbox.y_max - cbbox.y_min)
         .max(1.0)
         * 0.25;
+    let axes = match gravity {
+        NestGravity::Left | NestGravity::Auto => [(0, -1), (-1, 0)],
+        NestGravity::Bottom => [(-1, 0), (0, -1)],
+        NestGravity::Right => [(0, -1), (1, 0)],
+        NestGravity::Top => [(-1, 0), (0, 1)],
+    };
     for _ in 0..3 {
         let mut moved = false;
-        let axes = if left_first {
-            [(0, -1), (-1, 0)]
-        } else {
-            [(-1, 0), (0, -1)]
-        };
         for (dx, dy) in axes {
             let mut step = initial_step;
             while step >= SLIDE_TOL {
                 let nx = tx + (dx as f32) * step;
                 let ny = ty + (dy as f32) * step;
-                if nx >= x_min - 1e-3 && ny >= y_min - 1e-3 && !collides(layout, item, nx, ny) {
+                if nx >= x_lo - 1e-3
+                    && nx <= x_hi + 1e-3
+                    && ny >= y_lo - 1e-3
+                    && ny <= y_hi + 1e-3
+                    && !collides_variant(layout, var, nx, ny)
+                {
                     tx = nx;
                     ty = ny;
                     moved = true;
@@ -352,22 +552,22 @@ fn slide_bottom_left(
     (tx, ty)
 }
 
-/// Score a feasible placement for bottom-left fill.
 #[inline]
-fn placement_score(item_bbox: Rect, tx: f32, ty: f32, left_gravity: bool) -> (f32, f32) {
-    if left_gravity {
-        (tx + item_bbox.x_max, ty + item_bbox.y_min)
-    } else {
-        (ty + item_bbox.y_max, tx + item_bbox.x_min)
+fn placement_score(item_bbox: Rect, tx: f32, ty: f32, gravity: NestGravity) -> (f32, f32) {
+    match gravity {
+        NestGravity::Left | NestGravity::Auto => (tx + item_bbox.x_max, ty + item_bbox.y_min),
+        NestGravity::Bottom => (ty + item_bbox.y_max, tx + item_bbox.x_min),
+        NestGravity::Right => (-(tx + item_bbox.x_min), ty + item_bbox.y_min),
+        NestGravity::Top => (-(ty + item_bbox.y_min), tx + item_bbox.x_min),
     }
 }
 
 /// Find best collision-free `(variant_idx, tx, ty)` inside `layout` using critical event
-/// coordinates (placed item edges + container bounds) combined with a deterministic grid sweep.
+/// coordinates combined with a deterministic grid sweep.
 fn find_best_in_layout(
     layout: &Layout,
     part: &PreparedPart,
-    left_gravity: bool,
+    gravity: NestGravity,
 ) -> Option<(usize, f32, f32)> {
     let cbbox = layout.cde().bbox();
     let cw = cbbox.x_max - cbbox.x_min;
@@ -376,7 +576,6 @@ fn find_best_in_layout(
         return None;
     }
 
-    // Gather critical x/y coordinates from placed item bboxes
     let mut xs_crit: Vec<f32> = vec![0.0];
     let mut ys_crit: Vec<f32> = vec![0.0];
     for pi in layout.placed_items().values() {
@@ -390,7 +589,7 @@ fn find_best_in_layout(
     let mut best: Option<((f32, f32), usize, f32, f32)> = None;
 
     for (vi, var) in part.variants.iter().enumerate() {
-        let ib = var.item.shape_cd().bbox();
+        let ib = var.union_bbox;
         let iw = ib.x_max - ib.x_min;
         let ih = ib.y_max - ib.y_min;
         let x_lo = cbbox.x_min - ib.x_min + 1e-3;
@@ -401,7 +600,6 @@ fn find_best_in_layout(
             continue;
         }
 
-        // Build compact, deterministic candidate coordinate lists
         let step_x = (iw * 0.25).clamp((cw / 48.0).max(0.5), (cw / 8.0).max(1.0));
         let step_y = (ih * 0.25).clamp((ch / 48.0).max(0.5), (ch / 8.0).max(1.0));
         let mut xs: Vec<f32> = Vec::with_capacity(64);
@@ -448,40 +646,84 @@ fn find_best_in_layout(
         ys.dedup_by(|a, b| (*a - *b).abs() < 0.05);
 
         let mut found_in_var: Option<((f32, f32), f32, f32)> = None;
-        if left_gravity {
-            'outer_x: for &x in &xs {
-                if let Some((best_sc, _, _)) = best.as_ref().map(|b| (b.0, b.2, b.3))
-                    && x + ib.x_max > best_sc.0 + 1e-2
-                {
-                    break;
-                }
-                for &y in &ys {
-                    if !collides(layout, &var.item, x, y) {
-                        let (sx, sy) = slide_bottom_left(layout, &var.item, x, y, x_lo, y_lo, true);
-                        let sc = placement_score(ib, sx, sy, true);
-                        if found_in_var.is_none_or(|f| sc < f.0) {
-                            found_in_var = Some((sc, sx, sy));
+        match gravity {
+            NestGravity::Left | NestGravity::Auto => {
+                'outer_x: for &x in &xs {
+                    if let Some((best_sc, _, _, _)) = best
+                        && x + ib.x_max > best_sc.0 + 1e-2
+                    {
+                        break;
+                    }
+                    for &y in &ys {
+                        if !collides_variant(layout, var, x, y) {
+                            let (sx, sy) =
+                                slide_toward(layout, var, x, y, x_lo, x_hi, y_lo, y_hi, gravity);
+                            let sc = placement_score(ib, sx, sy, gravity);
+                            if found_in_var.is_none_or(|f| sc < f.0) {
+                                found_in_var = Some((sc, sx, sy));
+                            }
+                            break 'outer_x;
                         }
-                        break 'outer_x;
                     }
                 }
             }
-        } else {
-            'outer_y: for &y in &ys {
-                if let Some((best_sc, _, _)) = best.as_ref().map(|b| (b.0, b.2, b.3))
-                    && y + ib.y_max > best_sc.0 + 1e-2
-                {
-                    break;
-                }
-                for &x in &xs {
-                    if !collides(layout, &var.item, x, y) {
-                        let (sx, sy) =
-                            slide_bottom_left(layout, &var.item, x, y, x_lo, y_lo, false);
-                        let sc = placement_score(ib, sx, sy, false);
-                        if found_in_var.is_none_or(|f| sc < f.0) {
-                            found_in_var = Some((sc, sx, sy));
+            NestGravity::Bottom => {
+                'outer_y: for &y in &ys {
+                    if let Some((best_sc, _, _, _)) = best
+                        && y + ib.y_max > best_sc.0 + 1e-2
+                    {
+                        break;
+                    }
+                    for &x in &xs {
+                        if !collides_variant(layout, var, x, y) {
+                            let (sx, sy) =
+                                slide_toward(layout, var, x, y, x_lo, x_hi, y_lo, y_hi, gravity);
+                            let sc = placement_score(ib, sx, sy, gravity);
+                            if found_in_var.is_none_or(|f| sc < f.0) {
+                                found_in_var = Some((sc, sx, sy));
+                            }
+                            break 'outer_y;
                         }
-                        break 'outer_y;
+                    }
+                }
+            }
+            NestGravity::Right => {
+                'outer_xr: for &x in xs.iter().rev() {
+                    if let Some((best_sc, _, _, _)) = best
+                        && -(x + ib.x_min) > best_sc.0 + 1e-2
+                    {
+                        break;
+                    }
+                    for &y in &ys {
+                        if !collides_variant(layout, var, x, y) {
+                            let (sx, sy) =
+                                slide_toward(layout, var, x, y, x_lo, x_hi, y_lo, y_hi, gravity);
+                            let sc = placement_score(ib, sx, sy, gravity);
+                            if found_in_var.is_none_or(|f| sc < f.0) {
+                                found_in_var = Some((sc, sx, sy));
+                            }
+                            break 'outer_xr;
+                        }
+                    }
+                }
+            }
+            NestGravity::Top => {
+                'outer_yt: for &y in ys.iter().rev() {
+                    if let Some((best_sc, _, _, _)) = best
+                        && -(y + ib.y_min) > best_sc.0 + 1e-2
+                    {
+                        break;
+                    }
+                    for &x in &xs {
+                        if !collides_variant(layout, var, x, y) {
+                            let (sx, sy) =
+                                slide_toward(layout, var, x, y, x_lo, x_hi, y_lo, y_hi, gravity);
+                            let sc = placement_score(ib, sx, sy, gravity);
+                            if found_in_var.is_none_or(|f| sc < f.0) {
+                                found_in_var = Some((sc, sx, sy));
+                            }
+                            break 'outer_yt;
+                        }
                     }
                 }
             }
@@ -499,146 +741,172 @@ fn find_best_in_layout(
 
 struct SheetSolve {
     layout: SheetLayout,
-    placed_indices: Vec<usize>, // counts placed per part_idx
+    req_placed: Vec<usize>,
+    total_placed: Vec<usize>,
     used_extent: f64,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn solve_sheet_pass(
     container: Container,
     sheet_id: usize,
     sheet_net_area: f64,
     parts: &[PreparedPart],
     order: &[usize],
-    remaining: &[usize],
+    req_remaining: &[usize],
+    max_remaining: &[usize],
     opts: &NestOptions,
-    importer: &Importer,
-    left_gravity: bool,
+    hole_importer: &Importer,
+    gravity: NestGravity,
     deadline: Instant,
+    cancel: Option<&AtomicBool>,
 ) -> Result<SheetSolve, NestError> {
+    let cbbox_sheet = container.outer_cd().bbox();
     let mut main_layout = Layout::new(container);
     let mut hole_containers: Vec<HoleContainer> = Vec::new();
     let mut records: Vec<PlacedRecord> = Vec::new();
-    let mut placed_counts = vec![0usize; parts.len()];
+    let mut req_counts = vec![0usize; parts.len()];
+    let mut total_counts = vec![0usize; parts.len()];
     let mut next_hole_id = 1_000_000u64 + (sheet_id as u64) * 10_000;
     let mut main_dead = vec![false; parts.len()];
 
-    for &pidx in order {
-        let part = &parts[pidx];
-        let mut need = remaining[pidx];
-        while need > 0 {
-            if !records.is_empty() && Instant::now() >= deadline {
-                break;
-            }
-            let mut placed_here = false;
+    // Pass 1: required quantities; Pass 2: optional filler up to max_quantity on this sheet.
+    for is_filler in [false, true] {
+        for &pidx in order {
+            let part = &parts[pidx];
+            let mut need = if is_filler {
+                max_remaining[pidx].saturating_sub(total_counts[pidx])
+            } else {
+                req_remaining[pidx]
+            };
+            while need > 0 {
+                if is_cancelled(cancel) || (!records.is_empty() && Instant::now() >= deadline) {
+                    break;
+                }
+                let mut placed_here = false;
 
-            // 1. Part-in-part: try placing inside any already-placed part's hole sub-container
-            if opts.allow_part_in_part && part.allow_in_hole {
-                for (hidx, hc) in hole_containers.iter_mut().enumerate() {
-                    if let Some((vi, tx, ty)) = find_best_in_layout(&hc.layout, part, left_gravity)
-                    {
+                // 1. Part-in-part: try placing inside any already-placed part's hole sub-container
+                if opts.allow_part_in_part && part.allow_in_hole {
+                    for (hidx, hc) in hole_containers.iter_mut().enumerate() {
+                        if let Some((vi, tx, ty)) = find_best_in_layout(&hc.layout, part, gravity) {
+                            let var = &part.variants[vi];
+                            let keys = place_variant(&mut hc.layout, var, tx, ty);
+                            hc.placed_keys.push((keys.clone(), pidx, vi));
+                            records.push(PlacedRecord {
+                                in_hole: Some(hidx),
+                                keys,
+                                part_idx: pidx,
+                                variant_idx: vi,
+                                tx,
+                                ty,
+                            });
+                            if !is_filler {
+                                req_counts[pidx] += 1;
+                            }
+                            total_counts[pidx] += 1;
+                            need -= 1;
+                            placed_here = true;
+                            break;
+                        }
+                    }
+                }
+
+                // 2. Otherwise place on the main sheet Layout
+                if !placed_here && !main_dead[pidx] {
+                    if let Some((vi, tx, ty)) = find_best_in_layout(&main_layout, part, gravity) {
                         let var = &part.variants[vi];
-                        let key = hc
-                            .layout
-                            .place_item(&var.item, DTransformation::new(0.0, (tx, ty)));
-                        hc.placed_keys.push((key, pidx, vi));
+                        let keys = place_variant(&mut main_layout, var, tx, ty);
                         records.push(PlacedRecord {
-                            in_hole: Some(hidx),
-                            key,
+                            in_hole: None,
+                            keys,
                             part_idx: pidx,
                             variant_idx: vi,
                             tx,
                             ty,
                         });
-                        placed_counts[pidx] += 1;
-                        need -= 1;
-                        placed_here = true;
-                        break;
-                    }
-                }
-            }
-
-            // 2. Otherwise place on the main sheet Layout
-            if !placed_here && !main_dead[pidx] {
-                if let Some((vi, tx, ty)) = find_best_in_layout(&main_layout, part, left_gravity) {
-                    let var = &part.variants[vi];
-                    let key =
-                        main_layout.place_item(&var.item, DTransformation::new(0.0, (tx, ty)));
-                    records.push(PlacedRecord {
-                        in_hole: None,
-                        key,
-                        part_idx: pidx,
-                        variant_idx: vi,
-                        tx,
-                        ty,
-                    });
-                    // Register interior holes of this placed part as hole sub-containers
-                    if opts.allow_part_in_part {
-                        for h in &var.holes {
-                            if let Some(hc_cont) =
-                                build_hole_container(next_hole_id, &h.ring, tx, ty, importer)
-                            {
-                                next_hole_id += 1;
-                                hole_containers.push(HoleContainer {
-                                    layout: Layout::new(hc_cont),
-                                    placed_keys: Vec::new(),
-                                });
+                        if opts.allow_part_in_part {
+                            let spacing_mm = opts.spacing_mm.max(0.0);
+                            let half_sep = spacing_mm * 0.5;
+                            for h in &var.holes {
+                                if let Some(hc_cont) = build_hole_container(
+                                    next_hole_id,
+                                    h,
+                                    tx,
+                                    ty,
+                                    half_sep,
+                                    spacing_mm,
+                                    hole_importer,
+                                ) {
+                                    next_hole_id += 1;
+                                    hole_containers.push(HoleContainer {
+                                        layout: Layout::new(hc_cont),
+                                        placed_keys: Vec::new(),
+                                    });
+                                }
                             }
                         }
+                        if !is_filler {
+                            req_counts[pidx] += 1;
+                        }
+                        total_counts[pidx] += 1;
+                        need -= 1;
+                        placed_here = true;
+                    } else {
+                        main_dead[pidx] = true;
                     }
-                    placed_counts[pidx] += 1;
-                    need -= 1;
-                    placed_here = true;
-                } else {
-                    main_dead[pidx] = true;
                 }
-            }
 
-            if !placed_here {
-                break;
+                if !placed_here {
+                    break;
+                }
             }
         }
     }
 
     // Local-search strip compression: slide placed main-sheet items that have no hole occupants
-    if Instant::now() < deadline && !records.is_empty() {
+    if !is_cancelled(cancel) && Instant::now() < deadline && !records.is_empty() {
         let cbbox = main_layout.cde().bbox();
         for rec in &mut records {
-            if rec.in_hole.is_some() {
+            if is_cancelled(cancel) || rec.in_hole.is_some() {
                 continue;
             }
             let part = &parts[rec.part_idx];
             if !part.variants[rec.variant_idx].holes.is_empty() {
-                // Keep hole parent fixed so hole sub-containers remain strictly aligned.
                 continue;
             }
             let var = &part.variants[rec.variant_idx];
-            let ib = var.item.shape_cd().bbox();
+            let ib = var.union_bbox;
             let x_lo = cbbox.x_min - ib.x_min + 1e-3;
+            let x_hi = cbbox.x_max - ib.x_max - 1e-3;
             let y_lo = cbbox.y_min - ib.y_min + 1e-3;
-            main_layout.remove_item(rec.key);
-            let (nx, ny) = slide_bottom_left(
+            let y_hi = cbbox.y_max - ib.y_max - 1e-3;
+            for k in rec.keys.drain(..) {
+                main_layout.remove_item(k);
+            }
+            let (nx, ny) = slide_toward(
                 &main_layout,
-                &var.item,
+                var,
                 rec.tx,
                 rec.ty,
                 x_lo,
+                x_hi,
                 y_lo,
-                left_gravity,
+                y_hi,
+                gravity,
             );
-            let old_sc = placement_score(ib, rec.tx, rec.ty, left_gravity);
-            let new_sc = placement_score(ib, nx, ny, left_gravity);
+            let old_sc = placement_score(ib, rec.tx, rec.ty, gravity);
+            let new_sc = placement_score(ib, nx, ny, gravity);
             let (fx, fy) = if new_sc < old_sc {
                 (nx, ny)
             } else {
                 (rec.tx, rec.ty)
             };
-            rec.key = main_layout.place_item(&var.item, DTransformation::new(0.0, (fx, fy)));
+            rec.keys = place_variant(&mut main_layout, var, fx, fy);
             rec.tx = fx;
             rec.ty = fy;
         }
     }
 
-    // Strict collision-free invariant verification via jagua-rs CDE
     if !main_layout.is_collision_free() {
         return Err(NestError::Solver(format!(
             "jagua-rs detected collision on sheet {sheet_id}"
@@ -654,7 +922,7 @@ fn solve_sheet_pass(
 
     let mut placements = Vec::with_capacity(records.len());
     let mut net_area_sum = 0.0;
-    let mut max_extent = 0.0f64;
+    let mut max_extent = 0.0_f64;
     for rec in &records {
         let part = &parts[rec.part_idx];
         let var = &part.variants[rec.variant_idx];
@@ -668,11 +936,12 @@ fn solve_sheet_pass(
             mirrored: var.mirrored,
         });
         net_area_sum += part.net_area;
-        let ib = var.item.shape_cd().bbox();
-        let ext = if left_gravity {
-            (rec.tx + ib.x_max) as f64
-        } else {
-            (rec.ty + ib.y_max) as f64
+        let ib = var.union_bbox;
+        let ext = match gravity {
+            NestGravity::Left | NestGravity::Auto => (rec.tx + ib.x_max - cbbox_sheet.x_min) as f64,
+            NestGravity::Bottom => (rec.ty + ib.y_max - cbbox_sheet.y_min) as f64,
+            NestGravity::Right => (cbbox_sheet.x_max - (rec.tx + ib.x_min)) as f64,
+            NestGravity::Top => (cbbox_sheet.y_max - (rec.ty + ib.y_min)) as f64,
         };
         if ext > max_extent {
             max_extent = ext;
@@ -690,76 +959,126 @@ fn solve_sheet_pass(
             placements,
             utilization,
         },
-        placed_indices: placed_counts,
+        req_placed: req_counts,
+        total_placed: total_counts,
         used_extent: max_extent,
     })
 }
 
-/// Nest `parts` onto `sheets` directly using `jagua-rs 2.0` collision detection, supporting
-/// rectangular & irregular remnant sheets with interior cutout holes and part-in-part packing.
-pub fn nest_jagua(
+/// Extended `jagua-rs 2.0` nesting driver supporting gravity, grain lock, common-line kerf,
+/// priority, `max_quantity`, disjoint multi-piece parts, cancellation, and progress callbacks.
+pub fn nest_jagua_with_config(
     parts: &[NestPart],
     sheets: &[NestSheet],
-    opts: &NestOptions,
-) -> Result<NestResult, NestError> {
+    config: &NestExecutionConfig,
+    cancel: Option<&AtomicBool>,
+    mut progress_cb: Option<&mut (dyn FnMut(NestProgress) + '_)>,
+) -> Result<(NestResult, bool, NestGravity, Vec<String>), NestError> {
+    let start = Instant::now();
+    let opts = config.effective_options();
     let time_limit = opts.time_limit_s.max(0.05);
-
     let importer = make_importer(opts.spacing_mm)?;
-    let prepared = prepare_parts(parts, opts, &importer)?;
+    let hole_importer = Importer::new(cde_cfg(), None, None);
+    let prepared = prepare_parts(parts, config, &importer)?;
     let deadline = Instant::now() + std::time::Duration::from_secs_f64(time_limit);
 
     let mut result = NestResult::default();
+    let mut notes = Vec::new();
+    let resolved_gravity = if config.gravity == NestGravity::Auto {
+        NestGravity::Left
+    } else {
+        config.gravity
+    };
+
     if prepared.is_empty() || sheets.is_empty() {
-        return Ok(result);
+        return Ok((result, false, resolved_gravity, notes));
     }
 
-    // Build deterministic multi-start orderings
+    // Build deterministic multi-start orderings (priority DESC, then geometry metric DESC, id ASC)
     let mut order_area: Vec<usize> = (0..prepared.len()).collect();
     order_area.sort_by(|&a, &b| {
         prepared[b]
-            .net_area
-            .total_cmp(&prepared[a].net_area)
+            .priority
+            .cmp(&prepared[a].priority)
+            .then_with(|| prepared[b].net_area.total_cmp(&prepared[a].net_area))
             .then_with(|| prepared[a].id.cmp(&prepared[b].id))
     });
     let mut order_bbox: Vec<usize> = (0..prepared.len()).collect();
     order_bbox.sort_by(|&a, &b| {
         prepared[b]
-            .bbox_area
-            .total_cmp(&prepared[a].bbox_area)
+            .priority
+            .cmp(&prepared[a].priority)
+            .then_with(|| prepared[b].bbox_area.total_cmp(&prepared[a].bbox_area))
             .then_with(|| prepared[b].max_dim.total_cmp(&prepared[a].max_dim))
             .then_with(|| prepared[a].id.cmp(&prepared[b].id))
     });
     let mut order_height: Vec<usize> = (0..prepared.len()).collect();
     order_height.sort_by(|&a, &b| {
         prepared[b]
-            .height
-            .total_cmp(&prepared[a].height)
+            .priority
+            .cmp(&prepared[a].priority)
+            .then_with(|| prepared[b].height.total_cmp(&prepared[a].height))
             .then_with(|| prepared[b].net_area.total_cmp(&prepared[a].net_area))
             .then_with(|| prepared[a].id.cmp(&prepared[b].id))
     });
 
-    let strategies: [(&[usize], bool); 3] = [
-        (&order_area, true),
-        (&order_bbox, false),
-        (&order_height, true),
-    ];
+    let strategies: Vec<(&[usize], NestGravity)> = match config.gravity {
+        NestGravity::Auto => vec![
+            (&order_area, NestGravity::Left),
+            (&order_area, NestGravity::Bottom),
+            (&order_bbox, NestGravity::Bottom),
+            (&order_height, NestGravity::Left),
+        ],
+        g => vec![(&order_area, g), (&order_bbox, g), (&order_height, g)],
+    };
 
-    let mut remaining: Vec<usize> = prepared.iter().map(|p| p.quantity).collect();
+    let mut req_remaining: Vec<usize> = prepared.iter().map(|p| p.quantity).collect();
+    let mut max_remaining: Vec<usize> = prepared.iter().map(|p| p.max_quantity).collect();
+    let target_count: usize = req_remaining.iter().sum();
+    let sheets_total: usize = sheets.iter().map(|s| s.quantity).sum();
     for p in &prepared {
         result.placed.insert(p.id, 0);
     }
 
-    for sheet in sheets {
-        if sheet.quantity == 0 || remaining.iter().all(|&q| q == 0) {
+    let mut cancelled = false;
+    let mut placed_total_all = 0usize;
+    let mut sheet_cursor = 0usize;
+
+    if let Some(cb) = progress_cb.as_deref_mut() {
+        cb(NestProgress {
+            phase: "preparing".to_string(),
+            sheet_index: 0,
+            sheets_total,
+            placed_count: 0,
+            target_count,
+            fraction: 0.0,
+            elapsed_s: start.elapsed().as_secs_f64(),
+        });
+    }
+
+    'sheets: for sheet in sheets {
+        if sheet.quantity == 0 || req_remaining.iter().all(|&q| q == 0) {
             continue;
         }
-        let (base_container, sheet_net_area) = build_sheet_container(sheet, opts, &importer)?;
+        if is_cancelled(cancel) {
+            cancelled = true;
+            break;
+        }
+        let (base_container, sheet_net_area) = build_sheet_container(sheet, &opts, &importer)?;
         for copy in 0..sheet.quantity {
-            if remaining.iter().all(|&q| q == 0) || (copy > 0 && Instant::now() >= deadline) {
+            if is_cancelled(cancel) {
+                cancelled = true;
+                break 'sheets;
+            }
+            if req_remaining.iter().all(|&q| q == 0) || (copy > 0 && Instant::now() >= deadline) {
                 break;
             }
-            let mut best: Option<SheetSolve> = None;
-            for (s_idx, &(ord, left_grav)) in strategies.iter().enumerate() {
+            let mut best: Option<(SheetSolve, NestGravity)> = None;
+            for (s_idx, &(ord, grav)) in strategies.iter().enumerate() {
+                if is_cancelled(cancel) {
+                    cancelled = true;
+                    break 'sheets;
+                }
                 if s_idx > 0 && Instant::now() >= deadline {
                     break;
                 }
@@ -769,39 +1088,84 @@ pub fn nest_jagua(
                     sheet_net_area,
                     &prepared,
                     ord,
-                    &remaining,
-                    opts,
-                    &importer,
-                    left_grav,
+                    &req_remaining,
+                    &max_remaining,
+                    &opts,
+                    &hole_importer,
+                    grav,
                     deadline,
+                    cancel,
                 )?;
                 let better = match &best {
                     None => true,
-                    Some(prev) => {
-                        let c_new: usize = solve.placed_indices.iter().sum();
-                        let c_old: usize = prev.placed_indices.iter().sum();
-                        c_new > c_old
-                            || (c_new == c_old && solve.used_extent < prev.used_extent - 1e-3)
+                    Some((prev, _)) => {
+                        let r_new: usize = solve.req_placed.iter().sum();
+                        let r_old: usize = prev.req_placed.iter().sum();
+                        let t_new: usize = solve.total_placed.iter().sum();
+                        let t_old: usize = prev.total_placed.iter().sum();
+                        r_new > r_old
+                            || (r_new == r_old && t_new > t_old)
+                            || (r_new == r_old
+                                && t_new == t_old
+                                && solve.used_extent < prev.used_extent - 1e-3)
                     }
                 };
                 if better {
-                    best = Some(solve);
+                    best = Some((solve, grav));
                 }
             }
-            let Some(chosen) = best else {
+            let Some((chosen, _used_grav)) = best else {
                 break;
             };
-            let placed_total: usize = chosen.placed_indices.iter().sum();
-            if placed_total == 0 {
-                break; // Nothing fits on an empty copy of this sheet
+            let placed_sheet: usize = chosen.total_placed.iter().sum();
+            if placed_sheet == 0 {
+                break;
             }
-            for (i, &cnt) in chosen.placed_indices.iter().enumerate() {
-                remaining[i] -= cnt;
-                *result.placed.entry(prepared[i].id).or_insert(0) += cnt;
+            for i in 0..prepared.len() {
+                req_remaining[i] = req_remaining[i].saturating_sub(chosen.req_placed[i]);
+                max_remaining[i] = max_remaining[i].saturating_sub(chosen.total_placed[i]);
+                *result.placed.entry(prepared[i].id).or_insert(0) += chosen.total_placed[i];
+                placed_total_all += chosen.total_placed[i];
             }
             result.layouts.push(chosen.layout);
+            sheet_cursor += 1;
+
+            if let Some(cb) = progress_cb.as_deref_mut() {
+                let frac = if target_count > 0 {
+                    (placed_total_all.min(target_count) as f64) / (target_count as f64)
+                } else {
+                    1.0
+                };
+                cb(NestProgress {
+                    phase: "nesting".to_string(),
+                    sheet_index: sheet_cursor,
+                    sheets_total,
+                    placed_count: placed_total_all,
+                    target_count,
+                    fraction: frac,
+                    elapsed_s: start.elapsed().as_secs_f64(),
+                });
+            }
         }
     }
 
-    Ok(result)
+    if cancelled {
+        notes.push("cancelled".to_string());
+    }
+    Ok((result, cancelled, resolved_gravity, notes))
+}
+
+/// Nest `parts` onto `sheets` directly using `jagua-rs 2.0` collision detection, supporting
+/// rectangular & irregular remnant sheets with interior cutout holes and part-in-part packing.
+pub fn nest_jagua(
+    parts: &[NestPart],
+    sheets: &[NestSheet],
+    opts: &NestOptions,
+) -> Result<NestResult, NestError> {
+    let cfg = NestExecutionConfig {
+        options: *opts,
+        ..NestExecutionConfig::default()
+    };
+    let (res, _, _, _) = nest_jagua_with_config(parts, sheets, &cfg, None, None)?;
+    Ok(res)
 }

@@ -94,6 +94,56 @@ impl Procedure {
         self.steps.get(self.current_index)
     }
 
+    pub fn is_finished(&self) -> bool {
+        self.state.is_final()
+    }
+
+    pub fn progress_fraction(&self) -> f64 {
+        if self.steps.is_empty() || self.state == ProcedureState::Done {
+            return 1.0;
+        }
+        if self.state == ProcedureState::Idle {
+            return 0.0;
+        }
+        (self.current_index as f64 / self.steps.len() as f64).clamp(0.0, 1.0)
+    }
+
+    pub fn reset(&mut self) {
+        self.current_index = 0;
+        self.state = ProcedureState::Idle;
+        self.error = None;
+    }
+
+    pub fn back(&mut self) -> bool {
+        if self.state == ProcedureState::Running && self.current_index > 0 {
+            self.current_index -= 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn execute_current_step(
+        &mut self,
+        rig: &mut SimDryRunRig,
+    ) -> Result<ProcedureState, ProcedureError> {
+        if self.state.is_final() {
+            return Err(ProcedureError::AlreadyFinished(self.state));
+        }
+        if rig.estop_active {
+            let reason = "emergency stop active during procedure step";
+            self.fail(reason, rig);
+            return Err(ProcedureError::StepFailed(reason.to_string()));
+        }
+        if self.state == ProcedureState::Idle {
+            self.start()?;
+        }
+        if let Some(step) = self.current_step() {
+            rig.executed_steps.push(format!("{}:{}", self.id, step.id));
+        }
+        self.advance()
+    }
+
     pub fn start(&mut self) -> Result<(), ProcedureError> {
         if self.state.is_final() {
             return Err(ProcedureError::AlreadyFinished(self.state));
@@ -344,4 +394,48 @@ pub fn laser_test_procedure() -> Procedure {
             ),
         ],
     )
+}
+
+pub fn settings_import_procedure() -> Procedure {
+    Procedure::new(
+        "settings_import",
+        "Settings XML Import",
+        vec![
+            step(
+                "select_file",
+                "Select XML Backup",
+                "Choose HardPara.xml, ManuPara.xml, or LayerPara.xml backup to import.",
+                StepKind::Action,
+                false,
+                false,
+            ),
+            step(
+                "review_diff",
+                "Review Safety Differences",
+                "Inspect changed parameters and safety-critical values before applying.",
+                StepKind::Measure,
+                false,
+                false,
+            ),
+            step(
+                "apply",
+                "Apply Imported Parameters",
+                "Write approved values to the active machine profile configuration.",
+                StepKind::Confirm,
+                false,
+                false,
+            ),
+        ],
+    )
+}
+
+pub fn all_procedures() -> Vec<Procedure> {
+    vec![
+        commissioning_procedure(),
+        edge_seek_procedure(),
+        follower_cal_procedure(),
+        focus_home_procedure(),
+        laser_test_procedure(),
+        settings_import_procedure(),
+    ]
 }

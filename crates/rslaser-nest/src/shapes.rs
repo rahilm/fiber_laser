@@ -2,6 +2,7 @@
 //! orientation expansion, and rigid placement transforms.
 
 use crate::model::{NestOptions, NestPart, NestSheet, Placement};
+use geo::{Coord, LineString, Polygon, TriangulateEarcut};
 use i_overlay::core::fill_rule::FillRule;
 use i_overlay::core::overlay_rule::OverlayRule;
 use i_overlay::float::overlay::FloatOverlay;
@@ -24,6 +25,24 @@ pub struct RecognizedShape {
     pub outer: Contour,
     pub holes: Vec<Contour>,
     pub area: f64,
+}
+
+/// Flattened closed solid region (outer CCW ring + CW hole rings) annotated with even-odd
+/// nesting depth (`0` outer, `2` island inside a hole, `4` nested deeper, ...).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExtractedShapeRing {
+    pub outer: IoRing,
+    pub holes: Vec<IoRing>,
+    pub depth: usize,
+    pub area: f64,
+}
+
+/// Flattened part/contour extraction separating hierarchical closed solids (sorted by
+/// ascending depth so part-in-part islands render on top of holes) from open/etch polylines.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ExtractedPartGeometry {
+    pub solids: Vec<ExtractedShapeRing>,
+    pub open_polylines: Vec<IoRing>,
 }
 
 #[derive(Clone, Debug)]
@@ -350,16 +369,23 @@ pub fn point_in_io_shapes(p: [f64; 2], shapes: &IoShapes) -> bool {
 }
 
 /// Recognize outer-part / interior-hole hierarchy from flat contours using even-odd containment
-/// depth (`depth 0` outer, `depth 1` hole, `depth 2` island inside a hole, ...).
-/// Uses an `rstar::RTree` for fast bounding-box candidate lookup.
-pub fn recognize_shapes(contours: &[Contour]) -> Vec<RecognizedShape> {
-    let tol = 0.05;
+/// depth (`depth 0` outer, `depth 1` hole, `depth 2` island inside a hole, ...), returning
+/// `(shape, depth)` pairs. Uses an `rstar::RTree` for fast bounding-box candidate lookup.
+pub fn recognize_shapes_with_depth(
+    contours: &[Contour],
+    tol: f64,
+) -> Vec<(RecognizedShape, usize)> {
+    let eff_tol = if tol.is_finite() && tol > 0.0 {
+        tol.max(1e-4)
+    } else {
+        0.05
+    };
     let mut entries: Vec<RingEntry> = Vec::new();
     for (idx, c) in contours.iter().enumerate() {
         if !c.closed || c.segments.is_empty() {
             continue;
         }
-        let ring2 = contour_ring(c, tol);
+        let ring2 = contour_ring(c, eff_tol);
         if ring2.len() < 3 {
             continue;
         }
@@ -446,28 +472,31 @@ pub fn recognize_shapes(contours: &[Contour]) -> Vec<RecognizedShape> {
 
     // Build RecognizedShape for every even-depth entry and attach direct odd-depth children as holes.
     let mut entry_to_shape: Vec<Option<usize>> = vec![None; entries.len()];
-    let mut shapes: Vec<RecognizedShape> = Vec::new();
+    let mut shapes: Vec<(RecognizedShape, usize)> = Vec::new();
     let mut hole_areas: Vec<Vec<f64>> = Vec::new();
 
     for i in 0..entries.len() {
         if (depth[i] & 1) == 0 {
             let sidx = shapes.len();
             entry_to_shape[i] = Some(sidx);
-            shapes.push(RecognizedShape {
-                outer: entries[i].contour.clone(),
-                holes: Vec::new(),
-                area: entries[i].abs_area,
-            });
+            shapes.push((
+                RecognizedShape {
+                    outer: entries[i].contour.clone(),
+                    holes: Vec::new(),
+                    area: entries[i].abs_area,
+                },
+                depth[i],
+            ));
             hole_areas.push(Vec::new());
         } else if let Some(pj) = parent[i]
             && let Some(sidx) = entry_to_shape[pj]
         {
-            shapes[sidx].holes.push(entries[i].contour.clone());
+            shapes[sidx].0.holes.push(entries[i].contour.clone());
             hole_areas[sidx].push(entries[i].abs_area);
         }
     }
 
-    for (sidx, shape) in shapes.iter_mut().enumerate() {
+    for (sidx, (shape, _)) in shapes.iter_mut().enumerate() {
         if !hole_areas[sidx].is_empty() {
             let outer_a = shape.area;
             let ha = py312_fsum(hole_areas[sidx].iter().copied());
@@ -476,6 +505,160 @@ pub fn recognize_shapes(contours: &[Contour]) -> Vec<RecognizedShape> {
     }
 
     shapes
+}
+
+/// Recognize outer-part / interior-hole hierarchy from flat contours using even-odd containment
+/// depth (`depth 0` outer, `depth 1` hole, `depth 2` island inside a hole, ...).
+/// Uses an `rstar::RTree` for fast bounding-box candidate lookup.
+pub fn recognize_shapes(contours: &[Contour]) -> Vec<RecognizedShape> {
+    recognize_shapes_with_depth(contours, 0.05)
+        .into_iter()
+        .map(|(s, _)| s)
+        .collect()
+}
+
+/// Flatten contours with chord tolerance `tol` (defaults to `0.1 mm` if non-positive),
+/// classifying closed outer->hole->island solids with nesting depth AND preserving open/etch
+/// contours (`!closed` or `< 3` vertices) separately as polylines.
+pub fn extract_contour_geometry(contours: &[Contour], tol: f64) -> ExtractedPartGeometry {
+    let eff_tol = if tol.is_finite() && tol > 0.0 {
+        tol.max(1e-4)
+    } else {
+        0.1
+    };
+    let mut open_polylines = Vec::new();
+    let mut closed_candidates = Vec::new();
+    for c in contours {
+        if c.segments.is_empty() {
+            continue;
+        }
+        if !c.closed {
+            let pts: IoRing = flatten_points(c, eff_tol)
+                .into_iter()
+                .map(|p| [p.x, p.y])
+                .collect();
+            if pts.len() >= 2 {
+                open_polylines.push(pts);
+            }
+            continue;
+        }
+        let ring = contour_ring(c, eff_tol);
+        if ring.len() < 3 || signed_ring_area(&ring).abs() <= 1e-9 {
+            let pts: IoRing = flatten_points(c, eff_tol)
+                .into_iter()
+                .map(|p| [p.x, p.y])
+                .collect();
+            if pts.len() >= 2 {
+                open_polylines.push(pts);
+            }
+            continue;
+        }
+        closed_candidates.push(c.clone());
+    }
+
+    let mut solids: Vec<ExtractedShapeRing> =
+        recognize_shapes_with_depth(&closed_candidates, eff_tol)
+            .into_iter()
+            .filter_map(|(rs, depth)| {
+                let outer = ensure_ccw_ring(clean_ring(&contour_ring(&rs.outer, eff_tol), 1e-4));
+                if outer.len() < 3 || signed_ring_area(&outer).abs() <= 1e-9 {
+                    return None;
+                }
+                let holes: Vec<IoRing> = rs
+                    .holes
+                    .iter()
+                    .map(|h| ensure_cw_ring(clean_ring(&contour_ring(h, eff_tol), 1e-4)))
+                    .filter(|r| r.len() >= 3 && signed_ring_area(r).abs() > 1e-9)
+                    .collect();
+                Some(ExtractedShapeRing {
+                    outer,
+                    holes,
+                    depth,
+                    area: rs.area,
+                })
+            })
+            .collect();
+
+    // Sort ascending by nesting depth so islands inside holes render cleanly on top of holes.
+    solids.sort_by(|a, b| {
+        a.depth
+            .cmp(&b.depth)
+            .then_with(|| b.area.total_cmp(&a.area))
+    });
+    ExtractedPartGeometry {
+        solids,
+        open_polylines,
+    }
+}
+
+/// Flatten all contours across `parts` with chord tolerance `tol` (e.g. `0.1 mm`), returning
+/// depth-sorted closed outer/hole solids and preserved open/etch polylines.
+pub fn extract_part_geometry(parts: &[Part], tol: f64) -> ExtractedPartGeometry {
+    let all_contours: Vec<Contour> = parts
+        .iter()
+        .flat_map(|p| p.contours.iter().cloned())
+        .collect();
+    extract_contour_geometry(&all_contours, tol)
+}
+
+fn ring_to_closed_linestring(ring: &[[f64; 2]]) -> LineString<f64> {
+    let mut coords: Vec<Coord<f64>> = Vec::with_capacity(ring.len() + 1);
+    for &p in ring {
+        coords.push(Coord { x: p[0], y: p[1] });
+    }
+    if let Some(&first) = ring.first() {
+        coords.push(Coord {
+            x: first[0],
+            y: first[1],
+        });
+    }
+    LineString::from(coords)
+}
+
+/// Pure-Rust concave-safe triangulation of an arbitrary simple polygon outer ring with zero or
+/// more interior hole rings, backed by `geo::TriangulateEarcut` (`earcut`).
+///
+/// Returns `(vertices, triangle_indices)` where each triangle has CCW winding and positive area.
+pub fn triangulate_ring_with_holes(
+    outer: &[[f64; 2]],
+    holes: &[Vec<[f64; 2]>],
+) -> (Vec<[f64; 2]>, Vec<[u32; 3]>) {
+    let clean_outer = ensure_ccw_ring(clean_ring(outer, 1e-4));
+    if clean_outer.len() < 3 || signed_ring_area(&clean_outer).abs() <= 1e-9 {
+        return (Vec::new(), Vec::new());
+    }
+    let clean_holes: Vec<LineString<f64>> = holes
+        .iter()
+        .map(|h| ensure_cw_ring(clean_ring(h, 1e-4)))
+        .filter(|h| h.len() >= 3 && signed_ring_area(h).abs() > 1e-9)
+        .map(|h| ring_to_closed_linestring(&h))
+        .collect();
+
+    let poly = Polygon::new(ring_to_closed_linestring(&clean_outer), clean_holes);
+    let raw = poly.earcut_triangles_raw();
+    if raw.vertices.len() > u32::MAX as usize || raw.triangle_indices.len() < 3 {
+        return (Vec::new(), Vec::new());
+    }
+    let verts = raw.vertices;
+    let mut tris = Vec::with_capacity(raw.triangle_indices.len() / 3);
+    for chunk in raw.triangle_indices.chunks_exact(3) {
+        let i0 = chunk[0];
+        let i1 = chunk[1];
+        let i2 = chunk[2];
+        let p0 = verts[i0];
+        let p1 = verts[i1];
+        let p2 = verts[i2];
+        let cross = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1]);
+        if cross.abs() <= 1e-12 {
+            continue;
+        }
+        if cross > 0.0 {
+            tris.push([i0 as u32, i1 as u32, i2 as u32]);
+        } else {
+            tris.push([i0 as u32, i2 as u32, i1 as u32]);
+        }
+    }
+    (verts, tris)
 }
 
 /// Recognize outer-part / interior-hole shapes inside a single [`Part`].
@@ -754,4 +937,125 @@ pub fn part_bbox(parts: &[Part]) -> Option<[f64; 4]> {
         }
     }
     any.then_some(bb)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rslaser_model::Craft;
+
+    fn tri_area_sum(verts: &[[f64; 2]], tris: &[[u32; 3]]) -> f64 {
+        py312_fsum(tris.iter().map(|t| {
+            let a = verts[t[0] as usize];
+            let b = verts[t[1] as usize];
+            let c = verts[t[2] as usize];
+            0.5 * ((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])).abs()
+        }))
+    }
+
+    #[test]
+    fn triangulate_l_shape_exact_area_and_no_notch_centroids() {
+        let l_outer = vec![
+            [0.0, 0.0],
+            [200.0, 0.0],
+            [200.0, 60.0],
+            [60.0, 60.0],
+            [60.0, 200.0],
+            [0.0, 200.0],
+        ];
+        let (verts, tris) = triangulate_ring_with_holes(&l_outer, &[]);
+        assert!(tris.len() >= 4);
+        let area = tri_area_sum(&verts, &tris);
+        assert!(
+            (area - 20_400.0).abs() < 1e-3,
+            "expected L-shape area 20400.0, got {area}"
+        );
+        for t in &tris {
+            let a = verts[t[0] as usize];
+            let b = verts[t[1] as usize];
+            let c = verts[t[2] as usize];
+            let cx = (a[0] + b[0] + c[0]) / 3.0;
+            let cy = (a[1] + b[1] + c[1]) / 3.0;
+            assert!(
+                !(cx > 60.0 + 1e-6 && cy > 60.0 + 1e-6),
+                "triangle centroid ({cx}, {cy}) fell inside 140x140 notch"
+            );
+        }
+    }
+
+    #[test]
+    fn triangulate_l_shape_with_circular_bore_hole() {
+        let l_outer = vec![
+            [0.0, 0.0],
+            [200.0, 0.0],
+            [200.0, 60.0],
+            [60.0, 60.0],
+            [60.0, 200.0],
+            [0.0, 200.0],
+        ];
+        let bore_cx = 30.0;
+        let bore_cy = 30.0;
+        let bore_r = 15.0;
+        let bore_contour = Contour::new(
+            vec![Segment::Arc(Arc::from_center_radius_angles(
+                Point::new(bore_cx, bore_cy),
+                bore_r,
+                0.0,
+                2.0 * PI,
+            ))],
+            true,
+        );
+        let bore_ring = contour_ring(&bore_contour, 0.1);
+        let expected_area = 20_400.0 - signed_ring_area(&bore_ring).abs();
+
+        let (verts, tris) = triangulate_ring_with_holes(&l_outer, &[bore_ring.clone()]);
+        assert!(tris.len() >= 10);
+        let area = tri_area_sum(&verts, &tris);
+        assert!(
+            (area - expected_area).abs() < 1e-3,
+            "expected L+bore area {expected_area}, got {area}"
+        );
+        for t in &tris {
+            let a = verts[t[0] as usize];
+            let b = verts[t[1] as usize];
+            let c = verts[t[2] as usize];
+            let cx = (a[0] + b[0] + c[0]) / 3.0;
+            let cy = (a[1] + b[1] + c[1]) / 3.0;
+            assert!(
+                !(cx > 60.0 + 1e-6 && cy > 60.0 + 1e-6),
+                "triangle centroid ({cx}, {cy}) fell inside notch"
+            );
+            assert!(
+                !point_in_ring([cx, cy], &bore_ring),
+                "triangle centroid ({cx}, {cy}) fell inside circular bore hole"
+            );
+        }
+    }
+
+    #[test]
+    fn extract_part_geometry_preserves_depth_hierarchy_and_open_etch_lines() {
+        let outer = ring_to_contour(&rect_ring(0.0, 0.0, 200.0, 200.0), true);
+        let hole = ring_to_contour(&rect_ring(20.0, 20.0, 180.0, 180.0), true);
+        let island = ring_to_contour(&rect_ring(60.0, 60.0, 140.0, 140.0), true);
+        let etch = Contour::new(
+            vec![Segment::Line(Line::new(
+                Point::new(5.0, 5.0),
+                Point::new(195.0, 5.0),
+            ))],
+            false,
+        );
+        let part = Part::new(
+            "nested_etch",
+            vec![island, etch, hole, outer],
+            Craft::default(),
+        );
+        let geom = extract_part_geometry(&[part], 0.1);
+        assert_eq!(geom.solids.len(), 2);
+        assert_eq!(geom.solids[0].depth, 0);
+        assert_eq!(geom.solids[0].holes.len(), 1);
+        assert_eq!(geom.solids[1].depth, 2);
+        assert!(geom.solids[1].holes.is_empty());
+        assert_eq!(geom.open_polylines.len(), 1);
+        assert_eq!(geom.open_polylines[0].len(), 2);
+    }
 }

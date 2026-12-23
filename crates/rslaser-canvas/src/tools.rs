@@ -4,7 +4,7 @@
 //! `ui/ext_draw.py::CanvasToolDriver`, and `ui/ext_craft.py` pick tool catalog.
 
 use crate::scene::{CanvasContour, CanvasSegment, dist2d};
-use crate::spatial::{DEFAULT_SNAP_TOL_PX, PickHit, SnapKind, SpatialIndex};
+use crate::spatial::{DEFAULT_SNAP_TOL_PX, PickHit, SnapHit, SnapKind, SpatialIndex};
 use serde::{Deserialize, Serialize};
 use std::f64::consts::TAU;
 
@@ -145,6 +145,15 @@ pub struct Measurement {
     pub dx: f64,
     pub dy: f64,
     pub length: f64,
+}
+
+impl Measurement {
+    /// Angle of vector `p0 -> p1` in degrees (`[-180, 180]`).
+    pub fn angle_deg(&self) -> f64 {
+        (self.p1[1] - self.p0[1])
+            .atan2(self.p1[0] - self.p0[0])
+            .to_degrees()
+    }
 }
 
 /// Output produced when a tool finishes.
@@ -304,6 +313,42 @@ impl CanvasTool {
                 *done
             }
             Self::EditPick { .. } | Self::CraftPick { .. } | Self::ManualSort { .. } => false,
+        }
+    }
+
+    /// True for tools that accept a second point via press-drag-release.
+    pub fn supports_drag_release(&self) -> bool {
+        matches!(self, Self::Draw { .. } | Self::Measure { .. })
+    }
+
+    /// True for contour-picking tools that benefit from live contour hover highlighting.
+    pub fn wants_hover_pick(&self) -> bool {
+        match self {
+            Self::EditPick { .. } | Self::ManualSort { .. } => true,
+            Self::CraftPick { kind, .. } => kind.wants_hover(),
+            _ => false,
+        }
+    }
+
+    /// Live or finished measurement for `MeasureTool` readout overlays.
+    pub fn active_measure_preview(&self) -> Option<Measurement> {
+        match self {
+            Self::Measure {
+                p0,
+                cursor,
+                measurement,
+                ..
+            } => measurement.or_else(|| match (*p0, *cursor) {
+                (Some(a), Some(b)) => Some(Measurement {
+                    p0: a,
+                    p1: b,
+                    dx: (b[0] - a[0]).abs(),
+                    dy: (b[1] - a[1]).abs(),
+                    length: dist2d(a, b),
+                }),
+                _ => None,
+            }),
+            _ => None,
         }
     }
 
@@ -501,7 +546,7 @@ impl CanvasTool {
                     }
                     (false, None)
                 }
-                ToolKey::Backspace => {
+                ToolKey::Backspace | ToolKey::Delete => {
                     if !*done && !points.is_empty() {
                         points.pop();
                         if !bulges.is_empty() {
@@ -549,7 +594,7 @@ impl CanvasTool {
                         (false, None)
                     }
                     '+' | '=' if matches!(kind, DrawToolKind::Polygon | DrawToolKind::Star) => {
-                        *sides = (*sides + 1).min(360);
+                        *sides = (*sides + 1).min(64);
                         (true, None)
                     }
                     '-' if matches!(kind, DrawToolKind::Polygon | DrawToolKind::Star) => {
@@ -561,7 +606,7 @@ impl CanvasTool {
                 _ => (false, None),
             },
             Self::ManualSort { state } => match k {
-                ToolKey::Backspace => {
+                ToolKey::Backspace | ToolKey::Delete => {
                     let changed = state.undo().is_some();
                     (
                         changed,
@@ -664,6 +709,8 @@ pub struct CanvasToolDriver {
     pub active: Option<CanvasTool>,
     pub snap_enabled: bool,
     pub last_snap: Option<[f64; 2]>,
+    pub last_snap_hit: Option<SnapHit>,
+    pub last_hover_hit: Option<PickHit>,
     pub last_output: Option<ToolOutput>,
 }
 
@@ -673,6 +720,8 @@ impl CanvasToolDriver {
             active: None,
             snap_enabled: true,
             last_snap: None,
+            last_snap_hit: None,
+            last_hover_hit: None,
             last_output: None,
         }
     }
@@ -680,12 +729,16 @@ impl CanvasToolDriver {
     pub fn install(&mut self, tool: CanvasTool) {
         self.active = Some(tool);
         self.last_snap = None;
+        self.last_snap_hit = None;
+        self.last_hover_hit = None;
         self.last_output = None;
     }
 
     pub fn cancel(&mut self) {
         self.active = None;
         self.last_snap = None;
+        self.last_snap_hit = None;
+        self.last_hover_hit = None;
     }
 
     pub fn handle_move(
@@ -697,6 +750,7 @@ impl CanvasToolDriver {
         mods: ToolMods,
     ) {
         let Some(tool) = self.active.as_mut() else {
+            self.last_hover_hit = None;
             return;
         };
         let extra = tool.extra_snap_points();
@@ -710,14 +764,22 @@ impl CanvasToolDriver {
                 &extra,
             ) {
                 self.last_snap = Some(hit.point);
+                self.last_snap_hit = Some(hit);
                 hit.point
             } else {
                 self.last_snap = None;
+                self.last_snap_hit = None;
                 world_pt
             }
         } else {
             self.last_snap = None;
+            self.last_snap_hit = None;
             world_pt
+        };
+        self.last_hover_hit = if tool.wants_hover_pick() {
+            index.pick(&scene.parts, world_pt, mm_per_px, EDIT_PICK_PX)
+        } else {
+            None
         };
         tool.hover(snapped);
     }
@@ -738,6 +800,9 @@ impl CanvasToolDriver {
                 self.last_output = out.clone();
                 if tool.is_done() {
                     self.active = None;
+                    self.last_snap = None;
+                    self.last_snap_hit = None;
+                    self.last_hover_hit = None;
                 }
                 return out;
             }
@@ -759,13 +824,16 @@ impl CanvasToolDriver {
                 &extra,
             ) {
                 self.last_snap = Some(hit.point);
+                self.last_snap_hit = Some(hit);
                 hit.point
             } else {
                 self.last_snap = None;
+                self.last_snap_hit = None;
                 world_pt
             }
         } else {
             self.last_snap = None;
+            self.last_snap_hit = None;
             world_pt
         };
         let pick_hit = index.pick(&scene.parts, world_pt, mm_per_px, EDIT_PICK_PX);
@@ -776,6 +844,8 @@ impl CanvasToolDriver {
         if tool.is_done() {
             self.active = None;
             self.last_snap = None;
+            self.last_snap_hit = None;
+            self.last_hover_hit = None;
         }
         out
     }
@@ -798,6 +868,8 @@ impl CanvasToolDriver {
         if tool.is_done() {
             self.active = None;
             self.last_snap = None;
+            self.last_snap_hit = None;
+            self.last_hover_hit = None;
         }
         (used, out)
     }
@@ -806,9 +878,11 @@ impl CanvasToolDriver {
         if let Some(tool) = &self.active {
             live.tool_preview_polylines = tool.preview_polylines();
             live.snap_markers = self.last_snap.into_iter().collect();
+            live.snap_marker_kinds = self.last_snap_hit.map(|h| h.kind).into_iter().collect();
         } else {
             live.tool_preview_polylines.clear();
             live.snap_markers.clear();
+            live.snap_marker_kinds.clear();
         }
     }
 }

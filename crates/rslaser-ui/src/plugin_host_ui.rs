@@ -11,7 +11,7 @@ use egui::{
 };
 use parking_lot::Mutex;
 use rslaser_machine::{MachineApi, SafetyState};
-use rslaser_model::{Part, Segment};
+use rslaser_model::Part;
 use rslaser_notify::secrets::{KeyringBackend, SecretStore};
 use rslaser_services::plugin_manager::{
     ActiveSlotContribution, CatalogPluginEntry, InstalledPluginRecord, PendantHostSink,
@@ -25,7 +25,6 @@ use rslaser_services::plugin_ui::{
 use rslaser_services::wasm_plugins::Permissions;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::f64::consts::TAU;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1364,55 +1363,6 @@ fn render_table_element(
         });
 }
 
-fn contour_to_polyline(dto: &ContourJsonDto) -> (Vec<[f64; 2]>, bool) {
-    let model = dto.to_model();
-    let mut pts: Vec<[f64; 2]> = Vec::new();
-    for seg in &model.segments {
-        match seg {
-            Segment::Line(l) => {
-                if pts.is_empty() {
-                    pts.push([l.start.x, l.start.y]);
-                }
-                pts.push([l.end.x, l.end.y]);
-            }
-            Segment::Arc(a) => {
-                let dx0 = a.start.x - a.center.x;
-                let dy0 = a.start.y - a.center.y;
-                let r = (dx0 * dx0 + dy0 * dy0).sqrt().max(a.radius());
-                let a0 = dy0.atan2(dx0);
-                let dx1 = a.end.x - a.center.x;
-                let dy1 = a.end.y - a.center.y;
-                let a1 = dy1.atan2(dx1);
-                let full_circle = (dx0 - dx1).abs() < 1e-6 && (dy0 - dy1).abs() < 1e-6;
-                let sweep = if full_circle {
-                    if a.ccw { TAU } else { -TAU }
-                } else if a.ccw {
-                    let mut d = a1 - a0;
-                    if d <= 0.0 {
-                        d += TAU;
-                    }
-                    d
-                } else {
-                    let mut d = a1 - a0;
-                    if d >= 0.0 {
-                        d -= TAU;
-                    }
-                    d
-                };
-                let steps = ((sweep.abs() / (TAU / 48.0)).ceil() as usize).clamp(4, 64);
-                if pts.is_empty() {
-                    pts.push([a.start.x, a.start.y]);
-                }
-                for i in 1..=steps {
-                    let ang = a0 + sweep * (i as f64 / steps as f64);
-                    pts.push([a.center.x + r * ang.cos(), a.center.y + r * ang.sin()]);
-                }
-            }
-        }
-    }
-    (pts, model.closed)
-}
-
 fn render_vector_preview(ui: &mut egui::Ui, vp: &UiVectorPreviewSpec) {
     let size = vec2(ui.available_width().clamp(240.0, 480.0), 210.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
@@ -1432,40 +1382,40 @@ fn render_vector_preview(ui: &mut egui::Ui, vp: &UiVectorPreviewSpec) {
         StrokeKind::Inside,
     );
 
-    let mut polys: Vec<(Vec<[f64; 2]>, bool, f64)> = Vec::with_capacity(vp.contours.len());
+    let contours: Vec<rslaser_model::Contour> =
+        vp.contours.iter().map(ContourJsonDto::to_model).collect();
+    let geom = rslaser_nest::shapes::extract_contour_geometry(&contours, 0.15);
+
     let mut min_x = f64::INFINITY;
     let mut min_y = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
     let mut max_y = f64::NEG_INFINITY;
-    for c in &vp.contours {
-        let (pts, closed) = contour_to_polyline(c);
-        if pts.len() < 2 {
-            continue;
-        }
-        let mut lx0 = f64::INFINITY;
-        let mut ly0 = f64::INFINITY;
-        let mut lx1 = f64::NEG_INFINITY;
-        let mut ly1 = f64::NEG_INFINITY;
-        for &[x, y] in &pts {
+    for solid in &geom.solids {
+        for &[x, y] in &solid.outer {
             min_x = min_x.min(x);
             min_y = min_y.min(y);
             max_x = max_x.max(x);
             max_y = max_y.max(y);
-            lx0 = lx0.min(x);
-            ly0 = ly0.min(y);
-            lx1 = lx1.max(x);
-            ly1 = ly1.max(y);
         }
-        polys.push((pts, closed, (lx1 - lx0) * (ly1 - ly0)));
+        for hole in &solid.holes {
+            for &[x, y] in hole {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    for poly in &geom.open_polylines {
+        for &[x, y] in poly {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
     }
 
     if min_x.is_finite() {
-        let outer_idx = polys
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.2.total_cmp(&b.1.2))
-            .map(|(i, _)| i)
-            .unwrap_or(0);
         let bw = (max_x - min_x).max(1e-3);
         let bh = (max_y - min_y).max(1e-3);
         let pad = 26.0_f32;
@@ -1482,29 +1432,61 @@ fn render_vector_preview(ui: &mut egui::Ui, vp: &UiVectorPreviewSpec) {
             )
         };
 
-        for (idx, (pts, closed, _)) in polys.iter().enumerate() {
-            let mut screen_pts: Vec<Pos2> = pts.iter().map(|&q| to_px(q)).collect();
-            if *closed && screen_pts.len() >= 3 {
-                let fill = if idx == outer_idx {
-                    Color32::from_rgba_unmultiplied(0x00, 0x9E, 0x73, 45)
-                } else {
-                    bg
-                };
-                p.add(egui::Shape::convex_polygon(
-                    screen_pts.clone(),
-                    fill,
-                    Stroke::NONE,
-                ));
-                if screen_pts.first() != screen_pts.last() {
-                    screen_pts.push(screen_pts[0]);
+        let outer_stroke = Stroke::new(2.2, Color32::from_rgb(0x00, 0xE5, 0xB0));
+        let hole_stroke = Stroke::new(1.8, Color32::from_rgb(0xFF, 0xB3, 0x00));
+        let open_stroke = Stroke::new(1.6, Color32::from_rgb(0x56, 0xB4, 0xE9));
+
+        for solid in &geom.solids {
+            let fill = if solid.depth == 0 {
+                Color32::from_rgba_unmultiplied(0x00, 0x9E, 0x73, 45)
+            } else {
+                Color32::from_rgba_unmultiplied(0x00, 0xB8, 0x8A, 60)
+            };
+            let (verts, tris) =
+                rslaser_nest::shapes::triangulate_ring_with_holes(&solid.outer, &solid.holes);
+            if !verts.is_empty() && !tris.is_empty() {
+                let mut mesh = egui::Mesh::default();
+                mesh.vertices.reserve(verts.len());
+                for v in verts {
+                    mesh.vertices.push(egui::epaint::Vertex {
+                        pos: to_px(v),
+                        uv: egui::epaint::WHITE_UV,
+                        color: fill,
+                    });
+                }
+                mesh.indices.reserve(tris.len() * 3);
+                for t in tris {
+                    mesh.indices.push(t[0]);
+                    mesh.indices.push(t[1]);
+                    mesh.indices.push(t[2]);
+                }
+                p.add(egui::Shape::mesh(mesh));
+            }
+
+            let mut outer_pts: Vec<Pos2> = solid.outer.iter().map(|&q| to_px(q)).collect();
+            if outer_pts.len() >= 2 {
+                if outer_pts.first() != outer_pts.last() {
+                    outer_pts.push(outer_pts[0]);
+                }
+                p.add(egui::Shape::line(outer_pts, outer_stroke));
+            }
+
+            for hole in &solid.holes {
+                let mut hole_pts: Vec<Pos2> = hole.iter().map(|&q| to_px(q)).collect();
+                if hole_pts.len() >= 2 {
+                    if hole_pts.first() != hole_pts.last() {
+                        hole_pts.push(hole_pts[0]);
+                    }
+                    p.add(egui::Shape::line(hole_pts, hole_stroke));
                 }
             }
-            let stroke = if idx == outer_idx {
-                Stroke::new(2.2, Color32::from_rgb(0x00, 0xE5, 0xB0))
-            } else {
-                Stroke::new(1.8, Color32::from_rgb(0xFF, 0xB3, 0x00))
-            };
-            p.add(egui::Shape::line(screen_pts, stroke));
+        }
+
+        for poly in &geom.open_polylines {
+            let open_pts: Vec<Pos2> = poly.iter().map(|&q| to_px(q)).collect();
+            if open_pts.len() >= 2 {
+                p.add(egui::Shape::line(open_pts, open_stroke));
+            }
         }
     }
 

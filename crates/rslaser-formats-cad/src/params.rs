@@ -20,6 +20,9 @@ pub enum ParamError {
     Ini(String),
 }
 
+/// Number of standard cutting layers (`LayerParam1..LayerParam11`).
+pub const N_LAYERS: usize = 11;
+
 /// One parameter descriptor from `assets/params/rslaser_params.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ParamDef {
@@ -48,6 +51,46 @@ pub struct ParamDef {
     pub flag: i32,
     #[serde(default)]
     pub struct_offset: Option<i64>,
+    /// Enum option map keyed by integer value string (`"0"`, `"1"`, ...) in declaration order.
+    #[serde(default)]
+    pub options: IndexMap<String, String>,
+}
+
+impl ParamDef {
+    /// True when this descriptor represents an enum parameter.
+    pub fn is_enum(&self) -> bool {
+        self.type_code == 4 || self.type_name == "enum"
+    }
+
+    /// Look up the option label/lang key for an integer enum index.
+    pub fn option_label(&self, idx: usize) -> Option<&str> {
+        self.options.get(&idx.to_string()).map(String::as_str)
+    }
+
+    /// Effective validation range, widening `GP.ManuType` to `0..=7` to cover all 5 pierce stages
+    /// (`{0:0, 1:0, 2:1, 3:2, 4:3, 5:0, 6:4, 7:5}`).
+    pub fn effective_range(&self) -> (Option<f64>, Option<f64>) {
+        if self.key == "GP.ManuType" {
+            let max = self.max.map(|m| m.max(7.0)).or(Some(7.0));
+            return (self.min.or(Some(0.0)), max);
+        }
+        (self.min, self.max)
+    }
+}
+
+#[derive(Deserialize)]
+struct RawParamOption {
+    #[serde(default)]
+    lang: String,
+    #[serde(default)]
+    label: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawParamOptions {
+    List(Vec<RawParamOption>),
+    Map(IndexMap<String, String>),
 }
 
 /// Permissive raw JSON record allowing `null` in `file` (104 entries) and other optional fields.
@@ -81,6 +124,8 @@ struct RawParamDef {
     flag: Option<i32>,
     #[serde(default)]
     struct_offset: Option<i64>,
+    #[serde(default)]
+    options: Option<RawParamOptions>,
 }
 
 /// Registry holding all 1,129 parameter definitions loaded from `assets/params/rslaser_params.json`.
@@ -97,22 +142,44 @@ impl ParamRegistry {
         let mut entries = Vec::with_capacity(raw.len());
         let mut by_key = IndexMap::with_capacity(raw.len());
         for (i, r) in raw.into_iter().enumerate() {
+            let options = match r.options {
+                Some(RawParamOptions::List(list)) => {
+                    let mut map = IndexMap::with_capacity(list.len());
+                    for (idx, opt) in list.into_iter().enumerate() {
+                        let val = opt.label.unwrap_or(opt.lang);
+                        map.insert(idx.to_string(), val);
+                    }
+                    map
+                }
+                Some(RawParamOptions::Map(map)) => map,
+                None => IndexMap::new(),
+            };
+            let file = r.file.unwrap_or_default();
+            let key = r.key.unwrap_or_default();
+            // `rslaser_params.json` records the legacy 0..=3 UI range for `GP.ManuType`, while
+            // `nc/process.py::PIERCE_STAGES` defines modes 0..=7 (up to 5 pierce stages).
+            let max = if file == "LayerPara.xml" && key == "GP.ManuType" {
+                r.max.map(|m| m.max(7.0)).or(Some(7.0))
+            } else {
+                r.max
+            };
             let def = ParamDef {
-                file: r.file.unwrap_or_default(),
+                file,
                 table: r.table,
                 index: r.index,
                 category: r.category.unwrap_or_default(),
-                key: r.key.unwrap_or_default(),
+                key,
                 lang: r.lang.unwrap_or_default(),
                 type_code: r.type_code.unwrap_or(0),
                 type_name: r.type_name.unwrap_or_default(),
                 default: r.default.unwrap_or_default(),
                 unit: r.unit.unwrap_or_default(),
                 min: r.min,
-                max: r.max,
+                max,
                 cond: r.cond.unwrap_or_default(),
                 flag: r.flag.unwrap_or(0),
                 struct_offset: r.struct_offset,
+                options,
             };
             by_key
                 .entry((def.file.clone(), def.key.clone()))
@@ -137,12 +204,36 @@ impl ParamRegistry {
         self.entries.get(idx)
     }
 
+    /// Return all descriptors belonging to `table` in canonical registry order.
+    pub fn params_for_table(&self, table: &str) -> Vec<&ParamDef> {
+        self.entries.iter().filter(|e| e.table == table).collect()
+    }
+
+    /// Return the 164 standard `"layer"` parameter descriptors in canonical order.
+    pub fn layer_params(&self) -> Vec<&ParamDef> {
+        self.params_for_table("layer")
+    }
+
+    /// Return the 22 `"co2layer"` parameter descriptors in canonical order.
+    pub fn co2_layer_params(&self) -> Vec<&ParamDef> {
+        self.params_for_table("co2layer")
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+}
+
+/// 0-based layer index -> XML category (`"LayerParam1"` .. `"LayerParam11"`).
+pub fn layer_category(index: usize, co2: bool) -> String {
+    if co2 {
+        format!("CO2LayerParam{}", index + 1)
+    } else {
+        format!("LayerParam{}", index + 1)
     }
 }
 

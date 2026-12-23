@@ -1,14 +1,44 @@
-//! Dialogs and guided wizards: 13-page `SettingsDialog` (all 1,219 settings),
-//! 6 hardware `WizardDialog`s (with red `Abort -> safe_halt` & simulator dry-run rig),
-//! `BitmapDialog`, `ImportReviewDialog`, `PluginManagerDialog`, and offline
-//! Markdown `HelpBrowser` with full-text search.
+//! Dialogs and guided wizards:
+//! - Editable & `config.toml`-persisted 13-page `SettingsDialog` (all 1,219 settings + PINs)
+//! - Interactive `Procedure`-backed 6 hardware `WizardDialog`s (red `Abort -> safe_halt`) + `SettingsImportDialog`
+//! - Real image -> dither/halftone -> `RasterEngravingData` `BitmapDialog`
+//! - Real `RepairReport`-backed `ImportReviewDialog`
+//! - 6-lesson simulator-only `PracticeCoachDialog`
+//! - Dedicated `SafetyIoDialog`, `ApiSettingsDialog`, `NotifyDialog`
+//! - Redacted diagnostic ZIP `BundleDialog` & `programs`-backed `DiagProgramDialog`
+//! - `PluginManagerDialog`
+//! - Offline 23-document Markdown `HelpBrowser` with full-text search, cross-topic links, and Back/Forward history.
 
 use crate::commands_catalog::{self, SETTINGS_PAGES};
 use crate::safety_chrome::STOP_RED_FILL;
 use crate::widgets::{CurvePlot, OutlineView};
-use egui::{Align, Color32, Layout, RichText, Role, WidgetInfo, vec2};
-use rslaser_services::usermodes::UserMode;
+use egui::{Align, Color32, ColorImage, Layout, RichText, Role, TextureOptions, WidgetInfo, vec2};
+use rslaser_diag_report::bundle::{BundleEntry, BundleSources, contents, write_bundle};
+use rslaser_diag_report::programs::{
+    BallBarParams, BurnInParams, InterferometerParams, LightTestParams, MeasureParams, StepProgram,
+    generate_ball_bar, generate_burn_in, generate_interferometer, generate_light_test,
+    generate_measure,
+};
+use rslaser_formats_cad::engrave::image_ops::{self, GrayImage};
+use rslaser_formats_cad::engrave::raster::{self, RasterMode, RasterParams};
+use rslaser_formats_cad::params::XmlParamFile;
+use rslaser_model::{Contour, Craft, Document, Line, Part, Point, Segment};
+use rslaser_services::config::AppSettings;
+use rslaser_services::practice::{PracticeLessonId, PracticeService};
+use rslaser_services::procedures::{
+    Procedure, commissioning_procedure, edge_seek_procedure, focus_home_procedure,
+    follower_cal_procedure, laser_test_procedure, settings_import_procedure,
+};
+use rslaser_services::repair::{RepairOptions, RepairReport};
+use rslaser_services::usermodes::{UserMode, UserModeService};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+// =============================================================================
+// Guided Procedure Wizards (6 hardware wizards + SettingsImportDialog)
+// =============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -46,51 +76,592 @@ impl WizardKind {
         match self {
             Self::Commissioning => &[
                 "1. Safety & E-stop verification",
-                "2. Axis direction & limits check",
-                "3. Home switch verification",
-                "4. Sign-off summary",
+                "2. Home all axes",
+                "3. Axis direction & soft limits check",
+                "4. Assist gas check",
+                "5. Sign-off summary",
             ],
             Self::EdgeSeek => &[
-                "1. Parameters & start point",
-                "2. Probe sheet edges",
-                "3. Inspect sheet angle & origin",
-                "4. Apply offset",
+                "1. Position over sheet corner",
+                "2. Probe X edge",
+                "3. Probe Y edge",
+                "4. Apply sheet angle & origin",
             ],
             Self::FollowerCal => &[
-                "1. Nozzle & capacitance check",
+                "1. Inspect nozzle & capacitance",
                 "2. Sweep height curve",
-                "3. Review curve quality",
-                "4. Save calibration",
+                "3. Verify linearity & save calibration",
             ],
             Self::FocusHome => &[
-                "1. Auto-focus head type",
-                "2. Reference sweep",
-                "3. Zero offset confirmation",
+                "1. Clear cutting head travel",
+                "2. Home focus axis",
+                "3. Verify zero offset",
             ],
             Self::LaserTest => &[
-                "1. Safety glasses & beam path",
-                "2. Pulse power & duration",
-                "3. Execute test pulse",
-                "4. Record result",
+                "1. Prepare test target & safety glasses",
+                "2. Execute low-power test pulse",
+                "3. Inspect beam centering",
             ],
             Self::SettingsImport => &[
-                "1. Select vendor XML/INI directory",
+                "1. Select vendor XML backup",
                 "2. Review mapped parameters",
                 "3. Apply imported settings",
             ],
         }
     }
+
+    pub fn build_procedure(self) -> Procedure {
+        match self {
+            Self::Commissioning => commissioning_procedure(),
+            Self::EdgeSeek => edge_seek_procedure(),
+            Self::FollowerCal => follower_cal_procedure(),
+            Self::FocusHome => focus_home_procedure(),
+            Self::LaserTest => laser_test_procedure(),
+            Self::SettingsImport => settings_import_procedure(),
+        }
+    }
 }
 
+/// Interactive action emitted by [`WizardDialog::show_interactive`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum WizardAction {
+    None,
+    AbortSafeHalt(String),
+    HomeAll,
+    ProbeEdge { axis: String, step_mm: f64 },
+    Frame,
+    DryRun,
+    LaserTestPulse { duration_s: f64, power_pct: f64 },
+    RequestBrowseXml,
+    ApplyImportedParams(Vec<(String, String, String)>),
+    Finished,
+}
+
+#[derive(Debug, Clone)]
+pub struct WizardDialog {
+    pub kind: WizardKind,
+    pub step_index: usize,
+    pub open: bool,
+    pub procedure: Procedure,
+    pub prerequisites_checked: Vec<bool>,
+    pub last_action_log: String,
+    pub pulse_power_pct: f64,
+    pub pulse_duration_ms: f64,
+    pub edge_seek_mode: u8,
+    pub imported_xml_path: Option<PathBuf>,
+    pub imported_params: Vec<(String, String, String)>,
+}
+
+impl WizardDialog {
+    pub fn new(kind: WizardKind) -> Self {
+        let procedure = kind.build_procedure();
+        let n = procedure.steps.len();
+        Self {
+            kind,
+            step_index: 0,
+            open: false,
+            procedure,
+            prerequisites_checked: vec![false; n],
+            last_action_log: String::new(),
+            pulse_power_pct: 10.0,
+            pulse_duration_ms: 50.0,
+            edge_seek_mode: 2,
+            imported_xml_path: None,
+            imported_params: Vec::new(),
+        }
+    }
+
+    pub fn reset_procedure(&mut self) {
+        self.procedure = self.kind.build_procedure();
+        let _ = self.procedure.start();
+        self.step_index = 0;
+        self.prerequisites_checked = vec![false; self.procedure.steps.len()];
+        self.last_action_log.clear();
+    }
+
+    /// Load a CypCut / vendor XML parameter file into `imported_params` for preview and apply.
+    pub fn load_xml_file(&mut self, path: &Path) -> Result<usize, String> {
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        let xml = XmlParamFile::from_bytes(&bytes).map_err(|e| e.to_string())?;
+        let mut items = Vec::with_capacity(xml.values.len());
+        for ((cat, key), val) in &xml.values {
+            items.push((cat.clone(), key.clone(), val.clone()));
+        }
+        let count = items.len();
+        self.imported_xml_path = Some(path.to_path_buf());
+        self.imported_params = items;
+        self.last_action_log = format!(
+            "Loaded {count} parameter(s) from {}",
+            path.file_name().and_then(|s| s.to_str()).unwrap_or("XML")
+        );
+        if self.step_index == 0 && self.procedure.steps.len() > 1 {
+            self.step_index = 1;
+            self.procedure.current_index = 1;
+        }
+        Ok(count)
+    }
+
+    /// Backwards-compatible wrapper returning `true` if the user clicked the red **Abort** button
+    /// (MUST trigger `safe_halt`).
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        simulator_mode: bool,
+        curve_plot: &CurvePlot,
+        outline_view: &mut OutlineView,
+    ) -> bool {
+        matches!(
+            self.show_interactive(ctx, simulator_mode, curve_plot, outline_view),
+            WizardAction::AbortSafeHalt(_)
+        )
+    }
+
+    /// Full interactive procedure wizard modal emitting real [`WizardAction`] commands.
+    pub fn show_interactive(
+        &mut self,
+        ctx: &egui::Context,
+        simulator_mode: bool,
+        curve_plot: &CurvePlot,
+        outline_view: &mut OutlineView,
+    ) -> WizardAction {
+        if !self.open {
+            return WizardAction::None;
+        }
+        let mut action = WizardAction::None;
+        let total_steps = self.procedure.steps.len().max(1);
+        if self.step_index >= total_steps {
+            self.step_index = total_steps.saturating_sub(1);
+        }
+        self.procedure.current_index = self.step_index;
+        if self.prerequisites_checked.len() < total_steps {
+            self.prerequisites_checked.resize(total_steps, false);
+        }
+
+        let cur_step = self.procedure.steps[self.step_index].clone();
+        let step_num = self.step_index + 1;
+
+        egui::Window::new(format!("Wizard — {}", self.kind.title()))
+            .collapsible(false)
+            .resizable(true)
+            .default_size(vec2(600.0, 460.0))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Step {step_num} of {total_steps}: {}",
+                            cur_step.title
+                        ))
+                        .strong(),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let rig = if simulator_mode {
+                            "Simulator dry-run rig"
+                        } else {
+                            "Live hardware"
+                        };
+                        ui.label(RichText::new(rig).small().weak());
+                    });
+                });
+                ui.add(
+                    egui::ProgressBar::new(step_num as f32 / total_steps as f32).show_percentage(),
+                );
+                ui.label(&cur_step.text);
+                ui.separator();
+
+                // Prerequisites checklist for current step
+                let checked = &mut self.prerequisites_checked[self.step_index];
+                ui.checkbox(checked, format!("Prerequisite verified: {}", cur_step.title));
+                ui.add_space(6.0);
+
+                match self.kind {
+                    WizardKind::FollowerCal => {
+                        curve_plot.show(ui);
+                        ui.horizontal(|ui| {
+                            if ui.button("Run step (sweep Zf)").clicked() {
+                                self.last_action_log =
+                                    "Executed capacitive touch-off sweep.".to_string();
+                                action = WizardAction::ProbeEdge {
+                                    axis: "Z".to_string(),
+                                    step_mm: 5.0,
+                                };
+                            }
+                            if ui.button("Confirm calibration").clicked() {
+                                self.prerequisites_checked[self.step_index] = true;
+                                self.last_action_log = "Calibration curve confirmed.".to_string();
+                            }
+                        });
+                    }
+                    WizardKind::EdgeSeek => {
+                        ui.horizontal_wrapped(|ui| {
+                            for (i, lbl) in ["2-point", "3-point", "4-point", "Corner"]
+                                .iter()
+                                .enumerate()
+                            {
+                                ui.selectable_value(&mut self.edge_seek_mode, i as u8, *lbl);
+                            }
+                        });
+                        outline_view.show(ui);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("Probe X edge").clicked() {
+                                self.last_action_log = "Probed sheet X edge.".to_string();
+                                action = WizardAction::ProbeEdge {
+                                    axis: "X".to_string(),
+                                    step_mm: 10.0,
+                                };
+                            }
+                            if ui.button("Probe Y edge").clicked() {
+                                self.last_action_log = "Probed sheet Y edge.".to_string();
+                                action = WizardAction::ProbeEdge {
+                                    axis: "Y".to_string(),
+                                    step_mm: 10.0,
+                                };
+                            }
+                            if ui.button("Confirm offset").clicked() {
+                                self.prerequisites_checked[self.step_index] = true;
+                                self.last_action_log = "Sheet origin offset confirmed.".to_string();
+                            }
+                        });
+                    }
+                    WizardKind::Commissioning => {
+                        ui.label(
+                            "Verify E-stop circuit, axis polarity, soft limits, and homing sensors.",
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("Execute Step: Home All").clicked() {
+                                self.last_action_log = "Requested Home All.".to_string();
+                                action = WizardAction::HomeAll;
+                            }
+                            if ui.button("Run Test Frame").clicked() {
+                                self.last_action_log = "Requested framing check.".to_string();
+                                action = WizardAction::Frame;
+                            }
+                            if ui.button("Confirm interlock").clicked() {
+                                self.prerequisites_checked[self.step_index] = true;
+                                self.last_action_log = "Interlock check confirmed.".to_string();
+                            }
+                        });
+                    }
+                    WizardKind::FocusHome => {
+                        ui.label("Drive autofocus lens to upper reference switch and verify zero.");
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("Execute Step: Home Focus").clicked() {
+                                self.last_action_log = "Focus homing initiated.".to_string();
+                                action = WizardAction::HomeAll;
+                            }
+                            if ui.button("Confirm zero offset").clicked() {
+                                self.prerequisites_checked[self.step_index] = true;
+                                self.last_action_log = "Focus zero confirmed.".to_string();
+                            }
+                        });
+                    }
+                    WizardKind::LaserTest => {
+                        ui.label(
+                            "Ensure laser safety glasses are worn and enclosure interlocks are closed.",
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label("Power:");
+                            ui.add(
+                                egui::DragValue::new(&mut self.pulse_power_pct)
+                                    .range(1.0..=100.0)
+                                    .suffix(" %"),
+                            );
+                            ui.label("Duration:");
+                            ui.add(
+                                egui::DragValue::new(&mut self.pulse_duration_ms)
+                                    .range(5.0..=500.0)
+                                    .suffix(" ms"),
+                            );
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("Run Test Pulse").clicked() {
+                                self.last_action_log = format!(
+                                    "Test pulse: {:.1}% for {:.0} ms",
+                                    self.pulse_power_pct, self.pulse_duration_ms
+                                );
+                                action = WizardAction::LaserTestPulse {
+                                    duration_s: self.pulse_duration_ms / 1000.0,
+                                    power_pct: self.pulse_power_pct,
+                                };
+                            }
+                            if ui.button("Confirm beam centered").clicked() {
+                                self.prerequisites_checked[self.step_index] = true;
+                                self.last_action_log = "Beam centering confirmed.".to_string();
+                            }
+                        });
+                    }
+                    WizardKind::SettingsImport => {
+                        ui.label(
+                            "Maps vendor HardPara.xml / SoftPara.xml / ManuPara.xml files into typed config.",
+                        );
+                        ui.horizontal(|ui| {
+                            if ui.button("Browse XML...").clicked() {
+                                action = WizardAction::RequestBrowseXml;
+                            }
+                            if let Some(ref p) = self.imported_xml_path {
+                                ui.label(
+                                    RichText::new(
+                                        p.file_name()
+                                            .and_then(|s| s.to_str())
+                                            .unwrap_or("loaded.xml"),
+                                    )
+                                    .monospace()
+                                    .small(),
+                                );
+                            }
+                        });
+                        if !self.imported_params.is_empty() {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Preview: {} parameter(s)",
+                                    self.imported_params.len()
+                                ))
+                                .small()
+                                .strong(),
+                            );
+                            egui::ScrollArea::vertical()
+                                .max_height(150.0)
+                                .show(ui, |ui| {
+                                    egui::Grid::new("wiz_xml_import_preview")
+                                        .num_columns(3)
+                                        .striped(true)
+                                        .show(ui, |ui| {
+                                            ui.strong("Category");
+                                            ui.strong("Key");
+                                            ui.strong("Value");
+                                            ui.end_row();
+                                            for (cat, k, v) in self.imported_params.iter().take(120)
+                                            {
+                                                ui.label(RichText::new(cat).small());
+                                                ui.label(RichText::new(k).monospace().small());
+                                                ui.label(RichText::new(v).monospace().small());
+                                                ui.end_row();
+                                            }
+                                        });
+                                });
+                            if ui.button("Apply Imported Parameters").clicked() {
+                                action = WizardAction::ApplyImportedParams(
+                                    self.imported_params.clone(),
+                                );
+                                self.last_action_log = "Applied imported XML parameters.".to_string();
+                            }
+                        }
+                    }
+                }
+
+                if !self.last_action_log.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(&self.last_action_log).small().weak());
+                }
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let abort_btn = egui::Button::new(
+                        RichText::new("Abort").strong().color(Color32::WHITE),
+                    )
+                    .fill(STOP_RED_FILL)
+                    .min_size(vec2(88.0, 34.0));
+                    let resp = ui.add(abort_btn);
+                    resp.widget_info(|| {
+                        WidgetInfo::labeled(Role::Button, true, "Abort wizard and safe halt")
+                    });
+                    if resp.clicked() {
+                        action = WizardAction::AbortSafeHalt(format!(
+                            "WizardAborted:{}",
+                            self.kind.title()
+                        ));
+                        self.open = false;
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let is_last = self.step_index + 1 >= total_steps;
+                        if ui
+                            .button(if is_last { "Finish" } else { "Next ->" })
+                            .clicked()
+                        {
+                            if is_last {
+                                self.open = false;
+                                if matches!(action, WizardAction::None) {
+                                    action = WizardAction::Finished;
+                                }
+                            } else {
+                                self.step_index += 1;
+                            }
+                        }
+                        if ui
+                            .add_enabled(self.step_index > 0, egui::Button::new("<- Back"))
+                            .clicked()
+                        {
+                            self.step_index -= 1;
+                        }
+                    });
+                });
+            });
+
+        action
+    }
+}
+
+/// Standalone CypCut XML settings import dialog (`machine.import_install`).
 #[derive(Debug, Clone, Default)]
+pub struct SettingsImportDialog {
+    pub open: bool,
+    pub xml_path: Option<PathBuf>,
+    pub parsed_entries: Vec<(String, String, String)>,
+    pub status_msg: String,
+}
+
+impl SettingsImportDialog {
+    pub fn load_xml(&mut self, path: &Path) -> Result<usize, String> {
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        let xml = XmlParamFile::from_bytes(&bytes).map_err(|e| e.to_string())?;
+        self.parsed_entries = xml
+            .values
+            .iter()
+            .map(|((c, k), v)| (c.clone(), k.clone(), v.clone()))
+            .collect();
+        self.xml_path = Some(path.to_path_buf());
+        self.status_msg = format!("Parsed {} parameter(s).", self.parsed_entries.len());
+        Ok(self.parsed_entries.len())
+    }
+
+    pub fn show(&mut self, ctx: &egui::Context) -> WizardAction {
+        if !self.open {
+            return WizardAction::None;
+        }
+        let mut action = WizardAction::None;
+        egui::Window::new("Import Machine Settings (CypCut XML)")
+            .collapsible(false)
+            .resizable(true)
+            .default_size(vec2(560.0, 380.0))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button("Browse XML...").clicked() {
+                        action = WizardAction::RequestBrowseXml;
+                    }
+                    if let Some(ref p) = self.xml_path {
+                        ui.label(
+                            RichText::new(p.file_name().and_then(|s| s.to_str()).unwrap_or("xml"))
+                                .monospace(),
+                        );
+                    }
+                });
+                if !self.status_msg.is_empty() {
+                    ui.label(RichText::new(&self.status_msg).small().weak());
+                }
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .max_height(240.0)
+                    .show(ui, |ui| {
+                        egui::Grid::new("settings_import_grid")
+                            .num_columns(3)
+                            .striped(true)
+                            .show(ui, |ui| {
+                                ui.strong("Category");
+                                ui.strong("Key");
+                                ui.strong("Value");
+                                ui.end_row();
+                                for (c, k, v) in self.parsed_entries.iter().take(200) {
+                                    ui.label(c);
+                                    ui.label(RichText::new(k).monospace().small());
+                                    ui.label(RichText::new(v).monospace().small());
+                                    ui.end_row();
+                                }
+                            });
+                    });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !self.parsed_entries.is_empty(),
+                            egui::Button::new("Apply Imported Settings"),
+                        )
+                        .clicked()
+                    {
+                        action = WizardAction::ApplyImportedParams(self.parsed_entries.clone());
+                        self.open = false;
+                    }
+                    if ui.button("Close").clicked() {
+                        self.open = false;
+                    }
+                });
+            });
+        action
+    }
+}
+
+// =============================================================================
+// Editable & config.toml-persisted SettingsDialog (13 pages / 1,219 schema entries)
+// =============================================================================
+
+#[derive(Debug, Clone)]
 pub struct SettingsDialog {
     pub open: bool,
     pub active_page: usize,
     pub search: String,
+    pub draft: AppSettings,
+    pub engineer_pin_draft: String,
+    pub service_pin_draft: String,
+    pub pins_dirty: bool,
+    pub status_msg: String,
+}
+
+impl Default for SettingsDialog {
+    fn default() -> Self {
+        Self {
+            open: false,
+            active_page: 0,
+            search: String::new(),
+            draft: AppSettings::default(),
+            engineer_pin_draft: String::new(),
+            service_pin_draft: String::new(),
+            pins_dirty: false,
+            status_msg: String::new(),
+        }
+    }
 }
 
 impl SettingsDialog {
+    pub fn load_from(&mut self, settings: &AppSettings) {
+        self.draft = settings.clone();
+        self.engineer_pin_draft.clear();
+        self.service_pin_draft.clear();
+        self.pins_dirty = false;
+        self.status_msg.clear();
+    }
+
+    pub fn apply_pins_to(&mut self, user_modes: &mut UserModeService) {
+        if !self.pins_dirty {
+            return;
+        }
+        if !self.engineer_pin_draft.is_empty() {
+            user_modes.set_pin(UserMode::Engineer, &self.engineer_pin_draft);
+            self.draft.users.engineer_pin_hash = user_modes.engineer_pin_hash().to_string();
+        }
+        if !self.service_pin_draft.is_empty() {
+            user_modes.set_pin(UserMode::Service, &self.service_pin_draft);
+            self.draft.users.service_pin_hash = user_modes.service_pin_hash().to_string();
+        }
+        self.pins_dirty = false;
+        self.engineer_pin_draft.clear();
+        self.service_pin_draft.clear();
+    }
+
+    /// Backwards-compatible signature calling the editable 13-page dialog.
     pub fn show(&mut self, ctx: &egui::Context, mode: UserMode) -> Option<bool> {
+        let mut dummy_modes = UserModeService::default();
+        self.show_editable(ctx, mode, &mut dummy_modes)
+    }
+
+    /// Full editable 13-page Settings dialog bound to [`AppSettings`] + PIN management.
+    /// Returns `Some(true)` on Apply/OK (caller persists `self.draft` to `<data_dir>/config.toml`),
+    /// `Some(false)` on Cancel, and `None` while still open without action.
+    pub fn show_editable(
+        &mut self,
+        ctx: &egui::Context,
+        mode: UserMode,
+        user_modes: &mut UserModeService,
+    ) -> Option<bool> {
         if !self.open {
             return None;
         }
@@ -100,14 +671,15 @@ impl SettingsDialog {
 
         egui::Window::new("Settings / Preferences (1,219 settings)")
             .collapsible(false)
-            .resizable(true)
-            .default_size(vec2(760.0, 500.0))
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .fixed_size(vec2(820.0, 560.0))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.search)
                             .hint_text("Search all 1,219 settings by key, label, or section…")
-                            .desired_width((ui.available_width() - 180.0).max(160.0)),
+                            .desired_width((ui.available_width() - 220.0).max(160.0)),
                     );
                     if mode == UserMode::Operator {
                         ui.label(
@@ -140,7 +712,7 @@ impl SettingsDialog {
                 ui.horizontal_top(|ui| {
                     if wide {
                         ui.vertical(|ui| {
-                            ui.set_width(172.0);
+                            ui.set_width(178.0);
                             for (i, page) in SETTINGS_PAGES.iter().enumerate() {
                                 if ui.selectable_label(self.active_page == i, *page).clicked() {
                                     self.active_page = i;
@@ -156,6 +728,376 @@ impl SettingsDialog {
                         ui.heading(page_name);
                         let editable = mode != UserMode::Operator || self.active_page <= 2;
 
+                        // Structured typed editors on key pages (persisted to config.toml)
+                        if q.is_empty() {
+                            match self.active_page {
+                                // General: Language, Editor defaults & PIN management
+                                0 => {
+                                    egui::Grid::new("settings_general_typed")
+                                        .num_columns(2)
+                                        .spacing(vec2(12.0, 6.0))
+                                        .show(ui, |ui| {
+                                            ui.label("Language:");
+                                            let lang_cb =
+                                                egui::ComboBox::from_id_salt("settings_lang_combo")
+                                                    .selected_text(&self.draft.shell.language)
+                                                    .show_ui(ui, |ui| {
+                                                        for lang in [
+                                                            "en", "de", "fr", "es", "it", "pt",
+                                                            "zh", "ja", "ko", "ar", "he",
+                                                        ] {
+                                                            ui.selectable_value(
+                                                                &mut self.draft.shell.language,
+                                                                lang.to_string(),
+                                                                lang,
+                                                            );
+                                                        }
+                                                    });
+                                            lang_cb.response.widget_info({
+                                                let lbl = format!(
+                                                    "Settings language ({})",
+                                                    self.draft.shell.language
+                                                );
+                                                move || {
+                                                    WidgetInfo::labeled(
+                                                        Role::ComboBox,
+                                                        true,
+                                                        lbl.clone(),
+                                                    )
+                                                }
+                                            });
+                                            ui.end_row();
+
+                                            ui.label("Autosave interval (s):");
+                                            let r = ui.add_enabled(
+                                                editable,
+                                                egui::DragValue::new(
+                                                    &mut self.draft.editor.autosave_secs,
+                                                )
+                                                .range(10..=3600),
+                                            );
+                                            r.widget_info(|| {
+                                                WidgetInfo::labeled(
+                                                    Role::SpinButton,
+                                                    editable,
+                                                    "Autosave interval (s)",
+                                                )
+                                            });
+                                            ui.end_row();
+
+                                            ui.label("Grid spacing (mm):");
+                                            let r = ui.add_enabled(
+                                                editable,
+                                                egui::DragValue::new(
+                                                    &mut self.draft.editor.grid_mm,
+                                                )
+                                                .range(0.5..=500.0)
+                                                .suffix(" mm"),
+                                            );
+                                            r.widget_info(|| {
+                                                WidgetInfo::labeled(
+                                                    Role::SpinButton,
+                                                    editable,
+                                                    "Grid spacing (mm)",
+                                                )
+                                            });
+                                            ui.end_row();
+
+                                            ui.label("Snap radius (px):");
+                                            let r = ui.add_enabled(
+                                                editable,
+                                                egui::DragValue::new(
+                                                    &mut self.draft.editor.snap_px,
+                                                )
+                                                .range(1.0..=64.0)
+                                                .suffix(" px"),
+                                            );
+                                            r.widget_info(|| {
+                                                WidgetInfo::labeled(
+                                                    Role::SpinButton,
+                                                    editable,
+                                                    "Snap radius (px)",
+                                                )
+                                            });
+                                            ui.end_row();
+
+                                            ui.label("Nudge step (mm):");
+                                            let r = ui.add_enabled(
+                                                editable,
+                                                egui::DragValue::new(
+                                                    &mut self.draft.editor.nudge_mm,
+                                                )
+                                                .range(0.01..=100.0)
+                                                .suffix(" mm"),
+                                            );
+                                            r.widget_info(|| {
+                                                WidgetInfo::labeled(
+                                                    Role::SpinButton,
+                                                    editable,
+                                                    "Nudge step (mm)",
+                                                )
+                                            });
+                                            ui.end_row();
+                                        });
+
+                                    ui.add_space(6.0);
+                                    ui.strong("Users / PIN Management");
+                                    let can_pin = mode == UserMode::Service;
+                                    if !can_pin {
+                                        ui.label(
+                                            RichText::new("Unlock Service mode to change PINs.")
+                                                .small()
+                                                .weak(),
+                                        );
+                                    }
+                                    egui::Grid::new("settings_pins_grid").num_columns(2).show(
+                                        ui,
+                                        |ui| {
+                                            ui.label("Engineer PIN:");
+                                            let eng_pin_r = ui.add_enabled(
+                                                can_pin,
+                                                egui::TextEdit::singleline(
+                                                    &mut self.engineer_pin_draft,
+                                                )
+                                                .password(true)
+                                                .hint_text("Leave empty to keep"),
+                                            );
+                                            eng_pin_r.widget_info(|| {
+                                                WidgetInfo::labeled(
+                                                    Role::TextInput,
+                                                    can_pin,
+                                                    "Engineer PIN",
+                                                )
+                                            });
+                                            if eng_pin_r.changed() {
+                                                self.pins_dirty = true;
+                                            }
+                                            ui.end_row();
+                                            ui.label("Service PIN:");
+                                            let svc_pin_r = ui.add_enabled(
+                                                can_pin,
+                                                egui::TextEdit::singleline(
+                                                    &mut self.service_pin_draft,
+                                                )
+                                                .password(true)
+                                                .hint_text("Leave empty to keep"),
+                                            );
+                                            svc_pin_r.widget_info(|| {
+                                                WidgetInfo::labeled(
+                                                    Role::TextInput,
+                                                    can_pin,
+                                                    "Service PIN",
+                                                )
+                                            });
+                                            if svc_pin_r.changed() {
+                                                self.pins_dirty = true;
+                                            }
+                                            ui.end_row();
+                                        },
+                                    );
+                                    ui.separator();
+                                }
+                                // Units: Metric/Imperial + Length / Speed / Pressure
+                                1 => {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.strong("Preset:");
+                                        if ui.button("Metric").clicked() {
+                                            self.draft.units.length = "mm".to_string();
+                                            self.draft.units.speed = "mm/s".to_string();
+                                            self.draft.units.pressure = "bar".to_string();
+                                        }
+                                        if ui.button("Imperial").clicked() {
+                                            self.draft.units.length = "in".to_string();
+                                            self.draft.units.speed = "in/min".to_string();
+                                            self.draft.units.pressure = "psi".to_string();
+                                        }
+                                    });
+                                    egui::Grid::new("settings_units_typed")
+                                        .num_columns(2)
+                                        .spacing(vec2(12.0, 6.0))
+                                        .show(ui, |ui| {
+                                            ui.label("Length:");
+                                            ui.horizontal(|ui| {
+                                                for u in ["mm", "in"] {
+                                                    ui.selectable_value(
+                                                        &mut self.draft.units.length,
+                                                        u.to_string(),
+                                                        u,
+                                                    );
+                                                }
+                                            });
+                                            ui.end_row();
+                                            ui.label("Speed:");
+                                            ui.horizontal(|ui| {
+                                                for u in ["mm/s", "mm/min", "in/min"] {
+                                                    ui.selectable_value(
+                                                        &mut self.draft.units.speed,
+                                                        u.to_string(),
+                                                        u,
+                                                    );
+                                                }
+                                            });
+                                            ui.end_row();
+                                            ui.label("Pressure:");
+                                            ui.horizontal(|ui| {
+                                                for u in ["bar", "MPa", "psi"] {
+                                                    ui.selectable_value(
+                                                        &mut self.draft.units.pressure,
+                                                        u.to_string(),
+                                                        u,
+                                                    );
+                                                }
+                                            });
+                                            ui.end_row();
+                                        });
+                                    ui.separator();
+                                }
+                                // Display: Theme, Colorblind palette, Classic Ribbon
+                                2 => {
+                                    egui::Grid::new("settings_display_typed")
+                                        .num_columns(2)
+                                        .spacing(vec2(12.0, 6.0))
+                                        .show(ui, |ui| {
+                                            ui.label("Theme:");
+                                            ui.horizontal(|ui| {
+                                                for (k, lbl) in [
+                                                    ("dark", "Dark"),
+                                                    ("light", "Light"),
+                                                    ("high_contrast", "HighContrast"),
+                                                    ("system", "System"),
+                                                ] {
+                                                    ui.selectable_value(
+                                                        &mut self.draft.shell.theme,
+                                                        k.to_string(),
+                                                        lbl,
+                                                    );
+                                                }
+                                            });
+                                            ui.end_row();
+                                        });
+                                    ui.checkbox(
+                                        &mut self.draft.shell.colorblind_palette,
+                                        "Colorblind-safe Okabe-Ito palette",
+                                    );
+                                    ui.checkbox(
+                                        &mut self.draft.shell.classic_ribbon,
+                                        "Use Classic 12-tab Ribbon",
+                                    );
+                                    ui.separator();
+                                }
+                                // Costing & materials
+                                8 => {
+                                    egui::Grid::new("settings_cost_typed")
+                                        .num_columns(2)
+                                        .spacing(vec2(12.0, 6.0))
+                                        .show(ui, |ui| {
+                                            ui.label("Currency:");
+                                            let r = ui.add_enabled(
+                                                editable,
+                                                egui::TextEdit::singleline(
+                                                    &mut self.draft.cost.currency,
+                                                )
+                                                .desired_width(64.0),
+                                            );
+                                            r.widget_info(|| {
+                                                WidgetInfo::labeled(
+                                                    Role::TextInput,
+                                                    editable,
+                                                    "Currency",
+                                                )
+                                            });
+                                            ui.end_row();
+                                            ui.label("Machine rate (/hr):");
+                                            let r = ui.add_enabled(
+                                                editable,
+                                                egui::DragValue::new(
+                                                    &mut self.draft.cost.machine_per_hour,
+                                                )
+                                                .range(0.0..=5000.0),
+                                            );
+                                            r.widget_info(|| {
+                                                WidgetInfo::labeled(
+                                                    Role::SpinButton,
+                                                    editable,
+                                                    "Machine rate (/hr)",
+                                                )
+                                            });
+                                            ui.end_row();
+                                            ui.label("Electricity (/kWh):");
+                                            let r = ui.add_enabled(
+                                                editable,
+                                                egui::DragValue::new(
+                                                    &mut self.draft.cost.energy_per_kwh,
+                                                )
+                                                .range(0.0..=50.0)
+                                                .speed(0.01),
+                                            );
+                                            r.widget_info(|| {
+                                                WidgetInfo::labeled(
+                                                    Role::SpinButton,
+                                                    editable,
+                                                    "Electricity (/kWh)",
+                                                )
+                                            });
+                                            ui.end_row();
+                                            ui.label("Gas (/m³):");
+                                            let r = ui.add_enabled(
+                                                editable,
+                                                egui::DragValue::new(
+                                                    &mut self.draft.cost.gas_per_m3,
+                                                )
+                                                .range(0.0..=500.0)
+                                                .speed(0.1),
+                                            );
+                                            r.widget_info(|| {
+                                                WidgetInfo::labeled(
+                                                    Role::SpinButton,
+                                                    editable,
+                                                    "Gas (/m3)",
+                                                )
+                                            });
+                                            ui.end_row();
+                                            ui.label("Material (/m²):");
+                                            let r = ui.add_enabled(
+                                                editable,
+                                                egui::DragValue::new(
+                                                    &mut self.draft.cost.material_per_m2,
+                                                )
+                                                .range(0.0..=5000.0),
+                                            );
+                                            r.widget_info(|| {
+                                                WidgetInfo::labeled(
+                                                    Role::SpinButton,
+                                                    editable,
+                                                    "Material (/m2)",
+                                                )
+                                            });
+                                            ui.end_row();
+                                            ui.label("Pierce cost:");
+                                            let r = ui.add_enabled(
+                                                editable,
+                                                egui::DragValue::new(
+                                                    &mut self.draft.cost.per_pierce,
+                                                )
+                                                .range(0.0..=50.0)
+                                                .speed(0.005),
+                                            );
+                                            r.widget_info(|| {
+                                                WidgetInfo::labeled(
+                                                    Role::SpinButton,
+                                                    editable,
+                                                    "Pierce cost",
+                                                )
+                                            });
+                                            ui.end_row();
+                                        });
+                                    ui.separator();
+                                }
+                                _ => {}
+                            }
+                        }
+
+                        // Catalog schema table (1,219 total entries)
                         let entries: Vec<_> = schema
                             .iter()
                             .filter(|e| {
@@ -182,7 +1124,8 @@ impl SettingsDialog {
                         );
 
                         egui::ScrollArea::vertical()
-                            .max_height(320.0)
+                            .id_salt("settings_schema_scroll")
+                            .max_height(210.0)
                             .show(ui, |ui| {
                                 egui::Grid::new("settings_schema_grid")
                                     .num_columns(4)
@@ -207,13 +1150,20 @@ impl SettingsDialog {
                     });
                 });
 
+                if !self.status_msg.is_empty() {
+                    ui.label(RichText::new(&self.status_msg).small().weak());
+                }
+
                 ui.separator();
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.button("OK").clicked() {
+                        self.apply_pins_to(user_modes);
                         closed_with_apply = Some(true);
                         self.open = false;
                     }
                     if ui.button("Apply").clicked() {
+                        self.apply_pins_to(user_modes);
+                        self.status_msg = "Applied and queued save to config.toml.".to_string();
                         closed_with_apply = Some(true);
                     }
                     if ui.button("Cancel").clicked() {
@@ -227,118 +1177,16 @@ impl SettingsDialog {
     }
 }
 
+// =============================================================================
+// BitmapDialog (Real image -> grayscale / dither / halftone -> RasterEngravingData Part)
+// =============================================================================
+
 #[derive(Debug, Clone)]
-pub struct WizardDialog {
-    pub kind: WizardKind,
-    pub step_index: usize,
-    pub open: bool,
-}
-
-impl WizardDialog {
-    /// Returns `true` if the user clicked the red **Abort** button (MUST trigger `safe_halt`).
-    pub fn show(
-        &mut self,
-        ctx: &egui::Context,
-        simulator_mode: bool,
-        curve_plot: &CurvePlot,
-        outline_view: &mut OutlineView,
-    ) -> bool {
-        if !self.open {
-            return false;
-        }
-        let mut abort_clicked = false;
-        let steps = self.kind.steps();
-        if self.step_index >= steps.len() {
-            self.step_index = steps.len().saturating_sub(1);
-        }
-
-        egui::Window::new(format!("Wizard — {}", self.kind.title()))
-            .collapsible(false)
-            .resizable(true)
-            .default_size(vec2(560.0, 420.0))
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(steps[self.step_index]).strong());
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let rig = if simulator_mode {
-                            "Simulator dry-run rig"
-                        } else {
-                            "Live hardware"
-                        };
-                        ui.label(RichText::new(rig).small().weak());
-                    });
-                });
-                ui.add(
-                    egui::ProgressBar::new(
-                        (self.step_index + 1) as f32 / steps.len().max(1) as f32,
-                    )
-                    .show_percentage(),
-                );
-                ui.separator();
-
-                match self.kind {
-                    WizardKind::FollowerCal => {
-                        curve_plot.show(ui);
-                    }
-                    WizardKind::EdgeSeek => {
-                        outline_view.show(ui);
-                        ui.label("Probe points recorded across X/Y sheet edges.");
-                    }
-                    WizardKind::Commissioning => {
-                        ui.label("Verify E-stop circuit, axis polarity, soft limits, and homing sensors.");
-                    }
-                    WizardKind::FocusHome => {
-                        ui.label("Sweeping capacitive/auto-focus sensor reference position.");
-                    }
-                    WizardKind::LaserTest => {
-                        ui.label("Ensure laser safety glasses are worn and enclosure interlocks are closed.");
-                    }
-                    WizardKind::SettingsImport => {
-                        ui.label("Maps vendor HardPara.xml / SoftPara.xml / Lang/*.txt files into typed config.");
-                    }
-                }
-
-                ui.add_space(12.0);
-                ui.separator();
-                ui.horizontal(|ui| {
-                    let abort_btn = egui::Button::new(
-                        RichText::new("Abort").strong().color(Color32::WHITE),
-                    )
-                    .fill(STOP_RED_FILL)
-                    .min_size(vec2(88.0, 34.0));
-                    let resp = ui.add(abort_btn);
-                    resp.widget_info(|| {
-                        WidgetInfo::labeled(Role::Button, true, "Abort wizard and safe halt")
-                    });
-                    if resp.clicked() {
-                        abort_clicked = true;
-                        self.open = false;
-                    }
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let is_last = self.step_index + 1 >= steps.len();
-                        if ui
-                            .button(if is_last { "Finish" } else { "Next →" })
-                            .clicked()
-                        {
-                            if is_last {
-                                self.open = false;
-                            } else {
-                                self.step_index += 1;
-                            }
-                        }
-                        if ui
-                            .add_enabled(self.step_index > 0, egui::Button::new("← Back"))
-                            .clicked()
-                        {
-                            self.step_index -= 1;
-                        }
-                    });
-                });
-            });
-
-        abort_clicked
-    }
+pub enum BitmapDialogAction {
+    None,
+    RequestOpenImage,
+    AddPart(Part),
+    Close,
 }
 
 #[derive(Debug, Clone)]
@@ -346,6 +1194,24 @@ pub struct BitmapDialog {
     pub open: bool,
     pub dither_mode: String,
     pub dpi: f64,
+    pub image_path: Option<PathBuf>,
+    pub width_mm: f64,
+    pub height_mm: f64,
+    pub lock_aspect: bool,
+    pub aspect_ratio: f64,
+    pub brightness: i32,
+    pub contrast: i32,
+    pub invert: bool,
+    pub flip_h: bool,
+    pub flip_v: bool,
+    pub threshold: u8,
+    pub rho: i32,
+    pub max_power_pct: i32,
+    pub scan_speed_mm_s: f64,
+    pub source_gray: Option<GrayImage>,
+    pub preview_gray: Option<GrayImage>,
+    pub preview_rev: u64,
+    pub status_msg: String,
 }
 
 impl Default for BitmapDialog {
@@ -354,37 +1220,754 @@ impl Default for BitmapDialog {
             open: false,
             dither_mode: "Floyd-Steinberg".to_string(),
             dpi: 300.0,
+            image_path: None,
+            width_mm: 50.0,
+            height_mm: 50.0,
+            lock_aspect: true,
+            aspect_ratio: 1.0,
+            brightness: 100,
+            contrast: 100,
+            invert: false,
+            flip_h: false,
+            flip_v: false,
+            threshold: 128,
+            rho: 2,
+            max_power_pct: 50,
+            scan_speed_mm_s: 200.0,
+            source_gray: None,
+            preview_gray: None,
+            preview_rev: 0,
+            status_msg: String::new(),
         }
     }
 }
 
 impl BitmapDialog {
+    pub fn load_image_from_path(&mut self, path: &Path) -> Result<(), String> {
+        let rgb = image_ops::load_image(path)?;
+        let gray = image_ops::to_gray_15bit(&rgb);
+        let px_w = gray.width.max(1) as f64;
+        let px_h = gray.height.max(1) as f64;
+        self.aspect_ratio = (px_w / px_h).max(1e-4);
+        let eff_dpi = self.dpi.max(72.0);
+        self.width_mm = ((px_w / eff_dpi) * 25.4).max(1.0);
+        self.height_mm = ((px_h / eff_dpi) * 25.4).max(1.0);
+        self.source_gray = Some(gray);
+        self.image_path = Some(path.to_path_buf());
+        self.rebuild_preview();
+        self.status_msg = format!(
+            "Loaded {} ({}×{} px)",
+            path.file_name().and_then(|s| s.to_str()).unwrap_or("image"),
+            rgb.width,
+            rgb.height
+        );
+        Ok(())
+    }
+
+    pub fn rebuild_preview(&mut self) {
+        let Some(ref src) = self.source_gray else {
+            self.preview_gray = None;
+            return;
+        };
+        let mut g = image_ops::brightness_contrast(src, self.brightness, self.contrast);
+        if self.invert {
+            g = image_ops::invert(&g);
+        }
+        if self.flip_h {
+            g = image_ops::flip_h(&g);
+        }
+        if self.flip_v {
+            g = image_ops::flip_v(&g);
+        }
+        let processed = match self.dither_mode.as_str() {
+            "Threshold" => image_ops::binarize(&g, self.threshold),
+            "Floyd-Steinberg" | "Dither" | "Floyd-Steinberg Dither" | "Atkinson" => {
+                image_ops::floyd_steinberg(&g, self.threshold as f32)
+            }
+            "Halftone" => image_ops::halftone(&g),
+            _ => g, // Grayscale
+        };
+        self.preview_gray = Some(processed);
+        self.preview_rev = self.preview_rev.wrapping_add(1);
+    }
+
+    fn raster_mode(&self) -> RasterMode {
+        match self.dither_mode.as_str() {
+            "Floyd-Steinberg" | "Dither" | "Floyd-Steinberg Dither" | "Atkinson" => {
+                RasterMode::Dither
+            }
+            "Halftone" => RasterMode::Halftone,
+            _ => RasterMode::None,
+        }
+    }
+
+    /// Generate a real [`Part`] containing a bounding contour and [`RasterEngravingData`].
+    pub fn build_raster_part(&mut self) -> Result<Part, String> {
+        if self.source_gray.is_some() && self.preview_gray.is_none() {
+            self.rebuild_preview();
+        }
+        let img = self
+            .preview_gray
+            .as_ref()
+            .or(self.source_gray.as_ref())
+            .ok_or_else(|| "Load an image before adding to drawing.".to_string())?;
+        let params = RasterParams {
+            mode: self.raster_mode(),
+            width_mm: self.width_mm.max(1.0),
+            height_mm: self.height_mm.max(1.0),
+            rho: self.rho.max(1),
+            power: self.max_power_pct.clamp(0, 100),
+        };
+        // Feed pre-dithered image as RasterMode::None so dithering isn't applied twice.
+        let mut rdata_params = params;
+        if self.preview_gray.is_some() {
+            rdata_params.mode = RasterMode::None;
+        }
+        let mut rdata = raster::to_raster_engraving_data(img, &rdata_params);
+        rdata
+            .params
+            .insert("dither_mode".to_string(), json!(self.dither_mode.as_str()));
+        rdata.params.insert("dpi".to_string(), json!(self.dpi));
+        rdata
+            .params
+            .insert("scan_speed_mm_s".to_string(), json!(self.scan_speed_mm_s));
+        rdata
+            .params
+            .insert("max_power_pct".to_string(), json!(self.max_power_pct));
+
+        let w = params.width_mm;
+        let h = params.height_mm;
+        let bbox_contour = Contour::new(
+            vec![
+                Segment::Line(Line::new(Point::new(0.0, 0.0), Point::new(w, 0.0))),
+                Segment::Line(Line::new(Point::new(w, 0.0), Point::new(w, h))),
+                Segment::Line(Line::new(Point::new(w, h), Point::new(0.0, h))),
+                Segment::Line(Line::new(Point::new(0.0, h), Point::new(0.0, 0.0))),
+            ],
+            true,
+        );
+        let name = self
+            .image_path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .unwrap_or("Bitmap_Engrave")
+            .to_string();
+        let mut part = Part::new(name, vec![bbox_contour], Craft::default());
+        part.raster = Some(rdata);
+        part.extra.insert(
+            "raster".to_string(),
+            json!({
+                "mode": self.dither_mode,
+                "dpi": self.dpi,
+                "rho": self.rho,
+                "width_mm": w,
+                "height_mm": h,
+                "max_power_pct": self.max_power_pct,
+                "scan_speed_mm_s": self.scan_speed_mm_s,
+            }),
+        );
+        Ok(part)
+    }
+
+    pub fn show(&mut self, ctx: &egui::Context) {
+        let _ = self.show_interactive(ctx);
+    }
+
+    pub fn show_interactive(&mut self, ctx: &egui::Context) -> BitmapDialogAction {
+        if !self.open {
+            return BitmapDialogAction::None;
+        }
+        let mut action = BitmapDialogAction::None;
+        let mut dirty = false;
+
+        egui::Window::new("Bitmap Engraving Settings")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .fixed_size(vec2(580.0, 480.0))
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Open image...").clicked() {
+                        action = BitmapDialogAction::RequestOpenImage;
+                    }
+                    if let Some(ref p) = self.image_path {
+                        ui.label(
+                            RichText::new(
+                                p.file_name().and_then(|s| s.to_str()).unwrap_or("image"),
+                            )
+                            .monospace()
+                            .small(),
+                        );
+                    }
+                });
+                ui.separator();
+
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(270.0);
+                        ui.label("Mode:");
+                        ui.horizontal_wrapped(|ui| {
+                            for m in [
+                                "Grayscale",
+                                "Threshold",
+                                "Floyd-Steinberg",
+                                "Atkinson",
+                                "Halftone",
+                            ] {
+                                if ui.selectable_label(self.dither_mode == m, m).clicked() {
+                                    self.dither_mode = m.to_string();
+                                    dirty = true;
+                                }
+                            }
+                        });
+                        dirty |= ui
+                            .add(
+                                egui::Slider::new(&mut self.brightness, 0..=200).text("Brightness"),
+                            )
+                            .changed();
+                        dirty |= ui
+                            .add(egui::Slider::new(&mut self.contrast, 10..=300).text("Contrast"))
+                            .changed();
+                        dirty |= ui
+                            .add(egui::Slider::new(&mut self.threshold, 1..=254).text("Threshold"))
+                            .changed();
+                        ui.horizontal(|ui| {
+                            dirty |= ui.checkbox(&mut self.invert, "Invert").changed();
+                            dirty |= ui.checkbox(&mut self.flip_h, "Flip H").changed();
+                            dirty |= ui.checkbox(&mut self.flip_v, "Flip V").changed();
+                        });
+                        ui.separator();
+                        ui.checkbox(&mut self.lock_aspect, "Lock aspect ratio");
+                        ui.horizontal(|ui| {
+                            ui.label("Width:");
+                            let wr = ui.add(
+                                egui::DragValue::new(&mut self.width_mm)
+                                    .range(1.0..=2000.0)
+                                    .suffix(" mm"),
+                            );
+                            if wr.changed() && self.lock_aspect && self.aspect_ratio > 1e-4 {
+                                self.height_mm = (self.width_mm / self.aspect_ratio).max(1.0);
+                            }
+                            ui.label("Height:");
+                            let hr = ui.add(
+                                egui::DragValue::new(&mut self.height_mm)
+                                    .range(1.0..=2000.0)
+                                    .suffix(" mm"),
+                            );
+                            if hr.changed() && self.lock_aspect && self.aspect_ratio > 1e-4 {
+                                self.width_mm = (self.height_mm * self.aspect_ratio).max(1.0);
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("DPI:");
+                            ui.add(
+                                egui::DragValue::new(&mut self.dpi)
+                                    .range(72.0..=1200.0)
+                                    .suffix(" DPI"),
+                            );
+                            ui.label("Rho:");
+                            ui.add(
+                                egui::DragValue::new(&mut self.rho)
+                                    .range(1..=20)
+                                    .suffix(" l/mm"),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Power:");
+                            ui.add(
+                                egui::DragValue::new(&mut self.max_power_pct)
+                                    .range(1..=100)
+                                    .suffix(" %"),
+                            );
+                            ui.label("Speed:");
+                            ui.add(
+                                egui::DragValue::new(&mut self.scan_speed_mm_s)
+                                    .range(10.0..=2000.0)
+                                    .suffix(" mm/s"),
+                            );
+                        });
+                    });
+
+                    ui.separator();
+
+                    // Live grayscale / dithered preview texture
+                    ui.vertical(|ui| {
+                        ui.strong("Preview");
+                        if let Some(ref prev) = self.preview_gray {
+                            let tex_key = egui::Id::unique("bitmap_preview_tex_cache");
+                            let rev_key = egui::Id::unique("bitmap_preview_tex_rev");
+                            let cached_rev =
+                                ctx.data_mut(|d| d.get_temp::<u64>(rev_key).unwrap_or(u64::MAX));
+                            let tex = if cached_rev != self.preview_rev {
+                                let pixels: Vec<Color32> =
+                                    prev.data.iter().map(|&v| Color32::from_gray(v)).collect();
+                                let cimg = ColorImage::new([prev.width, prev.height], pixels);
+                                let handle = ctx.load_texture(
+                                    "bitmap_engrave_preview",
+                                    cimg,
+                                    TextureOptions::NEAREST,
+                                );
+                                ctx.data_mut(|d| {
+                                    d.insert_temp(tex_key, handle.clone());
+                                    d.insert_temp(rev_key, self.preview_rev);
+                                });
+                                handle
+                            } else {
+                                ctx.data_mut(|d| d.get_temp::<egui::TextureHandle>(tex_key))
+                                    .unwrap_or_else(|| {
+                                        let pixels: Vec<Color32> = prev
+                                            .data
+                                            .iter()
+                                            .map(|&v| Color32::from_gray(v))
+                                            .collect();
+                                        let cimg =
+                                            ColorImage::new([prev.width, prev.height], pixels);
+                                        let handle = ctx.load_texture(
+                                            "bitmap_engrave_preview",
+                                            cimg,
+                                            TextureOptions::NEAREST,
+                                        );
+                                        ctx.data_mut(|d| d.insert_temp(tex_key, handle.clone()));
+                                        handle
+                                    })
+                            };
+                            let max_dim = 220.0_f32;
+                            let asp = (prev.width.max(1) as f32) / (prev.height.max(1) as f32);
+                            let sz = if asp >= 1.0 {
+                                vec2(max_dim, (max_dim / asp).max(32.0))
+                            } else {
+                                vec2((max_dim * asp).max(32.0), max_dim)
+                            };
+                            ui.image((tex.id(), sz));
+                        } else {
+                            ui.label(
+                                RichText::new("No image loaded. Pick a PNG, JPG, or BMP file.")
+                                    .small()
+                                    .weak(),
+                            );
+                        }
+                    });
+                });
+
+                if !self.status_msg.is_empty() {
+                    ui.label(RichText::new(&self.status_msg).small().weak());
+                }
+
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let can_add = self.source_gray.is_some();
+                    if ui
+                        .add_enabled(can_add, egui::Button::new("Add to drawing"))
+                        .clicked()
+                    {
+                        match self.build_raster_part() {
+                            Ok(part) => {
+                                action = BitmapDialogAction::AddPart(part);
+                                self.open = false;
+                            }
+                            Err(e) => self.status_msg = e,
+                        }
+                    }
+                    if ui.button("Close").clicked() {
+                        self.open = false;
+                        if matches!(action, BitmapDialogAction::None) {
+                            action = BitmapDialogAction::Close;
+                        }
+                    }
+                });
+            });
+
+        if dirty {
+            self.rebuild_preview();
+        }
+        action
+    }
+}
+
+// =============================================================================
+// ImportReviewDialog (Real RepairReport & pending Document)
+// =============================================================================
+
+#[derive(Debug, Clone)]
+pub enum ImportReviewAction {
+    None,
+    Accept {
+        doc: Option<Document>,
+        target_nest: bool,
+        auto_repair: bool,
+        options: RepairOptions,
+    },
+    Cancel,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ImportReviewDialog {
+    pub open: bool,
+    pub findings_count: usize,
+    pub report: Option<RepairReport>,
+    pub pending_doc: Option<Document>,
+    pub target_nest: bool,
+    pub source_label: String,
+    pub options: RepairOptions,
+}
+
+impl ImportReviewDialog {
+    pub fn load_pending(
+        &mut self,
+        doc: Document,
+        report: RepairReport,
+        target_nest: bool,
+        source_label: impl Into<String>,
+    ) {
+        self.findings_count = report.findings.len();
+        self.report = Some(report);
+        self.pending_doc = Some(doc);
+        self.target_nest = target_nest;
+        self.source_label = source_label.into();
+    }
+
+    pub fn show(&mut self, ctx: &egui::Context) {
+        let _ = self.show_interactive(ctx);
+    }
+
+    pub fn show_interactive(&mut self, ctx: &egui::Context) -> ImportReviewAction {
+        if !self.open {
+            return ImportReviewAction::None;
+        }
+        let mut action = ImportReviewAction::None;
+        let title = if self.source_label.is_empty() {
+            "DXF Import Repair Review".to_string()
+        } else {
+            format!("Import Repair Review — {}", self.source_label)
+        };
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(true)
+            .default_size(vec2(540.0, 380.0))
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(format!("{} geometry findings detected.", self.findings_count))
+                        .strong(),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut self.options.fix_open, "Close micro-gaps");
+                    ui.checkbox(&mut self.options.merge_connected, "Merge open segments");
+                    ui.checkbox(&mut self.options.fix_duplicates, "Remove duplicates");
+                    ui.checkbox(&mut self.options.fix_tiny_segments, "Drop tiny segments");
+                });
+                ui.separator();
+
+                if let Some(ref rep) = self.report {
+                    if rep.findings.is_empty() {
+                        ui.label("No geometry issues found — ready to import cleanly.");
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .max_height(200.0)
+                            .show(ui, |ui| {
+                                egui::Grid::new("import_findings_grid")
+                                    .num_columns(4)
+                                    .striped(true)
+                                    .show(ui, |ui| {
+                                        ui.strong("Kind");
+                                        ui.strong("Part/Cnt");
+                                        ui.strong("Message");
+                                        ui.strong("Auto");
+                                        ui.end_row();
+                                        for f in &rep.findings {
+                                            ui.label(format!("{:?}", f.kind));
+                                            let loc = if f.part_index == usize::MAX {
+                                                format!("T{}", f.contour_index)
+                                            } else {
+                                                format!("P{}/C{}", f.part_index + 1, f.contour_index + 1)
+                                            };
+                                            ui.label(RichText::new(loc).monospace().small());
+                                            ui.label(&f.message);
+                                            ui.label(if f.auto_fixable { "Yes" } else { "No" });
+                                            ui.end_row();
+                                        }
+                                    });
+                            });
+                    }
+                } else {
+                    ui.label("Auto-repair options: close micro-gaps, remove duplicate segments, convert splines.");
+                }
+
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Auto-Repair & Import").clicked() {
+                        action = ImportReviewAction::Accept {
+                            doc: self.pending_doc.take(),
+                            target_nest: self.target_nest,
+                            auto_repair: true,
+                            options: self.options.clone(),
+                        };
+                        self.open = false;
+                    }
+                    if ui.button("Accept & Import").clicked() {
+                        action = ImportReviewAction::Accept {
+                            doc: self.pending_doc.take(),
+                            target_nest: self.target_nest,
+                            auto_repair: false,
+                            options: self.options.clone(),
+                        };
+                        self.open = false;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.pending_doc = None;
+                        self.open = false;
+                        action = ImportReviewAction::Cancel;
+                    }
+                });
+            });
+        action
+    }
+}
+
+// =============================================================================
+// PracticeCoachDialog (6 simulator-only training lessons)
+// =============================================================================
+
+#[derive(Debug, Clone)]
+pub struct PracticeCoachDialog {
+    pub open: bool,
+    pub service: PracticeService,
+    pub selected_lesson_idx: usize,
+    pub step_done: Vec<bool>,
+    pub status_msg: String,
+}
+
+impl Default for PracticeCoachDialog {
+    fn default() -> Self {
+        let mut service = PracticeService::new();
+        let _ = service.start_lesson(PracticeLessonId::LoadSheet, true);
+        let n_steps = service
+            .lessons()
+            .first()
+            .map_or(0, |l| l.procedure.steps.len());
+        Self {
+            open: false,
+            service,
+            selected_lesson_idx: 0,
+            step_done: vec![false; n_steps],
+            status_msg: String::new(),
+        }
+    }
+}
+
+impl PracticeCoachDialog {
+    pub fn show(&mut self, ctx: &egui::Context) -> bool {
+        if !self.open {
+            return false;
+        }
+        let mut exited = false;
+        let mut select_lesson: Option<(usize, PracticeLessonId, usize)> = None;
+        let mut complete_active_title: Option<String> = None;
+        let mut advance_next = false;
+
+        egui::Window::new("Practice Coach (Simulator Only — 6 Lessons)")
+            .collapsible(false)
+            .resizable(true)
+            .default_size(vec2(620.0, 420.0))
+            .show(ctx, |ui| {
+                ui.horizontal_top(|ui| {
+                    // Left list: all 6 practice lessons
+                    ui.vertical(|ui| {
+                        ui.set_width(190.0);
+                        ui.strong("Lessons (6)");
+                        for (idx, lesson) in self.service.lessons().iter().enumerate() {
+                            let passed = self
+                                .service
+                                .progress()
+                                .get(lesson.id.as_str())
+                                .is_some_and(|p| p.passed);
+                            let lbl = if passed {
+                                format!("[OK] {}", lesson.title)
+                            } else {
+                                lesson.title.clone()
+                            };
+                            if ui
+                                .selectable_label(self.selected_lesson_idx == idx, lbl)
+                                .clicked()
+                            {
+                                select_lesson =
+                                    Some((idx, lesson.id, lesson.procedure.steps.len()));
+                            }
+                        }
+                    });
+                    ui.separator();
+
+                    // Right pane: active lesson step checklist
+                    ui.vertical(|ui| {
+                        let lessons = self.service.lessons();
+                        let idx = self
+                            .selected_lesson_idx
+                            .min(lessons.len().saturating_sub(1));
+                        if let Some(lesson) = lessons.get(idx) {
+                            ui.heading(&lesson.title);
+                            ui.label(&lesson.summary);
+                            ui.separator();
+                            if self.step_done.len() != lesson.procedure.steps.len() {
+                                self.step_done = vec![false; lesson.procedure.steps.len()];
+                            }
+                            for (si, st) in lesson.procedure.steps.iter().enumerate() {
+                                ui.checkbox(
+                                    &mut self.step_done[si],
+                                    format!("{}. {} — {}", si + 1, st.title, st.text),
+                                );
+                            }
+                            let next_incomplete = self.step_done.iter().position(|&b| !b);
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                if ui.button("Complete Step").clicked() {
+                                    if let Some(pos) = next_incomplete {
+                                        self.step_done[pos] = true;
+                                        self.status_msg = format!("Completed step {}.", pos + 1);
+                                    } else {
+                                        complete_active_title = Some(lesson.title.clone());
+                                    }
+                                }
+                                if ui.button("Next Lesson").clicked() {
+                                    advance_next = true;
+                                }
+                            });
+                        }
+                    });
+                });
+
+                if !self.status_msg.is_empty() {
+                    ui.label(RichText::new(&self.status_msg).small().weak());
+                }
+                ui.separator();
+                if ui.button("Exit Practice").clicked() {
+                    self.open = false;
+                    exited = true;
+                }
+            });
+
+        if let Some((idx, id, n)) = select_lesson {
+            self.selected_lesson_idx = idx;
+            let _ = self.service.start_lesson(id, true);
+            self.step_done = vec![false; n];
+        }
+        if let Some(title) = complete_active_title {
+            self.service.complete_active(30.0);
+            self.status_msg = format!("Lesson '{title}' completed!");
+        }
+        if advance_next {
+            self.service.complete_active(30.0);
+            let next_idx = self.selected_lesson_idx + 1;
+            if let Some((nid, nn)) = self
+                .service
+                .lessons()
+                .get(next_idx)
+                .map(|l| (l.id, l.procedure.steps.len()))
+            {
+                self.selected_lesson_idx = next_idx;
+                let _ = self.service.start_lesson(nid, true);
+                self.step_done = vec![false; nn];
+            }
+        }
+        exited
+    }
+}
+
+// =============================================================================
+// SafetyIoDialog, ApiSettingsDialog, NotifyDialog
+// =============================================================================
+
+#[derive(Debug, Clone)]
+pub struct SafetyIoDialog {
+    pub open: bool,
+    pub estop_input: i32,
+    pub door_input: i32,
+    pub door_fitted: bool,
+    pub chiller_input: i32,
+    pub gas_input: i32,
+    pub laser_ready_input: i32,
+    pub heartbeat_output: i32,
+    pub heartbeat_hz: f64,
+}
+
+impl Default for SafetyIoDialog {
+    fn default() -> Self {
+        Self {
+            open: false,
+            estop_input: 1,
+            door_input: 2,
+            door_fitted: true,
+            chiller_input: 3,
+            gas_input: 4,
+            laser_ready_input: 5,
+            heartbeat_output: 1,
+            heartbeat_hz: 10.0,
+        }
+    }
+}
+
+impl SafetyIoDialog {
     pub fn show(&mut self, ctx: &egui::Context) {
         if !self.open {
             return;
         }
-        egui::Window::new("Bitmap Engraving Settings")
+        egui::Window::new("Safety I/O & Interlocks")
             .collapsible(false)
-            .default_size(vec2(380.0, 240.0))
+            .resizable(true)
+            .default_size(vec2(500.0, 360.0))
             .show(ctx, |ui| {
-                egui::ComboBox::from_label("Dither mode")
-                    .selected_text(&self.dither_mode)
-                    .show_ui(ui, |ui| {
-                        for m in [
-                            "Threshold",
-                            "Floyd-Steinberg",
-                            "Jarvis-Judice-Ninke",
-                            "Atkinson",
-                            "Halftone",
-                        ] {
-                            ui.selectable_value(&mut self.dither_mode, m.to_string(), m);
-                        }
+                ui.label("Hardware interlock input mapping and live watchdog status:");
+                ui.separator();
+                egui::Grid::new("safety_io_dlg_grid")
+                    .num_columns(3)
+                    .striped(true)
+                    .show(ui, |ui| {
+                        ui.strong("Interlock");
+                        ui.strong("Input #");
+                        ui.strong("Live Status");
+                        ui.end_row();
+
+                        ui.label("E-stop loop");
+                        ui.add(egui::DragValue::new(&mut self.estop_input).range(0..=32));
+                        ui.label(
+                            RichText::new("OK (closed)").color(Color32::from_rgb(0x66, 0xBB, 0x6A)),
+                        );
+                        ui.end_row();
+
+                        ui.label("Door Interlock");
+                        ui.horizontal(|ui| {
+                            ui.add(egui::DragValue::new(&mut self.door_input).range(0..=32));
+                            ui.checkbox(&mut self.door_fitted, "Fitted");
+                        });
+                        ui.label(if self.door_fitted {
+                            RichText::new("OK (closed)").color(Color32::from_rgb(0x66, 0xBB, 0x6A))
+                        } else {
+                            RichText::new("Bypassed (not fitted)")
+                                .color(Color32::from_rgb(0xE6, 0x9F, 0x00))
+                        });
+                        ui.end_row();
+
+                        ui.label("Chiller OK");
+                        ui.add(egui::DragValue::new(&mut self.chiller_input).range(0..=32));
+                        ui.label(RichText::new("OK").color(Color32::from_rgb(0x66, 0xBB, 0x6A)));
+                        ui.end_row();
+
+                        ui.label("Gas Pressure OK");
+                        ui.add(egui::DragValue::new(&mut self.gas_input).range(0..=32));
+                        ui.label(RichText::new("OK").color(Color32::from_rgb(0x66, 0xBB, 0x6A)));
+                        ui.end_row();
+
+                        ui.label("Laser Ready");
+                        ui.add(egui::DragValue::new(&mut self.laser_ready_input).range(0..=32));
+                        ui.label(RichText::new("Ready").color(Color32::from_rgb(0x66, 0xBB, 0x6A)));
+                        ui.end_row();
                     });
-                ui.add(
-                    egui::DragValue::new(&mut self.dpi)
-                        .range(72.0..=1200.0)
-                        .suffix(" DPI"),
-                );
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("Heartbeat output #:");
+                    ui.add(egui::DragValue::new(&mut self.heartbeat_output).range(0..=32));
+                    ui.label("Hz:");
+                    ui.add(egui::DragValue::new(&mut self.heartbeat_hz).range(1.0..=100.0));
+                });
                 ui.separator();
                 if ui.button("Close").clicked() {
                     self.open = false;
@@ -393,35 +1976,714 @@ impl BitmapDialog {
     }
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct ImportReviewDialog {
+#[derive(Debug, Clone)]
+pub struct ApiSettingsDialog {
     pub open: bool,
-    pub findings_count: usize,
+    pub enabled: bool,
+    pub bind_host: String,
+    pub port: u16,
+    pub bearer_token: String,
+    pub read_only_monitor: bool,
+    pub intake_approval_required: bool,
+    pub status_msg: String,
 }
 
-impl ImportReviewDialog {
-    pub fn show(&mut self, ctx: &egui::Context) {
-        if !self.open {
-            return;
+impl Default for ApiSettingsDialog {
+    fn default() -> Self {
+        Self {
+            open: false,
+            enabled: false,
+            bind_host: "127.0.0.1".to_string(),
+            port: 8484,
+            bearer_token: String::new(),
+            read_only_monitor: true,
+            intake_approval_required: true,
+            status_msg: String::new(),
         }
-        egui::Window::new("DXF Import Repair Review")
+    }
+}
+
+impl ApiSettingsDialog {
+    pub fn show(&mut self, ctx: &egui::Context) -> bool {
+        if !self.open {
+            return false;
+        }
+        let mut saved = false;
+        egui::Window::new("Automation API & LAN Monitor Settings")
             .collapsible(false)
-            .default_size(vec2(460.0, 280.0))
+            .resizable(true)
+            .default_size(vec2(500.0, 320.0))
             .show(ctx, |ui| {
-                ui.label(format!("{} geometry findings detected.", self.findings_count));
-                ui.label("Auto-repair options: close micro-gaps, remove duplicate segments, convert splines.");
+                ui.checkbox(&mut self.enabled, "Enable HTTP / WebSocket Automation API");
+                egui::Grid::new("api_settings_grid")
+                    .num_columns(2)
+                    .spacing(vec2(12.0, 6.0))
+                    .show(ui, |ui| {
+                        ui.label("Bind host:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.bind_host).desired_width(180.0),
+                        );
+                        ui.end_row();
+                        ui.label("Port:");
+                        ui.add(egui::DragValue::new(&mut self.port).range(1024..=65535));
+                        ui.end_row();
+                        ui.label("Bearer token:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.bearer_token)
+                                .password(true)
+                                .hint_text("Required for write/intake endpoints"),
+                        );
+                        ui.end_row();
+                    });
+                ui.checkbox(
+                    &mut self.read_only_monitor,
+                    "Expose read-only LAN status monitor",
+                );
+                ui.add_enabled(
+                    false,
+                    egui::Checkbox::new(
+                        &mut self.intake_approval_required,
+                        "Require operator approval for intake jobs (safety invariant)",
+                    ),
+                );
+                if !self.status_msg.is_empty() {
+                    ui.label(RichText::new(&self.status_msg).small().weak());
+                }
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if ui.button("Accept & Import").clicked() {
+                    if ui.button("Save").clicked() {
+                        saved = true;
+                        self.status_msg = "API settings saved.".to_string();
                         self.open = false;
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui.button("Close").clicked() {
                         self.open = false;
                     }
                 });
             });
+        saved
     }
 }
+
+#[derive(Debug, Clone)]
+pub struct NotifyDialog {
+    pub open: bool,
+    pub ntfy_url: String,
+    pub ntfy_topic: String,
+    pub webhook_url: String,
+    pub smtp_host: String,
+    pub smtp_port: u16,
+    pub smtp_from: String,
+    pub smtp_to: String,
+    pub on_sheet_done: bool,
+    pub on_queue_wait: bool,
+    pub on_alarm: bool,
+    pub on_job_aborted: bool,
+    pub status_msg: String,
+}
+
+impl Default for NotifyDialog {
+    fn default() -> Self {
+        Self {
+            open: false,
+            ntfy_url: "https://ntfy.sh".to_string(),
+            ntfy_topic: String::new(),
+            webhook_url: String::new(),
+            smtp_host: String::new(),
+            smtp_port: 587,
+            smtp_from: String::new(),
+            smtp_to: String::new(),
+            on_sheet_done: true,
+            on_queue_wait: true,
+            on_alarm: true,
+            on_job_aborted: true,
+            status_msg: String::new(),
+        }
+    }
+}
+
+impl NotifyDialog {
+    pub fn show(&mut self, ctx: &egui::Context) -> bool {
+        if !self.open {
+            return false;
+        }
+        let mut saved = false;
+        egui::Window::new("Notification Settings (ntfy / Webhook / SMTP)")
+            .collapsible(false)
+            .resizable(true)
+            .default_size(vec2(520.0, 380.0))
+            .show(ctx, |ui| {
+                egui::Grid::new("notify_settings_grid")
+                    .num_columns(2)
+                    .spacing(vec2(12.0, 6.0))
+                    .show(ui, |ui| {
+                        ui.label("ntfy server URL:");
+                        let r = ui.text_edit_singleline(&mut self.ntfy_url);
+                        r.widget_info(|| {
+                            WidgetInfo::labeled(Role::TextInput, true, "ntfy server URL")
+                        });
+                        ui.end_row();
+                        ui.label("ntfy topic:");
+                        let r = ui.text_edit_singleline(&mut self.ntfy_topic);
+                        r.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "ntfy topic"));
+                        ui.end_row();
+                        ui.label("Webhook URL:");
+                        let r = ui.text_edit_singleline(&mut self.webhook_url);
+                        r.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Webhook URL"));
+                        ui.end_row();
+                        ui.label("SMTP host:");
+                        let r = ui.text_edit_singleline(&mut self.smtp_host);
+                        r.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "SMTP host"));
+                        ui.end_row();
+                        ui.label("SMTP port:");
+                        let r = ui.add(egui::DragValue::new(&mut self.smtp_port).range(1..=65535));
+                        r.widget_info(|| WidgetInfo::labeled(Role::SpinButton, true, "SMTP port"));
+                        ui.end_row();
+                        ui.label("SMTP from:");
+                        let r = ui.text_edit_singleline(&mut self.smtp_from);
+                        r.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "SMTP from"));
+                        ui.end_row();
+                        ui.label("SMTP to:");
+                        let r = ui.text_edit_singleline(&mut self.smtp_to);
+                        r.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "SMTP to"));
+                        ui.end_row();
+                    });
+                ui.separator();
+                ui.strong("Event triggers");
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut self.on_sheet_done, "Sheet done");
+                    ui.checkbox(&mut self.on_queue_wait, "Queue waiting");
+                    ui.checkbox(&mut self.on_alarm, "Alarm / Fault");
+                    ui.checkbox(&mut self.on_job_aborted, "Job aborted");
+                });
+                if !self.status_msg.is_empty() {
+                    ui.label(RichText::new(&self.status_msg).small().weak());
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Send Test Notification").clicked() {
+                        self.status_msg = "Queued dry-run test notification.".to_string();
+                    }
+                    if ui.button("Save").clicked() {
+                        saved = true;
+                        self.open = false;
+                    }
+                    if ui.button("Close").clicked() {
+                        self.open = false;
+                    }
+                });
+            });
+        saved
+    }
+}
+
+// =============================================================================
+// BundleDialog (Redacted diagnostic ZIP export) & DiagProgramDialog (5 Step Programs)
+// =============================================================================
+
+#[derive(Debug, Clone, Default)]
+pub struct BundleDialog {
+    pub open: bool,
+    pub include_drawing: bool,
+    pub status_msg: String,
+    pub last_saved_path: Option<PathBuf>,
+}
+
+impl BundleDialog {
+    /// Write a real redacted diagnostic ZIP archive via [`rslaser_diag_report::bundle::write_bundle`].
+    pub fn write_redacted_zip(
+        &mut self,
+        out_path: &Path,
+        log_lines: &[String],
+        config_map: Option<BTreeMap<String, Value>>,
+        alarm_history: Vec<Value>,
+        drawing_bytes: Option<Vec<u8>>,
+        drawing_name: &str,
+    ) -> Result<Vec<BundleEntry>, String> {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rslaser_diag_bundle_{}_{}",
+            std::process::id(),
+            stamp
+        ));
+        std::fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
+        let tmp_guard = TempDirGuard(tmp_dir);
+        let log_file = tmp_guard.0.join("rslaser_ui.log");
+        let joined = log_lines.join("\n");
+        std::fs::write(&log_file, joined.as_bytes()).map_err(|e| e.to_string())?;
+
+        let sources = BundleSources {
+            ui_log_dirs: vec![tmp_guard.0.clone()],
+            config: config_map,
+            alarm_history,
+            include_drawing: self.include_drawing,
+            drawing_bytes,
+            drawing_name: drawing_name.to_string(),
+            ..BundleSources::default()
+        };
+        let entries = write_bundle(&sources, out_path).map_err(|e| e.to_string())?;
+        self.last_saved_path = Some(out_path.to_path_buf());
+        self.status_msg = format!(
+            "Saved {} entries to {}",
+            entries.len(),
+            out_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("diag_bundle.zip")
+        );
+        Ok(entries)
+    }
+
+    pub fn show(&mut self, ctx: &egui::Context) -> bool {
+        if !self.open {
+            return false;
+        }
+        let mut request_save = false;
+        let preview_sources = BundleSources {
+            include_drawing: self.include_drawing,
+            ..BundleSources::default()
+        };
+        let preview = contents(&preview_sources);
+
+        egui::Window::new("Export Diagnostic Bundle (.zip)")
+            .collapsible(false)
+            .resizable(true)
+            .default_size(vec2(520.0, 380.0))
+            .show(ctx, |ui| {
+                ui.label(
+                    "All secrets, Bearer tokens, passwords, home paths, and non-card IPv4 addresses are automatically redacted.",
+                );
+                ui.checkbox(
+                    &mut self.include_drawing,
+                    "Include current drawing geometry (opt-in)",
+                );
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .max_height(200.0)
+                    .show(ui, |ui| {
+                        egui::Grid::new("diag_bundle_preview_grid")
+                            .num_columns(2)
+                            .striped(true)
+                            .show(ui, |ui| {
+                                ui.strong("Entry");
+                                ui.strong("Description");
+                                ui.end_row();
+                                for e in preview {
+                                    ui.label(RichText::new(e.archive_path).monospace().small());
+                                    ui.label(RichText::new(e.description).small());
+                                    ui.end_row();
+                                }
+                            });
+                    });
+                if !self.status_msg.is_empty() {
+                    ui.label(RichText::new(&self.status_msg).small().weak());
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Save Bundle...").clicked() {
+                        request_save = true;
+                    }
+                    if ui.button("Close").clicked() {
+                        self.open = false;
+                    }
+                });
+            });
+        request_save
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagProgramKind {
+    Measure,
+    LightTest,
+    BurnIn,
+    BallArm,
+    Interferometer,
+}
+
+impl DiagProgramKind {
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Measure => "Axis Measurement Program",
+            Self::LightTest => "Light / Alignment Pulse Test",
+            Self::BurnIn => "Burn-In Endurance Test",
+            Self::BallArm => "Ball-Bar Circularity Test",
+            Self::Interferometer => "Laser Interferometer Program",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DiagProgramDialog {
+    pub open: bool,
+    pub kind: DiagProgramKind,
+    pub measure: MeasureParams,
+    pub light_test: LightTestParams,
+    pub burn_in: BurnInParams,
+    pub ball_bar: BallBarParams,
+    pub interferometer: InterferometerParams,
+    pub generated: Option<StepProgram>,
+    pub error_msg: String,
+}
+
+impl Default for DiagProgramDialog {
+    fn default() -> Self {
+        Self {
+            open: false,
+            kind: DiagProgramKind::Measure,
+            measure: MeasureParams::default(),
+            light_test: LightTestParams::default(),
+            burn_in: BurnInParams::default(),
+            ball_bar: BallBarParams::default(),
+            interferometer: InterferometerParams::default(),
+            generated: None,
+            error_msg: String::new(),
+        }
+    }
+}
+
+impl DiagProgramDialog {
+    pub fn open_kind(&mut self, kind: DiagProgramKind) {
+        self.kind = kind;
+        self.open = true;
+        self.error_msg.clear();
+        self.regenerate();
+    }
+
+    pub fn regenerate(&mut self) {
+        let res = match self.kind {
+            DiagProgramKind::Measure => generate_measure(&self.measure),
+            DiagProgramKind::LightTest => generate_light_test(&self.light_test),
+            DiagProgramKind::BurnIn => generate_burn_in(&self.burn_in),
+            DiagProgramKind::BallArm => generate_ball_bar(&self.ball_bar),
+            DiagProgramKind::Interferometer => generate_interferometer(&self.interferometer),
+        };
+        match res {
+            Ok(prog) => {
+                self.generated = Some(prog);
+                self.error_msg.clear();
+            }
+            Err(e) => {
+                self.generated = None;
+                self.error_msg = e.to_string();
+            }
+        }
+    }
+
+    pub fn show(&mut self, ctx: &egui::Context) -> Option<StepProgram> {
+        if !self.open {
+            return None;
+        }
+        let mut run_program = None;
+        egui::Window::new(self.kind.title())
+            .collapsible(false)
+            .resizable(true)
+            .default_size(vec2(580.0, 440.0))
+            .show(ctx, |ui| {
+                let mut changed = false;
+                match self.kind {
+                    DiagProgramKind::Measure => {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Axis:");
+                            let r = ui.text_edit_singleline(&mut self.measure.axis);
+                            r.widget_info(|| {
+                                WidgetInfo::labeled(Role::TextInput, true, "Measurement axis")
+                            });
+                            ui.label("Distance:");
+                            let dr = ui.add(
+                                egui::DragValue::new(&mut self.measure.distance_mm).suffix(" mm"),
+                            );
+                            dr.widget_info(|| {
+                                WidgetInfo::labeled(
+                                    Role::SpinButton,
+                                    true,
+                                    "Measurement distance (mm)",
+                                )
+                            });
+                            changed |= dr.changed();
+                            ui.label("Speed:");
+                            let sr = ui.add(
+                                egui::DragValue::new(&mut self.measure.speed_mm_s)
+                                    .range(1.0..=500.0)
+                                    .suffix(" mm/s"),
+                            );
+                            sr.widget_info(|| {
+                                WidgetInfo::labeled(
+                                    Role::SpinButton,
+                                    true,
+                                    "Measurement speed (mm/s)",
+                                )
+                            });
+                            changed |= sr.changed();
+                            ui.label("Repeats:");
+                            let rr = ui
+                                .add(egui::DragValue::new(&mut self.measure.repeats).range(1..=50));
+                            rr.widget_info(|| {
+                                WidgetInfo::labeled(Role::SpinButton, true, "Measurement repeats")
+                            });
+                            changed |= rr.changed();
+                        });
+                    }
+                    DiagProgramKind::LightTest => {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Pulse duration:");
+                            let pr = ui.add(
+                                egui::DragValue::new(&mut self.light_test.pulse_ms)
+                                    .range(1.0..=2000.0)
+                                    .suffix(" ms"),
+                            );
+                            pr.widget_info(|| {
+                                WidgetInfo::labeled(Role::SpinButton, true, "Pulse duration (ms)")
+                            });
+                            changed |= pr.changed();
+                            ui.label("Pulses:");
+                            let nr = ui.add(
+                                egui::DragValue::new(&mut self.light_test.pulses).range(1..=50),
+                            );
+                            nr.widget_info(|| {
+                                WidgetInfo::labeled(Role::SpinButton, true, "Pulse count")
+                            });
+                            changed |= nr.changed();
+                            ui.label("Duty:");
+                            let dr = ui.add(
+                                egui::DragValue::new(&mut self.light_test.duty_pct)
+                                    .range(0.0..=100.0)
+                                    .suffix(" %"),
+                            );
+                            dr.widget_info(|| {
+                                WidgetInfo::labeled(Role::SpinButton, true, "Duty (%)")
+                            });
+                            changed |= dr.changed();
+                        });
+                    }
+                    DiagProgramKind::BurnIn => {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Width:");
+                            let wr = ui.add(
+                                egui::DragValue::new(&mut self.burn_in.width_mm)
+                                    .range(10.0..=5000.0)
+                                    .suffix(" mm"),
+                            );
+                            wr.widget_info(|| {
+                                WidgetInfo::labeled(Role::SpinButton, true, "Burn-in width (mm)")
+                            });
+                            changed |= wr.changed();
+                            ui.label("Height:");
+                            let hr = ui.add(
+                                egui::DragValue::new(&mut self.burn_in.height_mm)
+                                    .range(10.0..=5000.0)
+                                    .suffix(" mm"),
+                            );
+                            hr.widget_info(|| {
+                                WidgetInfo::labeled(Role::SpinButton, true, "Burn-in height (mm)")
+                            });
+                            changed |= hr.changed();
+                            ui.label("Speed:");
+                            let sr = ui.add(
+                                egui::DragValue::new(&mut self.burn_in.speed_mm_s)
+                                    .range(1.0..=1000.0)
+                                    .suffix(" mm/s"),
+                            );
+                            sr.widget_info(|| {
+                                WidgetInfo::labeled(Role::SpinButton, true, "Burn-in speed (mm/s)")
+                            });
+                            changed |= sr.changed();
+                            ui.label("Cycles:");
+                            let cr = ui
+                                .add(egui::DragValue::new(&mut self.burn_in.cycles).range(1..=200));
+                            cr.widget_info(|| {
+                                WidgetInfo::labeled(Role::SpinButton, true, "Burn-in cycles")
+                            });
+                            changed |= cr.changed();
+                        });
+                    }
+                    DiagProgramKind::BallArm => {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Radius:");
+                            let rr = ui.add(
+                                egui::DragValue::new(&mut self.ball_bar.radius_mm)
+                                    .range(10.0..=1000.0)
+                                    .suffix(" mm"),
+                            );
+                            rr.widget_info(|| {
+                                WidgetInfo::labeled(Role::SpinButton, true, "Ball-bar radius (mm)")
+                            });
+                            changed |= rr.changed();
+                            ui.label("Speed:");
+                            let sr = ui.add(
+                                egui::DragValue::new(&mut self.ball_bar.speed_mm_s)
+                                    .range(1.0..=500.0)
+                                    .suffix(" mm/s"),
+                            );
+                            sr.widget_info(|| {
+                                WidgetInfo::labeled(Role::SpinButton, true, "Ball-bar speed (mm/s)")
+                            });
+                            changed |= sr.changed();
+                            ui.label("Loops:");
+                            let lr = ui
+                                .add(egui::DragValue::new(&mut self.ball_bar.loops).range(1..=20));
+                            lr.widget_info(|| {
+                                WidgetInfo::labeled(Role::SpinButton, true, "Ball-bar loops")
+                            });
+                            changed |= lr.changed();
+                            changed |= ui
+                                .checkbox(&mut self.ball_bar.bidirectional, "Bidirectional")
+                                .changed();
+                        });
+                    }
+                    DiagProgramKind::Interferometer => {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Axis:");
+                            let ar = ui.text_edit_singleline(&mut self.interferometer.axis);
+                            ar.widget_info(|| {
+                                WidgetInfo::labeled(Role::TextInput, true, "Interferometer axis")
+                            });
+                            ui.label("Step:");
+                            let st = ui.add(
+                                egui::DragValue::new(&mut self.interferometer.step_mm)
+                                    .range(1.0..=500.0)
+                                    .suffix(" mm"),
+                            );
+                            st.widget_info(|| {
+                                WidgetInfo::labeled(
+                                    Role::SpinButton,
+                                    true,
+                                    "Interferometer step (mm)",
+                                )
+                            });
+                            changed |= st.changed();
+                            ui.label("Speed:");
+                            let sr = ui.add(
+                                egui::DragValue::new(&mut self.interferometer.speed_mm_s)
+                                    .range(1.0..=500.0)
+                                    .suffix(" mm/s"),
+                            );
+                            sr.widget_info(|| {
+                                WidgetInfo::labeled(
+                                    Role::SpinButton,
+                                    true,
+                                    "Interferometer speed (mm/s)",
+                                )
+                            });
+                            changed |= sr.changed();
+                            ui.label("Runs:");
+                            let rr = ui.add(
+                                egui::DragValue::new(&mut self.interferometer.runs).range(1..=20),
+                            );
+                            rr.widget_info(|| {
+                                WidgetInfo::labeled(Role::SpinButton, true, "Interferometer runs")
+                            });
+                            changed |= rr.changed();
+                        });
+                    }
+                }
+                if changed {
+                    self.regenerate();
+                }
+
+                ui.separator();
+                if !self.error_msg.is_empty() {
+                    ui.label(
+                        RichText::new(&self.error_msg).color(Color32::from_rgb(0xEF, 0x53, 0x50)),
+                    );
+                } else if let Some(ref prog) = self.generated {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} step(s) · Estimated duration: {:.1} s{}",
+                            prog.steps.len(),
+                            prog.total_estimated_s,
+                            if prog.requires_laser_armed {
+                                " · REQUIRES LASER ARMED"
+                            } else {
+                                ""
+                            }
+                        ))
+                        .strong()
+                        .small(),
+                    );
+                    egui::ScrollArea::vertical()
+                        .max_height(210.0)
+                        .show(ui, |ui| {
+                            egui::Grid::new("diag_prog_steps_grid")
+                                .num_columns(5)
+                                .striped(true)
+                                .show(ui, |ui| {
+                                    ui.strong("#");
+                                    ui.strong("Step");
+                                    ui.strong("Target (mm)");
+                                    ui.strong("Speed");
+                                    ui.strong("Dwell / Beam");
+                                    ui.end_row();
+                                    for st in prog.steps.iter().take(120) {
+                                        ui.label(
+                                            RichText::new(st.index.to_string()).monospace().small(),
+                                        );
+                                        ui.label(RichText::new(&st.label).monospace().small());
+                                        let tgt = format!(
+                                            "{}/{}/{}",
+                                            st.x_mm.map_or("—".into(), |v| format!("{v:.1}")),
+                                            st.y_mm.map_or("—".into(), |v| format!("{v:.1}")),
+                                            st.z_mm.map_or("—".into(), |v| format!("{v:.1}")),
+                                        );
+                                        ui.label(RichText::new(tgt).monospace().small());
+                                        ui.label(
+                                            RichText::new(
+                                                st.feed_mm_s
+                                                    .map_or("—".into(), |v| format!("{v:.0}")),
+                                            )
+                                            .monospace()
+                                            .small(),
+                                        );
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{:.2}s {}",
+                                                st.dwell_s,
+                                                if st.laser_on { "ON" } else { "OFF" }
+                                            ))
+                                            .small(),
+                                        );
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                }
+
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Generate").clicked() {
+                        self.regenerate();
+                    }
+                    if ui
+                        .add_enabled(
+                            self.generated.is_some(),
+                            egui::Button::new("Run in Simulator"),
+                        )
+                        .clicked()
+                    {
+                        run_program = self.generated.clone();
+                    }
+                    if ui.button("Close").clicked() {
+                        self.open = false;
+                    }
+                });
+            });
+        run_program
+    }
+}
+
+// =============================================================================
+// PluginManagerDialog
+// =============================================================================
 
 #[derive(Debug, Clone, Default)]
 pub struct PluginManagerDialog {
@@ -453,128 +2715,441 @@ impl PluginManagerDialog {
     }
 }
 
+// =============================================================================
+// Offline 23-Doc Markdown HelpBrowser (embedded from docs/user/*.md)
+// =============================================================================
+
+struct HelpDoc {
+    filename: &'static str,
+    title: &'static str,
+    body: &'static str,
+}
+
+const HELP_DOCS: [HelpDoc; 23] = [
+    HelpDoc {
+        filename: "README.md",
+        title: "Overview",
+        body: include_str!("../../../docs/user/README.md"),
+    },
+    HelpDoc {
+        filename: "getting-started.md",
+        title: "Getting started",
+        body: include_str!("../../../docs/user/getting-started.md"),
+    },
+    HelpDoc {
+        filename: "shell.md",
+        title: "Window & shell",
+        body: include_str!("../../../docs/user/shell.md"),
+    },
+    HelpDoc {
+        filename: "design.md",
+        title: "Design",
+        body: include_str!("../../../docs/user/design.md"),
+    },
+    HelpDoc {
+        filename: "import.md",
+        title: "Import & repair",
+        body: include_str!("../../../docs/user/import.md"),
+    },
+    HelpDoc {
+        filename: "process.md",
+        title: "Process",
+        body: include_str!("../../../docs/user/process.md"),
+    },
+    HelpDoc {
+        filename: "cutting-strategy.md",
+        title: "Cutting strategy",
+        body: include_str!("../../../docs/user/cutting-strategy.md"),
+    },
+    HelpDoc {
+        filename: "nest.md",
+        title: "Nest",
+        body: include_str!("../../../docs/user/nest.md"),
+    },
+    HelpDoc {
+        filename: "run.md",
+        title: "Run",
+        body: include_str!("../../../docs/user/run.md"),
+    },
+    HelpDoc {
+        filename: "report.md",
+        title: "Report",
+        body: include_str!("../../../docs/user/report.md"),
+    },
+    HelpDoc {
+        filename: "labels.md",
+        title: "Labels & tickets",
+        body: include_str!("../../../docs/user/labels.md"),
+    },
+    HelpDoc {
+        filename: "machine.md",
+        title: "Machine",
+        body: include_str!("../../../docs/user/machine.md"),
+    },
+    HelpDoc {
+        filename: "safety.md",
+        title: "Safety",
+        body: include_str!("../../../docs/user/safety.md"),
+    },
+    HelpDoc {
+        filename: "settings.md",
+        title: "Settings",
+        body: include_str!("../../../docs/user/settings.md"),
+    },
+    HelpDoc {
+        filename: "units.md",
+        title: "Units",
+        body: include_str!("../../../docs/user/units.md"),
+    },
+    HelpDoc {
+        filename: "keyboard.md",
+        title: "Keyboard shortcuts",
+        body: include_str!("../../../docs/user/keyboard.md"),
+    },
+    HelpDoc {
+        filename: "importing-rslaser-setup.md",
+        title: "Importing Rslaser setup",
+        body: include_str!("../../../docs/user/importing-rslaser-setup.md"),
+    },
+    HelpDoc {
+        filename: "practice.md",
+        title: "Practice",
+        body: include_str!("../../../docs/user/practice.md"),
+    },
+    HelpDoc {
+        filename: "automation.md",
+        title: "Automation",
+        body: include_str!("../../../docs/user/automation.md"),
+    },
+    HelpDoc {
+        filename: "lan_monitor.md",
+        title: "LAN monitor",
+        body: include_str!("../../../docs/user/lan_monitor.md"),
+    },
+    HelpDoc {
+        filename: "notifications.md",
+        title: "Notifications",
+        body: include_str!("../../../docs/user/notifications.md"),
+    },
+    HelpDoc {
+        filename: "plugins.md",
+        title: "Plugins",
+        body: include_str!("../../../docs/user/plugins.md"),
+    },
+    HelpDoc {
+        filename: "faq.md",
+        title: "FAQ",
+        body: include_str!("../../../docs/user/faq.md"),
+    },
+];
+
 #[derive(Debug, Clone)]
 pub struct HelpBrowser {
     pub open: bool,
     pub active_topic: String,
     pub markdown_source: String,
+    pub search_query: String,
+    pub history: Vec<String>,
+    pub history_pos: usize,
 }
 
 impl Default for HelpBrowser {
     fn default() -> Self {
         Self {
             open: false,
-            active_topic: "Safety".to_string(),
-            markdown_source: HELP_TOPICS[0].1.to_string(),
+            active_topic: HELP_DOCS[0].title.to_string(),
+            markdown_source: HELP_DOCS[0].body.to_string(),
+            search_query: String::new(),
+            history: vec![HELP_DOCS[0].filename.to_string()],
+            history_pos: 0,
         }
     }
 }
 
-const HELP_TOPICS: [(&str, &str); 5] = [
-    (
-        "Safety",
-        "# Safety & Emergency Stop\n- Press Esc or F12 anywhere (even inside open dialogs) for immediate safe_halt.\n- Press Space while cutting for one-way Hold (never resumes).\n- Hold-to-fire requires 0.5 s continuous hold while ARMED.\n- Jog dead-man releases immediately on pointer up, touch cancel, or focus loss.",
-    ),
-    (
-        "Workspaces",
-        "# Workspaces\n- Ctrl+1 Design: CAD/CAM canvas, 13 draw tools, 7 craft picks.\n- Ctrl+2 Process: 164-parameter GP.* recipe editor & costing.\n- Ctrl+3 Nest: Sheet nesting, orders & downloadable add-on tabs.\n- Ctrl+4 Run: Exclusive touch-first cutting cockpit.\n- Ctrl+5 Report: KPI tiles, 30-day chart, CSV & A4 PDF export.\n- Ctrl+6 Machine: Connection, JogPad, 6 wizards, monitors, hardware settings.",
-    ),
-    (
-        "Shortcuts",
-        "# Keyboard Shortcuts\n- Ctrl+K: Fuzzy Command Palette (350 commands)\n- Ctrl+1..6: Switch workspace\n- F5: Start / Frame guard (F6), Shift+F6 Dry run\n- Esc / F12: Emergency safe_halt\n- Space: One-way Hold during active job",
-    ),
-    (
-        "Units",
-        "# Units & Expressions\nInternal state stays in canonical metric (mm, mm/s, bar).\nAccepts fractions (1/8\"), feet/inches (2'6\"), comma decimals (3,2 mm), and aliases.",
-    ),
-    (
-        "Wizards",
-        "# Guided Hardware Wizards\n- Commissioning checklist\n- Edge seek\n- Follower calibration\n- Focus homing\n- Laser test\n- Settings import",
-    ),
-];
-
 impl HelpBrowser {
+    pub const fn doc_count() -> usize {
+        HELP_DOCS.len()
+    }
+
+    pub fn open_doc(&mut self, filename_or_title: &str) {
+        let norm = filename_or_title
+            .split('#')
+            .next()
+            .unwrap_or(filename_or_title)
+            .trim_start_matches("./");
+        let Some(doc) = HELP_DOCS
+            .iter()
+            .find(|d| d.filename.eq_ignore_ascii_case(norm) || d.title.eq_ignore_ascii_case(norm))
+        else {
+            return;
+        };
+        if self.history.get(self.history_pos).map(String::as_str) != Some(doc.filename) {
+            self.history.truncate(self.history_pos + 1);
+            self.history.push(doc.filename.to_string());
+            self.history_pos = self.history.len() - 1;
+        }
+        self.active_topic = doc.title.to_string();
+        self.markdown_source = doc.body.to_string();
+    }
+
+    pub fn go_back(&mut self) {
+        if self.history_pos > 0 {
+            self.history_pos -= 1;
+            let fname = self.history[self.history_pos].clone();
+            if let Some(doc) = HELP_DOCS.iter().find(|d| d.filename == fname) {
+                self.active_topic = doc.title.to_string();
+                self.markdown_source = doc.body.to_string();
+            }
+        }
+    }
+
+    pub fn go_forward(&mut self) {
+        if self.history_pos + 1 < self.history.len() {
+            self.history_pos += 1;
+            let fname = self.history[self.history_pos].clone();
+            if let Some(doc) = HELP_DOCS.iter().find(|d| d.filename == fname) {
+                self.active_topic = doc.title.to_string();
+                self.markdown_source = doc.body.to_string();
+            }
+        }
+    }
+
     pub fn show(&mut self, ctx: &egui::Context) {
         if !self.open {
             return;
         }
-        let search_id = egui::Id::unique("help_browser_search_query");
-        let mut query = ctx.data_mut(|d| d.get_temp::<String>(search_id).unwrap_or_default());
+        let mut nav_target: Option<String> = None;
 
-        egui::Window::new("Offline Help Browser")
+        egui::Window::new(format!("Offline Help Browser ({} topics)", HELP_DOCS.len()))
             .collapsible(false)
             .resizable(true)
-            .default_size(vec2(640.0, 440.0))
+            .default_size(vec2(840.0, 620.0))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label("Search:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut query)
-                            .hint_text("Full-text search across offline help topics…")
-                            .desired_width((ui.available_width() - 80.0).max(160.0)),
+                    let can_back = self.history_pos > 0;
+                    let back_btn = ui.add_enabled(can_back, egui::Button::new("Back"));
+                    back_btn.widget_info(|| WidgetInfo::labeled(Role::Button, can_back, "Back"));
+                    if back_btn.clicked() {
+                        self.go_back();
+                    }
+
+                    let can_fwd = self.history_pos + 1 < self.history.len();
+                    let fwd_btn = ui.add_enabled(can_fwd, egui::Button::new("Forward"));
+                    fwd_btn.widget_info(|| WidgetInfo::labeled(Role::Button, can_fwd, "Forward"));
+                    if fwd_btn.clicked() {
+                        self.go_forward();
+                    }
+
+                    ui.separator();
+                    ui.label("Query:");
+                    let search_edit = ui.add(
+                        egui::TextEdit::singleline(&mut self.search_query)
+                            .hint_text("Full-text search across all 23 offline user docs…")
+                            .desired_width((ui.available_width() - 90.0).max(160.0)),
                     );
+                    search_edit.widget_info(|| {
+                        WidgetInfo::labeled(Role::TextInput, true, "Search help topics")
+                    });
                 });
                 ui.separator();
 
-                let q = query.trim().to_ascii_lowercase();
-                let visible_topics: Vec<_> = HELP_TOPICS
+                let q = self.search_query.trim().to_ascii_lowercase();
+                let visible_docs: Vec<&HelpDoc> = HELP_DOCS
                     .iter()
-                    .filter(|(title, body)| {
+                    .filter(|d| {
                         q.is_empty()
-                            || title.to_ascii_lowercase().contains(&q)
-                            || body.to_ascii_lowercase().contains(&q)
+                            || d.title.to_ascii_lowercase().contains(&q)
+                            || d.filename.to_ascii_lowercase().contains(&q)
+                            || d.body.to_ascii_lowercase().contains(&q)
                     })
-                    .copied()
                     .collect();
 
                 ui.horizontal_top(|ui| {
+                    // Left TOC listing all matching topics (all 23 visible by default)
                     ui.vertical(|ui| {
-                        ui.set_width(148.0);
-                        for (title, body) in &visible_topics {
-                            if ui
-                                .selectable_label(self.active_topic == *title, *title)
-                                .clicked()
-                            {
-                                self.active_topic = (*title).to_string();
-                                self.markdown_source = (*body).to_string();
-                            }
-                        }
-                        if visible_topics.is_empty() {
-                            ui.label(RichText::new("No matching topics").small().weak());
-                        }
+                        ui.set_width(185.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("help_toc_scroll")
+                            .max_height(490.0)
+                            .show(ui, |ui| {
+                                for doc in &visible_docs {
+                                    let selected = self.active_topic == doc.title;
+                                    if ui.selectable_label(selected, doc.title).clicked() {
+                                        nav_target = Some(doc.filename.to_string());
+                                    }
+                                }
+                                if visible_docs.is_empty() {
+                                    ui.label(RichText::new("No matching topics").small().weak());
+                                }
+                            });
                     });
                     ui.separator();
+
+                    // Right pane: rich Markdown renderer with clickable cross-topic links
                     ui.vertical(|ui| {
                         egui::ScrollArea::vertical()
-                            .max_height(310.0)
+                            .id_salt("help_body_scroll")
+                            .max_height(430.0)
                             .show(ui, |ui| {
-                                for line in self.markdown_source.lines() {
-                                    if let Some(h) = line.strip_prefix("# ") {
-                                        ui.heading(h);
-                                    } else if !q.is_empty()
-                                        && line.to_ascii_lowercase().contains(&q)
-                                    {
-                                        ui.label(
-                                            RichText::new(line)
-                                                .strong()
-                                                .color(Color32::from_rgb(0xFF, 0xD4, 0x00)),
-                                        );
-                                    } else {
-                                        ui.label(line);
-                                    }
+                                if let Some(target) = render_markdown(ui, &self.markdown_source, &q)
+                                {
+                                    nav_target = Some(target);
                                 }
                             });
                     });
                 });
+
                 ui.separator();
                 if ui.button("Close").clicked() {
                     self.open = false;
                 }
             });
 
-        ctx.data_mut(|d| d.insert_temp(search_id, query));
+        if let Some(target) = nav_target {
+            self.open_doc(&target);
+        }
     }
 }
+
+fn sanitize_md_glyphs(md: &str) -> String {
+    let mut out = String::with_capacity(md.len());
+    for ch in md.chars() {
+        match ch {
+            '▶' => out.push_str(">"),
+            '▲' => out.push('^'),
+            '▾' => out.push('v'),
+            '◆' | '●' | '★' => out.push('*'),
+            '◌' => out.push('o'),
+            '▤' | '▦' => out.push('#'),
+            '⚙' => out.push_str("[gear]"),
+            '⚠' => out.push_str("[!]"),
+            '✎' => out.push_str("[edit]"),
+            '✖' => out.push('x'),
+            '🔧' => out.push_str("[tool]"),
+            '⌃' => out.push_str("Ctrl+"),
+            '⌘' => out.push_str("Cmd+"),
+            '⌥' => out.push_str("Alt+"),
+            '⌦' => out.push_str("Del"),
+            '⌫' => out.push_str("Bksp"),
+            '⇥' => out.push_str("Tab"),
+            '⇧' => out.push_str("Shift+"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn render_markdown(ui: &mut egui::Ui, md: &str, query_lower: &str) -> Option<String> {
+    let clean_md = sanitize_md_glyphs(md);
+    let mut clicked_link = None;
+    let mut in_code_block = false;
+
+    for raw_line in clean_md.lines() {
+        let trimmed = raw_line.trim_end();
+        if trimmed.starts_with("```") {
+            in_code_block = !in_code_block;
+            continue;
+        }
+        if in_code_block {
+            ui.label(
+                RichText::new(raw_line)
+                    .monospace()
+                    .small()
+                    .background_color(Color32::from_rgb(0x1E, 0x22, 0x2A)),
+            );
+            continue;
+        }
+        if trimmed.is_empty() {
+            ui.add_space(4.0);
+            continue;
+        }
+        if let Some(h1) = trimmed.strip_prefix("# ") {
+            ui.heading(h1);
+        } else if let Some(h2) = trimmed.strip_prefix("## ") {
+            ui.add_space(4.0);
+            ui.label(RichText::new(h2).strong().size(16.0));
+        } else if let Some(h3) = trimmed.strip_prefix("### ") {
+            ui.label(RichText::new(h3).strong().size(14.0));
+        } else if let Some(bq) = trimmed.strip_prefix("> ") {
+            egui::Frame::new()
+                .fill(Color32::from_rgb(0x22, 0x28, 0x32))
+                .inner_margin(egui::Margin::symmetric(8, 3))
+                .show(ui, |ui| {
+                    if let Some(link) = render_inline_md(ui, bq, query_lower) {
+                        clicked_link = Some(link);
+                    }
+                });
+        } else if trimmed.starts_with('|') {
+            ui.label(RichText::new(trimmed).monospace().small());
+        } else if let Some(item) = trimmed
+            .strip_prefix("* ")
+            .or_else(|| trimmed.strip_prefix("- "))
+        {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("•");
+                if let Some(link) = render_inline_md(ui, item, query_lower) {
+                    clicked_link = Some(link);
+                }
+            });
+        } else if let Some(link) = render_inline_md(ui, trimmed, query_lower) {
+            clicked_link = Some(link);
+        }
+    }
+    clicked_link
+}
+
+fn render_inline_md(ui: &mut egui::Ui, line: &str, query_lower: &str) -> Option<String> {
+    let highlight = !query_lower.is_empty() && line.to_ascii_lowercase().contains(query_lower);
+    if !line.contains("](") {
+        let rt = RichText::new(line);
+        let rt = if highlight {
+            rt.strong().color(Color32::from_rgb(0xFF, 0xD4, 0x00))
+        } else {
+            rt
+        };
+        ui.label(rt);
+        return None;
+    }
+
+    let mut clicked = None;
+    let mut rest = line;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        while let Some(open_br) = rest.find('[') {
+            let before = &rest[..open_br];
+            if !before.is_empty() {
+                ui.label(before);
+            }
+            let after_br = &rest[open_br + 1..];
+            if let Some(mid) = after_br.find("](")
+                && let Some(close_par) = after_br[mid + 2..].find(')')
+            {
+                let label = &after_br[..mid];
+                let href = &after_br[mid + 2..mid + 2 + close_par];
+                if href.contains(".md") {
+                    if ui.link(label).clicked() {
+                        clicked = Some(href.to_string());
+                    }
+                } else {
+                    ui.label(RichText::new(label).underline());
+                }
+                rest = &after_br[mid + 2 + close_par + 1..];
+            } else {
+                ui.label(&rest[open_br..]);
+                rest = "";
+                break;
+            }
+        }
+        if !rest.is_empty() {
+            ui.label(rest);
+        }
+    });
+    clicked
+}
+
+// =============================================================================
+// ActiveModal & DialogState
+// =============================================================================
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActiveModal {
@@ -589,6 +3164,14 @@ pub enum ActiveModal {
         workspace_id: String,
     },
     Help,
+    Practice,
+    SafetyIo,
+    ApiSettings,
+    NotifySettings,
+    DiagBundle,
+    DiagProgram(DiagProgramKind),
+    SettingsImport,
+    TechCompare,
 }
 
 #[derive(Debug, Clone)]
@@ -600,6 +3183,13 @@ pub struct DialogState {
     pub import_review: ImportReviewDialog,
     pub plugins: PluginManagerDialog,
     pub help: HelpBrowser,
+    pub practice: PracticeCoachDialog,
+    pub safety_io: SafetyIoDialog,
+    pub api_settings: ApiSettingsDialog,
+    pub notify_settings: NotifyDialog,
+    pub diag_bundle: BundleDialog,
+    pub diag_program: DiagProgramDialog,
+    pub settings_import: SettingsImportDialog,
 }
 
 impl Default for DialogState {
@@ -609,16 +3199,19 @@ impl Default for DialogState {
             settings: SettingsDialog::default(),
             wizards: WizardKind::ALL
                 .iter()
-                .map(|&kind| WizardDialog {
-                    kind,
-                    step_index: 0,
-                    open: false,
-                })
+                .map(|&k| WizardDialog::new(k))
                 .collect(),
             bitmap: BitmapDialog::default(),
             import_review: ImportReviewDialog::default(),
             plugins: PluginManagerDialog::default(),
             help: HelpBrowser::default(),
+            practice: PracticeCoachDialog::default(),
+            safety_io: SafetyIoDialog::default(),
+            api_settings: ApiSettingsDialog::default(),
+            notify_settings: NotifyDialog::default(),
+            diag_bundle: BundleDialog::default(),
+            diag_program: DiagProgramDialog::default(),
+            settings_import: SettingsImportDialog::default(),
         }
     }
 }

@@ -13,6 +13,7 @@ use crate::scene::{
     PIERCE_RING_RADIUS_PX, PIERCE_RING_WIDTH_PX, START_DOT_RADIUS_PX, ToolpathRole,
     bbox_intersects,
 };
+use crate::spatial::SnapKind;
 use egui::{
     Align2, Color32, ColorImage, FontId, Painter, Pos2, Rect, Shape, Stroke, TextureHandle,
     TextureOptions, Vec2, pos2,
@@ -49,6 +50,33 @@ impl ImmediatePainterBackend {
         cam: &Camera2D,
         scene: &CanvasScene,
         theme: &ResolvedTheme,
+    ) {
+        self.paint_inner(ctx, painter, rect, cam, scene, theme, true);
+    }
+
+    pub(crate) fn paint_with_snap_option(
+        &mut self,
+        ctx: &egui::Context,
+        painter: &Painter,
+        rect: Rect,
+        cam: &Camera2D,
+        scene: &CanvasScene,
+        theme: &ResolvedTheme,
+        draw_snap: bool,
+    ) {
+        self.paint_inner(ctx, painter, rect, cam, scene, theme, draw_snap);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_inner(
+        &mut self,
+        ctx: &egui::Context,
+        painter: &Painter,
+        rect: Rect,
+        cam: &Camera2D,
+        scene: &CanvasScene,
+        theme: &ResolvedTheme,
+        draw_snap: bool,
     ) {
         let t0 = Instant::now();
         let origin = rect.min;
@@ -262,11 +290,13 @@ impl ImmediatePainterBackend {
             for role in ToolpathRole::ALL_ORDERED {
                 let visible = match role {
                     ToolpathRole::Rapid => show_rapid,
-                    ToolpathRole::Cut | ToolpathRole::BadLead => true,
-                    ToolpathRole::Kerf
-                    | ToolpathRole::Gap
-                    | ToolpathRole::LeadOut
-                    | ToolpathRole::LeadIn => show_tp,
+                    ToolpathRole::Cut => true,
+                    ToolpathRole::BadLead => scene.options.show_leads,
+                    ToolpathRole::Kerf => show_tp && scene.options.show_kerf,
+                    ToolpathRole::Gap => show_tp && scene.options.show_microjoints,
+                    ToolpathRole::LeadOut | ToolpathRole::LeadIn => {
+                        show_tp && scene.options.show_leads
+                    }
                 };
                 if !visible {
                     continue;
@@ -308,13 +338,17 @@ impl ImmediatePainterBackend {
                         continue;
                     }
                     if mk.lead_length_mm > 0.0 {
-                        let pp = to_pos(mk.pierce);
-                        shapes.push(Shape::circle_stroke(
-                            pp,
-                            PIERCE_RING_RADIUS_PX as f32,
-                            Stroke::new(PIERCE_RING_WIDTH_PX as f32, pal.pierce.to_color32()),
-                        ));
-                        if mk.lead_length_mm * cam.scale < LEAD_GLYPH_MIN_PX {
+                        if scene.options.show_pierce_points {
+                            let pp = to_pos(mk.pierce);
+                            shapes.push(Shape::circle_stroke(
+                                pp,
+                                PIERCE_RING_RADIUS_PX as f32,
+                                Stroke::new(PIERCE_RING_WIDTH_PX as f32, pal.pierce.to_color32()),
+                            ));
+                        }
+                        if scene.options.show_leads
+                            && mk.lead_length_mm * cam.scale < LEAD_GLYPH_MIN_PX
+                        {
                             let [dx, dy] = mk.lead_direction.unwrap_or([1.0, 0.0]);
                             let g_end = pos2(
                                 sp.x - (dx * LEAD_GLYPH_MIN_PX) as f32,
@@ -472,14 +506,18 @@ impl ImmediatePainterBackend {
                 segments_drawn += spts.len() - 1;
             }
         }
-        let m_stroke = Stroke::new(1.5, pal.marker.to_color32());
-        for &mp in &scene.live.snap_markers {
-            shapes.push(Shape::rect_stroke(
-                Rect::from_center_size(to_pos(mp), Vec2::splat(10.0)),
-                0.0,
-                m_stroke,
-                egui::StrokeKind::Middle,
-            ));
+        if draw_snap {
+            let m_stroke = Stroke::new(1.5, pal.marker.to_color32());
+            let m_color = pal.marker.to_color32();
+            for (i, &mp) in scene.live.snap_markers.iter().enumerate() {
+                let kind = scene
+                    .live
+                    .snap_marker_kinds
+                    .get(i)
+                    .copied()
+                    .unwrap_or(SnapKind::End);
+                push_snap_marker(&mut shapes, to_pos(mp), kind, m_stroke, m_color);
+            }
         }
         if let Some(head) = scene.live.head_mm {
             let hp = to_pos(head);
@@ -604,6 +642,76 @@ fn push_dashed_segment(
 #[allow(dead_code)]
 fn _unused_color_helper(c: Rgba) -> Color32 {
     c.to_color32()
+}
+
+/// Emit a visually distinct geometric marker shape for each [`SnapKind`].
+pub fn push_snap_marker(
+    shapes: &mut Vec<Shape>,
+    center: Pos2,
+    kind: SnapKind,
+    stroke: Stroke,
+    fill_color: Color32,
+) {
+    let r = 5.5_f32;
+    match kind {
+        SnapKind::End => {
+            shapes.push(Shape::rect_stroke(
+                Rect::from_center_size(center, Vec2::splat(10.0)),
+                0.0,
+                stroke,
+                egui::StrokeKind::Middle,
+            ));
+        }
+        SnapKind::Mid => {
+            let pts = vec![
+                pos2(center.x, center.y - r),
+                pos2(center.x + r, center.y + r * 0.78),
+                pos2(center.x - r, center.y + r * 0.78),
+            ];
+            shapes.push(Shape::closed_line(pts, stroke));
+        }
+        SnapKind::Center => {
+            shapes.push(Shape::circle_stroke(center, r, stroke));
+        }
+        SnapKind::Quadrant => {
+            let pts = vec![
+                pos2(center.x, center.y - r),
+                pos2(center.x + r, center.y),
+                pos2(center.x, center.y + r),
+                pos2(center.x - r, center.y),
+            ];
+            shapes.push(Shape::closed_line(pts, stroke));
+        }
+        SnapKind::Intersection => {
+            let d = r * 0.9;
+            shapes.push(Shape::line_segment(
+                [
+                    pos2(center.x - d, center.y - d),
+                    pos2(center.x + d, center.y + d),
+                ],
+                stroke,
+            ));
+            shapes.push(Shape::line_segment(
+                [
+                    pos2(center.x - d, center.y + d),
+                    pos2(center.x + d, center.y - d),
+                ],
+                stroke,
+            ));
+        }
+        SnapKind::Grid => {
+            let d = r * 0.85;
+            shapes.push(Shape::circle_filled(center, 1.8, fill_color));
+            shapes.push(Shape::line_segment(
+                [pos2(center.x - d, center.y), pos2(center.x + d, center.y)],
+                stroke,
+            ));
+            shapes.push(Shape::line_segment(
+                [pos2(center.x, center.y - d), pos2(center.x, center.y + d)],
+                stroke,
+            ));
+        }
+    }
 }
 
 /// Convert a `CanvasSegment` straight to logical points helper (available to callers).

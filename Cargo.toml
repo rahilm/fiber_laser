@@ -64,6 +64,7 @@ rslaser-formats-cad = { version = "0.1.0", path = "crates/rslaser-formats-cad" }
 rslaser-cam-nc = { version = "0.1.0", path = "crates/rslaser-cam-nc" }
 rslaser-nest = { version = "0.1.0", path = "crates/rslaser-nest" }
 rslaser-io = { version = "0.1.0", path = "crates/rslaser-io" }
+rslaser-ops = { version = "0.1.0", path = "crates/rslaser-ops" }
 rslaser-machine = { version = "0.1.0", path = "crates/rslaser-machine" }
 rslaser-supervisor = { version = "0.1.0", path = "crates/rslaser-supervisor" }
 rslaser-devices = { version = "0.1.0", path = "crates/rslaser-devices" }

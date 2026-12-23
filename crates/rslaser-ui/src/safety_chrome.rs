@@ -4,6 +4,8 @@
 //! `JogPad` 100 ms dead-man keepalive & multi-touch/focus-loss release, and
 //! `HoldToFireButton` 0.5 s armed hold.
 
+use crate::icons;
+use crate::shell::{AppTheme, ThemeTokens, current_theme_from_ctx, state_tokens};
 use egui::{
     Align, Color32, CornerRadius, Event, Key, Layout, Margin, Rect, RichText, Role, Sense, Stroke,
     TouchPhase, Vec2, WidgetInfo, vec2,
@@ -136,19 +138,30 @@ impl StateBanner {
     }
 
     pub fn palette(&self) -> (Color32, Color32, &'static str) {
+        self.palette_for_theme(AppTheme::Dark)
+    }
+
+    pub fn palette_for_theme(&self, theme: AppTheme) -> (Color32, Color32, &'static str) {
+        let (kind, badge) = match self.tone {
+            BannerTone::Offline => ("OFFLINE", "OFFLINE"),
+            BannerTone::SafeDisarmed => ("DISARMED", "SAFE"),
+            BannerTone::ArmedDanger => ("ARMED", "HAZARD"),
+            BannerTone::Running => ("RUNNING", "ACTIVE"),
+            BannerTone::PausedWarning => ("HOLD", "HOLD"),
+            BannerTone::FaultCritical => ("FAULT", "CRITICAL"),
+        };
+        let (bg, fg) = state_tokens(theme, kind);
+        (bg, fg, badge)
+    }
+
+    pub const fn icon_key(&self) -> &'static str {
         match self.tone {
-            BannerTone::Offline => (
-                Color32::from_rgb(0x2A, 0x2E, 0x34),
-                Color32::from_rgb(0xD8, 0xDD, 0xE3),
-                "OFFLINE",
-            ),
-            BannerTone::SafeDisarmed => (NEUTRAL_GREY, Color32::from_rgb(0xE6, 0xE8, 0xEB), "SAFE"),
-            BannerTone::ArmedDanger => (ARMED_AMBER, Color32::BLACK, "HAZARD"),
-            BannerTone::Running => (RUNNING_SLATE, Color32::WHITE, "ACTIVE"),
-            BannerTone::PausedWarning => {
-                (Color32::from_rgb(0x4E, 0x55, 0x62), Color32::WHITE, "HOLD")
-            }
-            BannerTone::FaultCritical => (FAULT_DARK_RED, Color32::WHITE, "CRITICAL"),
+            BannerTone::Offline => "offline",
+            BannerTone::SafeDisarmed => "disarmed",
+            BannerTone::ArmedDanger => "armed",
+            BannerTone::Running => "running",
+            BannerTone::PausedWarning => "hold",
+            BannerTone::FaultCritical => "fault",
         }
     }
 
@@ -156,8 +169,8 @@ impl StateBanner {
         let _ = self.show_interactive(ui, false, true, false, None);
     }
 
-    /// Full ISA-101 banner with optional `SIMULATOR` violet chip, `Home axes` prompt,
-    /// and expandable Alarm Block (`E-STOP`/`ALARM`/`FAULT`, code, remedy, `Reset alarm`, `Details`).
+    /// Full ISA-101 banner with theme-aware `STATE_TOKENS`, Tabler SVG `STATE_ICONS`,
+    /// optional `SIMULATOR` violet chip, `Home axes` prompt, and expandable Alarm Block.
     pub fn show_interactive(
         &self,
         ui: &mut egui::Ui,
@@ -166,7 +179,9 @@ impl StateBanner {
         compact_for_run_ws: bool,
         alarm_code: Option<&str>,
     ) -> Option<StateBannerAction> {
-        let (bg, fg, badge) = self.palette();
+        let theme = current_theme_from_ctx(ui.ctx());
+        let (bg, fg, badge) = self.palette_for_theme(theme);
+        let tokens = ThemeTokens::for_theme(theme);
         let mut action = None;
 
         egui::Frame::new()
@@ -179,98 +194,94 @@ impl StateBanner {
                     1.0
                 },
                 if self.tone == BannerTone::ArmedDanger {
-                    Color32::BLACK
+                    fg
                 } else if self.tone == BannerTone::FaultCritical {
                     STOP_RED_FILL
                 } else {
-                    Color32::from_gray(80)
+                    tokens.border
                 },
             ))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    // Crisp icon text badge (never color alone, zero missing-glyph risk)
-                    let icon = match self.tone {
-                        BannerTone::Offline => "[OFF]",
-                        BannerTone::SafeDisarmed => "[OK]",
-                        BannerTone::ArmedDanger => "[!]",
-                        BannerTone::Running => "[>]",
-                        BannerTone::PausedWarning => "[||]",
-                        BannerTone::FaultCritical => "[X]",
-                    };
-                    let head_resp = ui.label(
-                        RichText::new(format!("{icon} {badge}: {}", self.headline))
-                            .strong()
-                            .size(14.0)
-                            .color(fg),
-                    );
-                    let accessible = self.accessible_label.clone();
-                    head_resp.widget_info(move || {
-                        WidgetInfo::labeled(Role::Label, true, accessible.clone())
-                    });
+                ui.scope(|ui| {
+                    ui.visuals_mut().override_text_color = Some(fg);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                        let icon_name = icons::state_icon_name(self.icon_key()).unwrap_or("circle-dot");
+                        icons::show_icon(ui, icon_name, 18.0, fg);
 
-                    if simulator_mode {
-                        egui::Frame::new()
-                            .fill(SIMULATOR_VIOLET)
-                            .corner_radius(CornerRadius::same(4))
-                            .inner_margin(Margin::symmetric(6, 2))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new("SIMULATOR")
-                                        .small()
-                                        .strong()
-                                        .color(Color32::WHITE),
-                                );
-                            });
-                    }
+                        let head_resp = ui.label(
+                            RichText::new(format!("{badge}: {}", self.headline))
+                                .strong()
+                                .size(14.0)
+                                .color(fg),
+                        );
+                        let accessible = self.accessible_label.clone();
+                        head_resp.widget_info(move || {
+                            WidgetInfo::labeled(Role::Label, true, accessible.clone())
+                        });
 
-                    if !compact_for_run_ws {
-                        if let Some(code) = alarm_code {
-                            ui.label(
-                                RichText::new(format!("[{code}]"))
-                                    .monospace()
-                                    .small()
-                                    .color(fg),
+                        if simulator_mode {
+                            let (sim_bg, sim_fg) = state_tokens(theme, "SIMULATOR");
+                            icons::state_chip(
+                                ui,
+                                icons::state_icon_name("simulator").unwrap_or("device-desktop"),
+                                "SIMULATOR",
+                                sim_bg,
+                                sim_fg,
+                                14.0,
                             );
                         }
-                        ui.label(RichText::new(&self.detail).small().color(fg));
-                    }
 
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        match self.tone {
-                            BannerTone::FaultCritical => {
-                                if ui.button(RichText::new("Details").strong()).clicked() {
-                                    action = Some(StateBannerAction::AlarmDetails);
-                                }
-                                if ui
-                                    .button(RichText::new("Reset alarm").strong())
-                                    .clicked()
-                                {
-                                    action = Some(StateBannerAction::ResetAlarm);
-                                }
+                        if !compact_for_run_ws {
+                            if let Some(code) = alarm_code {
+                                ui.label(
+                                    RichText::new(code)
+                                        .monospace()
+                                        .small()
+                                        .color(fg),
+                                );
                             }
-                            BannerTone::Offline => {
-                                if ui.button("Connect…").clicked() {
-                                    action = Some(StateBannerAction::Connect);
-                                }
-                            }
-                            BannerTone::ArmedDanger => {
-                                if ui.button(RichText::new("Disarm").strong()).clicked() {
-                                    action = Some(StateBannerAction::ArmToggle);
-                                }
-                            }
-                            BannerTone::SafeDisarmed => {
-                                if ui.button("Arm laser").clicked() {
-                                    action = Some(StateBannerAction::ArmToggle);
-                                }
-                            }
-                            _ => {}
+                            ui.label(RichText::new(&self.detail).small().color(fg));
                         }
-                        if !homed && !matches!(self.tone, BannerTone::Offline | BannerTone::FaultCritical) {
-                            if ui.button("Home axes").clicked() {
-                                action = Some(StateBannerAction::HomeAxes);
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.visuals_mut().override_text_color = None;
+                            match self.tone {
+                                BannerTone::FaultCritical => {
+                                    if ui.button(RichText::new("Details").strong()).clicked() {
+                                        action = Some(StateBannerAction::AlarmDetails);
+                                    }
+                                    if ui
+                                        .button(RichText::new("Reset alarm").strong())
+                                        .clicked()
+                                    {
+                                        action = Some(StateBannerAction::ResetAlarm);
+                                    }
+                                }
+                                BannerTone::Offline => {
+                                    if ui.button("Connect…").clicked() {
+                                        action = Some(StateBannerAction::Connect);
+                                    }
+                                }
+                                BannerTone::ArmedDanger => {
+                                    if ui.button(RichText::new("Disarm").strong()).clicked() {
+                                        action = Some(StateBannerAction::ArmToggle);
+                                    }
+                                }
+                                BannerTone::SafeDisarmed => {
+                                    if ui.button("Arm laser").clicked() {
+                                        action = Some(StateBannerAction::ArmToggle);
+                                    }
+                                }
+                                _ => {}
                             }
-                        }
+                            if !homed && !matches!(self.tone, BannerTone::Offline | BannerTone::FaultCritical) {
+                                if ui.button("Home axes").clicked() {
+                                    action = Some(StateBannerAction::HomeAxes);
+                                }
+                            }
+                        });
                     });
                 });
 
@@ -283,6 +294,7 @@ impl StateBanner {
                         .inner_margin(Margin::symmetric(10, 6))
                         .show(ui, |ui| {
                             ui.horizontal_wrapped(|ui| {
+                                icons::show_icon(ui, "alert-triangle", 16.0, Color32::WHITE);
                                 ui.label(
                                     RichText::new("Remedy: Verify E-stop loop, doors, chiller, and gas pressure before resetting.")
                                         .color(Color32::WHITE)
@@ -300,6 +312,7 @@ impl StateBanner {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunBarAction {
     Frame,
+    DryRun,
     Arm,
     Disarm,
     Start,
@@ -323,8 +336,8 @@ impl RunBar {
         self.show_with_options(ui, state, false, self.progress, &self.eta_text.clone())
     }
 
-    /// Persistent bottom bar (`56px` min target height), wrapping cleanly into 1, 2, or 3 rows
-    /// at narrow widths with full text labels and AccessKit names. Never inside a scroll area.
+    /// Persistent bottom bar with `56px` touch-target action buttons, Tabler SVG icons,
+    /// wrapping cleanly at narrow widths with full AccessKit names. Never inside a scroll area.
     pub fn show_with_options(
         &mut self,
         ui: &mut egui::Ui,
@@ -339,6 +352,8 @@ impl RunBar {
 
         let width = ui.available_width();
         self.wrapping = width < 820.0;
+        let theme = current_theme_from_ctx(ui.ctx());
+        let tokens = ThemeTokens::for_theme(theme);
 
         let is_running = matches!(state, SafetyState::Running { .. });
         let is_paused = matches!(state, SafetyState::Paused { .. });
@@ -356,6 +371,7 @@ impl RunBar {
         self.enabled_actions.clear();
         if !is_offline && !is_fault && !is_running {
             self.enabled_actions.push(RunBarAction::Frame);
+            self.enabled_actions.push(RunBarAction::DryRun);
             self.enabled_actions.push(RunBarAction::Start);
         }
         if is_running {
@@ -377,47 +393,50 @@ impl RunBar {
         self.enabled_actions.push(RunBarAction::Stop);
 
         let mut clicked = None;
-        let btn_h = RUN_BAR_HEIGHT_PX - 12.0; // crisp 44px inside 56px padded bar
+        let btn_h = RUN_BAR_HEIGHT_PX; // >= 56.0 px touch target on every RunBar button
 
         egui::Frame::new()
-            .fill(ui.visuals().panel_fill)
-            .stroke(Stroke::new(
-                1.0,
-                ui.visuals().widgets.noninteractive.bg_stroke.color,
-            ))
-            .inner_margin(Margin::symmetric(8, 6))
+            .fill(tokens.window)
+            .stroke(Stroke::new(1.0, tokens.border))
+            .inner_margin(Margin::symmetric(8, 4))
             .show(ui, |ui| {
-                ui.set_min_height(RUN_BAR_HEIGHT_PX - 12.0);
+                ui.set_min_height(RUN_BAR_HEIGHT_PX);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
 
-                    // Compact state pill
+                    // Compact theme-aware state pill with SVG icon
                     let banner = StateBanner::from_safety_state(state);
-                    let (bg, fg, _) = banner.palette();
-                    egui::Frame::new()
-                        .fill(bg)
-                        .corner_radius(CornerRadius::same(4))
-                        .inner_margin(Margin::symmetric(10, 8))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(state.as_str().to_ascii_uppercase())
-                                    .strong()
-                                    .color(fg),
-                            );
-                        });
+                    let (bg, fg, _) = banner.palette_for_theme(theme);
+                    let st_icon = icons::state_icon_name(banner.icon_key()).unwrap_or("circle-dot");
+                    icons::state_chip(
+                        ui,
+                        st_icon,
+                        &state.as_str().to_ascii_uppercase(),
+                        bg,
+                        fg,
+                        16.0,
+                    );
 
                     if !in_run_workspace {
                         let start_enabled = !is_offline && !is_fault;
                         let start_label = if is_paused { "Resume" } else { "Start" };
-                        if ui
-                            .add_enabled(
-                                start_enabled,
-                                egui::Button::new(RichText::new(start_label).strong())
-                                    .min_size(vec2(78.0, btn_h)),
-                            )
-                            .on_hover_text("Start job (F5)")
-                            .clicked()
-                        {
+                        let start_resp = ui
+                            .add_enabled_ui(start_enabled, |ui| {
+                                icons::icon_text_button(
+                                    ui,
+                                    "player-play",
+                                    20.0,
+                                    RichText::new(start_label).strong(),
+                                    tokens.success,
+                                    vec2(82.0, btn_h),
+                                    None,
+                                    None,
+                                    false,
+                                )
+                            })
+                            .inner
+                            .on_hover_text("Start job (F5)");
+                        if start_resp.clicked() {
                             clicked = Some(if has_bp {
                                 RunBarAction::ResumeBreakpoint
                             } else {
@@ -425,67 +444,124 @@ impl RunBar {
                             });
                         }
 
-                        if ui
-                            .add_enabled(
-                                is_running,
-                                egui::Button::new(RichText::new("Hold").strong())
-                                    .min_size(vec2(68.0, btn_h)),
-                            )
-                            .on_hover_text("One-way Hold (Space)")
-                            .clicked()
-                        {
+                        let hold_resp = ui
+                            .add_enabled_ui(is_running, |ui| {
+                                icons::icon_text_button(
+                                    ui,
+                                    "player-pause",
+                                    20.0,
+                                    RichText::new("Hold").strong(),
+                                    tokens.warning,
+                                    vec2(72.0, btn_h),
+                                    None,
+                                    None,
+                                    false,
+                                )
+                            })
+                            .inner
+                            .on_hover_text("One-way Hold (Space)");
+                        if hold_resp.clicked() {
                             clicked = Some(RunBarAction::Hold);
                         }
                     }
 
-                    // Extra-wide danger-red STOP button — ALWAYS visible and discoverable via AccessKit label "Stop"
-                    let stop_btn = egui::Button::new(
+                    // Extra-wide danger-red STOP button — ALWAYS visible, >= 80px and wider than Frame
+                    let stop_resp = icons::icon_text_button(
+                        ui,
+                        "player-stop",
+                        22.0,
                         RichText::new("Stop")
                             .strong()
                             .size(16.0)
                             .color(Color32::WHITE),
+                        Color32::WHITE,
+                        vec2(116.0, btn_h),
+                        Some(STOP_RED_FILL),
+                        Some(Stroke::new(2.0, Color32::WHITE)),
+                        false,
                     )
-                    .fill(STOP_RED_FILL)
-                    .stroke(Stroke::new(2.0, Color32::WHITE))
-                    .min_size(vec2(108.0, btn_h));
-                    let stop_resp = ui.add(stop_btn).on_hover_text("Emergency Stop (Esc / F12)");
+                    .on_hover_text("Emergency Stop (Esc / F12)");
                     stop_resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Stop"));
                     if stop_resp.clicked() {
                         clicked = Some(RunBarAction::Stop);
                     }
 
                     if !in_run_workspace {
-                        if ui
-                            .add_enabled(
-                                !is_offline && !is_fault && !is_running,
-                                egui::Button::new("Frame").min_size(vec2(68.0, btn_h)),
-                            )
-                            .on_hover_text("Trace bounding box (F6)")
-                            .clicked()
-                        {
+                        let non_run_enabled = !is_offline && !is_fault && !is_running;
+                        let frame_resp = ui
+                            .add_enabled_ui(non_run_enabled, |ui| {
+                                icons::icon_text_button(
+                                    ui,
+                                    "frame",
+                                    18.0,
+                                    "Frame",
+                                    tokens.text,
+                                    vec2(78.0, btn_h),
+                                    None,
+                                    None,
+                                    false,
+                                )
+                            })
+                            .inner
+                            .on_hover_text("Trace bounding box (F6)");
+                        if frame_resp.clicked() {
                             clicked = Some(RunBarAction::Frame);
                         }
 
-                        let dry_btn = egui::Button::new("Dry run").min_size(vec2(74.0, btn_h));
-                        if ui
-                            .add_enabled(!is_offline && !is_fault && !is_running, dry_btn)
-                            .on_hover_text("Run job with laser locked off (Shift+F6)")
-                            .clicked()
-                        {
-                            clicked = Some(RunBarAction::Start);
+                        // P0 SAFETY FIX: Dry run MUST emit RunBarAction::DryRun (NEVER Start!)
+                        let dry_resp = ui
+                            .add_enabled_ui(non_run_enabled, |ui| {
+                                icons::icon_text_button(
+                                    ui,
+                                    "route",
+                                    18.0,
+                                    "Dry run",
+                                    tokens.text,
+                                    vec2(84.0, btn_h),
+                                    None,
+                                    None,
+                                    false,
+                                )
+                            })
+                            .inner
+                            .on_hover_text("Run job with laser locked off (Shift+F6)");
+                        if dry_resp.clicked() {
+                            clicked = Some(RunBarAction::DryRun);
                         }
 
                         let arm_label = if is_armed { "Disarm" } else { "Arm" };
-                        let arm_btn = if is_armed {
-                            egui::Button::new(
-                                RichText::new(arm_label).strong().color(Color32::BLACK),
-                            )
-                            .fill(ARMED_AMBER)
-                            .min_size(vec2(74.0, btn_h))
-                        } else {
-                            egui::Button::new(arm_label).min_size(vec2(74.0, btn_h))
-                        };
-                        if ui.add_enabled(!is_offline && !is_fault, arm_btn).clicked() {
+                        let arm_icon = if is_armed { "bolt-off" } else { "bolt" };
+                        let (armed_bg, armed_fg) = state_tokens(theme, "ARMED");
+                        let arm_resp = ui
+                            .add_enabled_ui(!is_offline && !is_fault, |ui| {
+                                if is_armed {
+                                    icons::icon_text_button(
+                                        ui,
+                                        arm_icon,
+                                        18.0,
+                                        RichText::new(arm_label).strong().color(armed_fg),
+                                        armed_fg,
+                                        vec2(82.0, btn_h),
+                                        Some(armed_bg),
+                                        Some(Stroke::new(1.5, armed_fg)),
+                                        false,
+                                    )
+                                } else {
+                                    icons::icon_text_button(
+                                        ui,
+                                        arm_icon,
+                                        18.0,
+                                        arm_label,
+                                        tokens.text,
+                                        vec2(78.0, btn_h),
+                                        None,
+                                        None,
+                                        false,
+                                    )
+                                }
+                            })
+                            .inner;
+                        if arm_resp.clicked() {
                             clicked = Some(if is_armed {
                                 RunBarAction::Disarm
                             } else {
@@ -494,16 +570,25 @@ impl RunBar {
                         }
 
                         if is_fault
-                            && ui
-                                .add(egui::Button::new("Reset alarm").min_size(vec2(96.0, btn_h)))
-                                .clicked()
+                            && icons::icon_text_button(
+                                ui,
+                                "refresh",
+                                18.0,
+                                "Reset alarm",
+                                tokens.text,
+                                vec2(104.0, btn_h),
+                                None,
+                                None,
+                                false,
+                            )
+                            .clicked()
                         {
                             clicked = Some(RunBarAction::ResetAlarm);
                         }
                     }
 
                     // Progress bar & ETA (always visible)
-                    let bar_w = if width < 520.0 { 110.0 } else { 150.0 };
+                    let bar_w = if width < 520.0 { 100.0 } else { 150.0 };
                     ui.add(
                         egui::ProgressBar::new(self.progress)
                             .desired_width(bar_w)
@@ -686,7 +771,13 @@ impl JogPad {
 
     pub fn show(&mut self, ui: &mut egui::Ui, now_ms: u64) -> Option<SafetyChromeEvent> {
         let mut emitted: Option<SafetyChromeEvent> = None;
-        let window_focused = ui.ctx().input(|i| i.viewport().focused.unwrap_or(true));
+        let window_focused = ui.ctx().input(|i| {
+            i.viewport().focused.unwrap_or(true)
+                && !i
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, Event::WindowFocused(false)))
+        });
         self.origin_clicked = false;
 
         // Collect raw touch events so multi-touch Start/Move/End/Cancel immediately drive dead-man.
@@ -716,31 +807,31 @@ impl JogPad {
                         .show(ui, |ui| {
                             // Row 0: [ ] [Y+] [ ]
                             ui.allocate_space(cell);
-                            if let Some((r, evt)) =
+                            if let Some((r, held, evt)) =
                                 self.draw_cell(ui, cell, JogDirection::PosY, now_ms)
                             {
                                 cell_rects.push((JogDirection::PosY, r));
+                                if held {
+                                    any_held_now = true;
+                                }
                                 if evt.is_some() {
                                     emitted = evt;
                                 }
-                            }
-                            if self.active_dir == Some(JogDirection::PosY) {
-                                any_held_now = true;
                             }
                             ui.allocate_space(cell);
                             ui.end_row();
 
                             // Row 1: [X-] [Origin] [X+]
-                            if let Some((r, evt)) =
+                            if let Some((r, held, evt)) =
                                 self.draw_cell(ui, cell, JogDirection::NegX, now_ms)
                             {
                                 cell_rects.push((JogDirection::NegX, r));
+                                if held {
+                                    any_held_now = true;
+                                }
                                 if evt.is_some() {
                                     emitted = evt;
                                 }
-                            }
-                            if self.active_dir == Some(JogDirection::NegX) {
-                                any_held_now = true;
                             }
 
                             let origin_resp = ui
@@ -753,31 +844,31 @@ impl JogPad {
                                 self.origin_clicked = true;
                             }
 
-                            if let Some((r, evt)) =
+                            if let Some((r, held, evt)) =
                                 self.draw_cell(ui, cell, JogDirection::PosX, now_ms)
                             {
                                 cell_rects.push((JogDirection::PosX, r));
+                                if held {
+                                    any_held_now = true;
+                                }
                                 if evt.is_some() {
                                     emitted = evt;
                                 }
-                            }
-                            if self.active_dir == Some(JogDirection::PosX) {
-                                any_held_now = true;
                             }
                             ui.end_row();
 
                             // Row 2: [ ] [Y-] [ ]
                             ui.allocate_space(cell);
-                            if let Some((r, evt)) =
+                            if let Some((r, held, evt)) =
                                 self.draw_cell(ui, cell, JogDirection::NegY, now_ms)
                             {
                                 cell_rects.push((JogDirection::NegY, r));
+                                if held {
+                                    any_held_now = true;
+                                }
                                 if evt.is_some() {
                                     emitted = evt;
                                 }
-                            }
-                            if self.active_dir == Some(JogDirection::NegY) {
-                                any_held_now = true;
                             }
                             ui.allocate_space(cell);
                             ui.end_row();
@@ -788,26 +879,28 @@ impl JogPad {
                     // Z column
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-                        if let Some((r, evt)) = self.draw_cell(ui, cell, JogDirection::PosZ, now_ms)
+                        if let Some((r, held, evt)) =
+                            self.draw_cell(ui, cell, JogDirection::PosZ, now_ms)
                         {
                             cell_rects.push((JogDirection::PosZ, r));
+                            if held {
+                                any_held_now = true;
+                            }
                             if evt.is_some() {
                                 emitted = evt;
                             }
-                        }
-                        if self.active_dir == Some(JogDirection::PosZ) {
-                            any_held_now = true;
                         }
                         ui.allocate_space(cell);
-                        if let Some((r, evt)) = self.draw_cell(ui, cell, JogDirection::NegZ, now_ms)
+                        if let Some((r, held, evt)) =
+                            self.draw_cell(ui, cell, JogDirection::NegZ, now_ms)
                         {
                             cell_rects.push((JogDirection::NegZ, r));
+                            if held {
+                                any_held_now = true;
+                            }
                             if evt.is_some() {
                                 emitted = evt;
                             }
-                        }
-                        if self.active_dir == Some(JogDirection::NegZ) {
-                            any_held_now = true;
                         }
                     });
                 },
@@ -899,7 +992,7 @@ impl JogPad {
         size: Vec2,
         dir: JogDirection,
         now_ms: u64,
-    ) -> Option<(Rect, Option<SafetyChromeEvent>)> {
+    ) -> Option<(Rect, bool, Option<SafetyChromeEvent>)> {
         let is_active = self.active_dir == Some(dir);
         let btn = egui::Button::new(RichText::new(dir.label()).strong().size(15.0))
             .min_size(size)
@@ -908,15 +1001,21 @@ impl JogPad {
         let resp = ui.add(btn).on_hover_text(dir.accessible_name());
         resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, dir.accessible_name()));
 
+        let held = resp.is_pointer_button_down_on();
         let mut evt = None;
-        if resp.is_pointer_button_down_on() {
+        if held {
             if self.active_dir != Some(dir) {
                 evt = Some(self.press(dir, now_ms));
             }
-        } else if is_active && resp.drag_stopped() {
+        } else if is_active
+            && self.active_touch_id.is_none()
+            && (resp.drag_stopped()
+                || resp.clicked()
+                || ui.ctx().input(|i| i.pointer.any_released()))
+        {
             evt = self.release();
         }
-        Some((resp.rect, evt))
+        Some((resp.rect, held, evt))
     }
 }
 
@@ -956,7 +1055,13 @@ impl HoldToFireButton {
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui, dt_s: f64) -> Option<SafetyChromeEvent> {
-        let window_focused = ui.ctx().input(|i| i.viewport().focused.unwrap_or(true));
+        let window_focused = ui.ctx().input(|i| {
+            i.viewport().focused.unwrap_or(true)
+                && !i
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, Event::WindowFocused(false)))
+        });
         let label = if !self.armed {
             "Hold to fire (disarmed)"
         } else if self.firing {
@@ -1038,43 +1143,71 @@ pub struct SafetyChromeState {
 }
 
 impl SafetyChromeState {
-    /// Handle global safety shortcuts:
-    /// - `Esc` / `F12` ALWAYS fire `EmergencyHalt` even inside open modal dialogs or focused text edits.
-    /// - `Space` triggers one-way `Hold` strictly when a job is active and NO text input has focus.
+    /// Returns `true` when a job, active jog, or manual laser pulse is in progress.
+    pub fn is_motion_or_job_active(&self) -> bool {
+        matches!(self.safety_state, SafetyState::Running { .. })
+            || self.jog_pad.active_dir.is_some()
+            || self.hold_to_fire.firing
+    }
+
+    /// Context-aware global safety key filter:
+    /// - `F12` ALWAYS emits `EmergencyHalt`, even when idle, in a modal, or typing.
+    /// - `Escape` emits `EmergencyHalt` ONLY when `job_or_motion_active` is `true`; when idle,
+    ///   returns `None` so callers can close palette/modals or cancel the active draw tool.
+    /// - `Space` triggers one-way `Hold` strictly when running and NO text input has focus.
     /// - `F5` / `F6` are forwarded to `MotionKeyGuard` (ignoring repeats and text focus).
-    pub fn process_key_event(
+    pub fn process_key_event_contextual(
         &mut self,
         key: Key,
         pressed: bool,
         text_input_focused: bool,
         modal_open: bool,
+        job_or_motion_active: bool,
     ) -> Option<SafetyChromeEvent> {
-        self.process_key_event_with_mods(key, pressed, text_input_focused, modal_open, false)
+        self.process_key_event_contextual_with_mods(
+            key,
+            pressed,
+            text_input_focused,
+            modal_open,
+            job_or_motion_active,
+            false,
+        )
     }
 
-    pub fn process_key_event_with_mods(
+    pub fn process_key_event_contextual_with_mods(
         &mut self,
         key: Key,
         pressed: bool,
         text_input_focused: bool,
         _modal_open: bool,
+        job_or_motion_active: bool,
         shift: bool,
     ) -> Option<SafetyChromeEvent> {
-        if pressed && GLOBAL_HALT_KEYS.contains(&key) {
-            let source = match key {
-                Key::Escape => "Escape",
-                Key::F12 => "F12",
-                _ => "GlobalHalt",
-            };
+        if pressed && key == Key::F12 {
             self.halt_count += 1;
             let _ = self.jog_pad.release();
             self.hold_to_fire.armed = false;
             let _ = self.hold_to_fire.update(false, false, 0.0);
             let evt = SafetyChromeEvent::EmergencyHalt {
-                source: source.to_string(),
+                source: "F12".to_string(),
             };
             self.last_event = Some(evt.clone());
             return Some(evt);
+        }
+
+        if pressed && key == Key::Escape {
+            if job_or_motion_active {
+                self.halt_count += 1;
+                let _ = self.jog_pad.release();
+                self.hold_to_fire.armed = false;
+                let _ = self.hold_to_fire.update(false, false, 0.0);
+                let evt = SafetyChromeEvent::EmergencyHalt {
+                    source: "Escape".to_string(),
+                };
+                self.last_event = Some(evt.clone());
+                return Some(evt);
+            }
+            return None;
         }
 
         if pressed && key == Key::Space {
@@ -1099,5 +1232,37 @@ impl SafetyChromeState {
         }
 
         None
+    }
+
+    /// Backwards-compatible wrapper that derives `job_or_motion_active` from
+    /// [`Self::is_motion_or_job_active`].
+    pub fn process_key_event(
+        &mut self,
+        key: Key,
+        pressed: bool,
+        text_input_focused: bool,
+        modal_open: bool,
+    ) -> Option<SafetyChromeEvent> {
+        let active = self.is_motion_or_job_active();
+        self.process_key_event_contextual(key, pressed, text_input_focused, modal_open, active)
+    }
+
+    pub fn process_key_event_with_mods(
+        &mut self,
+        key: Key,
+        pressed: bool,
+        text_input_focused: bool,
+        modal_open: bool,
+        shift: bool,
+    ) -> Option<SafetyChromeEvent> {
+        let active = self.is_motion_or_job_active();
+        self.process_key_event_contextual_with_mods(
+            key,
+            pressed,
+            text_input_focused,
+            modal_open,
+            active,
+            shift,
+        )
     }
 }

@@ -1,13 +1,16 @@
 //! 6 simulator-only operator training lessons backed by [`Procedure`].
 //! Lessons refuse to start unless `is_simulator == true`, and tag runs as `practice`.
 
-use crate::procedures::{HaltCallback, Procedure, ProcedureStep, StepKind};
+use crate::procedures::{HaltCallback, Procedure, ProcedureState, ProcedureStep, StepKind};
 use indexmap::IndexMap;
+use rslaser_model::{Arc, Contour, Craft, Document, LayerParams, Line, Part, Point, Segment};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use thiserror::Error;
 
 pub const LESSON_COUNT: usize = 6;
 pub const TASK_TIMEOUT_S: f64 = 900.0;
+pub const PRACTICE_SPEED_MM_S: f64 = 40.0;
 
 #[derive(Debug, Error)]
 pub enum PracticeError {
@@ -128,6 +131,125 @@ impl PracticeService {
             lesson.procedure.abort("practice aborted", halter);
         }
     }
+
+    pub fn active_lesson_mut(&mut self) -> Option<&mut PracticeLesson> {
+        let id = self.active?;
+        self.lessons.iter_mut().find(|l| l.id == id)
+    }
+
+    /// Mark the active lesson complete, updating passed flag and best/last duration.
+    pub fn complete_active(&mut self, elapsed_s: f64) -> Option<PracticeLessonId> {
+        let id = self.active.take()?;
+        if let Some(lesson) = self.lessons.iter_mut().find(|l| l.id == id) {
+            lesson.procedure.state = ProcedureState::Done;
+            lesson.procedure.current_index = lesson.procedure.steps.len();
+        }
+        let dur = elapsed_s.max(0.0);
+        let prog = self.progress.entry(id.as_str().to_string()).or_default();
+        prog.passed = true;
+        prog.last_time_s = Some(dur);
+        prog.best_time_s = Some(match prog.best_time_s {
+            Some(prev) => prev.min(dur),
+            None => dur,
+        });
+        Some(id)
+    }
+}
+
+fn practice_rect(x0: f64, y0: f64, w: f64, h: f64) -> Contour {
+    let pts = [
+        Point::new(x0, y0),
+        Point::new(x0 + w, y0),
+        Point::new(x0 + w, y0 + h),
+        Point::new(x0, y0 + h),
+    ];
+    Contour::new(
+        (0..4)
+            .map(|i| Segment::Line(Line::new(pts[i], pts[(i + 1) % 4])))
+            .collect(),
+        true,
+    )
+}
+
+fn practice_circle(cx: f64, cy: f64, r: f64) -> Contour {
+    let p_pos = Point::new(cx + r, cy);
+    let p_neg = Point::new(cx - r, cy);
+    let c = Point::new(cx, cy);
+    Contour::new(
+        vec![
+            Segment::Arc(Arc {
+                start: p_pos,
+                end: p_neg,
+                center: c,
+                ccw: true,
+            }),
+            Segment::Arc(Arc {
+                start: p_neg,
+                end: p_pos,
+                center: c,
+                ccw: true,
+            }),
+        ],
+        true,
+    )
+}
+
+/// Build the canonical 300 × 200 mm simulator practice sheet (`plate`, `bracket`, `washer`)
+/// matching Python `services/practice.py::practice_document`.
+pub fn practice_document() -> Document {
+    let plate = Part::new(
+        "practice plate",
+        vec![
+            practice_circle(60.0, 60.0, 12.0),
+            practice_circle(140.0, 60.0, 12.0),
+            practice_rect(20.0, 20.0, 160.0, 80.0),
+        ],
+        Craft {
+            layer: 1,
+            ..Craft::default()
+        },
+    );
+    let bracket = Part::new(
+        "practice bracket",
+        vec![practice_rect(200.0, 20.0, 80.0, 60.0)],
+        Craft {
+            layer: 1,
+            ..Craft::default()
+        },
+    );
+    let washer = Part::new(
+        "practice washer",
+        vec![
+            practice_circle(240.0, 140.0, 10.0),
+            practice_circle(240.0, 140.0, 30.0),
+        ],
+        Craft {
+            layer: 1,
+            ..Craft::default()
+        },
+    );
+    let mut layer = LayerParams::new(1);
+    layer.speed = PRACTICE_SPEED_MM_S;
+    layer.power_pct = 30.0;
+    let mut layers = IndexMap::new();
+    layers.insert(1, layer);
+    let mut doc = Document::new(vec![plate, bracket, washer], layers);
+    doc.extra.insert("practice".to_string(), json!(true));
+    doc.extra.insert("sheet_width_mm".to_string(), json!(300.0));
+    doc.extra
+        .insert("sheet_height_mm".to_string(), json!(200.0));
+    doc.extra
+        .insert("sheet_bounds".to_string(), json!([0.0, 0.0, 300.0, 200.0]));
+    doc
+}
+
+/// Check whether `doc` is a simulator practice sheet created by [`practice_document`].
+pub fn is_practice_document(doc: &Document) -> bool {
+    doc.extra
+        .get("practice")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+        && !doc.parts.is_empty()
 }
 
 fn lesson(

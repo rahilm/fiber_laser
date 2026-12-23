@@ -17,10 +17,14 @@ rslaser-i18n = { workspace = true }
 rslaser-formats-cad = { workspace = true }
 rslaser-cam-nc = { workspace = true }
 rslaser-nest = { workspace = true }
+rslaser-io = { workspace = true }
+rslaser-ops = { workspace = true }
 rslaser-machine = { workspace = true }
+rslaser-supervisor = { workspace = true }
 rslaser-devices = { workspace = true }
 rslaser-controller = { workspace = true }
 rslaser-notify = { workspace = true }
+rslaser-diag-report = { workspace = true }
 rslaser-services = { workspace = true }
 rslaser-canvas = { workspace = true }
 egui = { workspace = true }
@@ -31,6 +35,12 @@ egui_extras = { workspace = true }
 egui_tiles = { workspace = true }
 egui_plot = { workspace = true }
 tiny-skia = { workspace = true }
+image = { workspace = true }
+csv = { workspace = true }
+rusqlite = { workspace = true }
+roxmltree = { workspace = true }
+zip = { workspace = true }
+usvg = { workspace = true }
 clap = { workspace = true }
 parking_lot = { workspace = true }
 arc-swap = { workspace = true }

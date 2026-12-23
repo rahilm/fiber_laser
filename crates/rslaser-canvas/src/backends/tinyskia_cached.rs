@@ -23,6 +23,7 @@ use crate::scene::{
     PIERCE_RING_RADIUS_PX, PIERCE_RING_WIDTH_PX, RasterLayer, START_DOT_RADIUS_PX, ToolpathRole,
     bbox_intersects,
 };
+use crate::spatial::SnapKind;
 use egui::ColorImage;
 use indexmap::IndexMap;
 use std::time::Instant;
@@ -38,6 +39,17 @@ struct StaticKey {
     theme_mode: crate::colors::ThemeMode,
     colorblind: bool,
     show_grid: bool,
+    show_leads: bool,
+    show_kerf: bool,
+    show_microjoints: bool,
+    show_pierce_points: bool,
+    show_move_path: bool,
+    show_index: bool,
+    show_start: bool,
+    show_direction: bool,
+    show_bbox: bool,
+    show_toolpath: bool,
+    unclosed_red: bool,
     unit: crate::camera::LengthUnit,
     table_bits: [u64; 2],
     pm_size: [u32; 2],
@@ -51,6 +63,17 @@ impl StaticKey {
             theme_mode: theme.mode,
             colorblind: theme.colorblind_palette,
             show_grid: scene.options.show_grid,
+            show_leads: scene.options.show_leads,
+            show_kerf: scene.options.show_kerf,
+            show_microjoints: scene.options.show_microjoints,
+            show_pierce_points: scene.options.show_pierce_points,
+            show_move_path: scene.options.show_move_path,
+            show_index: scene.options.show_index,
+            show_start: scene.options.show_start,
+            show_direction: scene.options.show_direction,
+            show_bbox: scene.options.show_bbox,
+            show_toolpath: scene.options.show_toolpath,
+            unclosed_red: scene.options.unclosed_red,
             unit: scene.options.length_unit,
             table_bits: [
                 scene.options.table_size_mm[0].to_bits(),
@@ -510,11 +533,13 @@ impl TinySkiaCachedBackend {
             for role in ToolpathRole::ALL_ORDERED {
                 let visible = match role {
                     ToolpathRole::Rapid => show_rapid,
-                    ToolpathRole::Cut | ToolpathRole::BadLead => true,
-                    ToolpathRole::Kerf
-                    | ToolpathRole::Gap
-                    | ToolpathRole::LeadOut
-                    | ToolpathRole::LeadIn => show_tp,
+                    ToolpathRole::Cut => true,
+                    ToolpathRole::BadLead => scene.options.show_leads,
+                    ToolpathRole::Kerf => show_tp && scene.options.show_kerf,
+                    ToolpathRole::Gap => show_tp && scene.options.show_microjoints,
+                    ToolpathRole::LeadOut | ToolpathRole::LeadIn => {
+                        show_tp && scene.options.show_leads
+                    }
                 };
                 if !visible {
                     continue;
@@ -579,14 +604,18 @@ impl TinySkiaCachedBackend {
                         continue;
                     }
                     if mk.lead_length_mm > 0.0 {
-                        let pp = mapper.world_to_pm(mk.pierce);
-                        push_circle(
-                            &mut pierce_pb,
-                            pp[0],
-                            pp[1],
-                            PIERCE_RING_RADIUS_PX as f32 * dpr,
-                        );
-                        if mk.lead_length_mm * cam.scale < LEAD_GLYPH_MIN_PX {
+                        if scene.options.show_pierce_points {
+                            let pp = mapper.world_to_pm(mk.pierce);
+                            push_circle(
+                                &mut pierce_pb,
+                                pp[0],
+                                pp[1],
+                                PIERCE_RING_RADIUS_PX as f32 * dpr,
+                            );
+                        }
+                        if scene.options.show_leads
+                            && mk.lead_length_mm * cam.scale < LEAD_GLYPH_MIN_PX
+                        {
                             let [dx, dy] = mk.lead_direction.unwrap_or([1.0, 0.0]);
                             let g = LEAD_GLYPH_MIN_PX as f32 * dpr;
                             glyph_pb.move_to(sp[0], sp[1]);
@@ -998,12 +1027,66 @@ fn draw_live_non_trails(
 
     if !scene.live.snap_markers.is_empty() {
         let mut pb = PathBuilder::new();
+        let mut fill_pb = PathBuilder::new();
+        let r = 5.5 * dpr;
         let half = 5.0 * dpr;
-        for &mp in &scene.live.snap_markers {
+        for (i, &mp) in scene.live.snap_markers.iter().enumerate() {
             let p = mapper.world_to_pm(mp);
-            if let Some(r) = Rect::from_xywh(p[0] - half, p[1] - half, 2.0 * half, 2.0 * half) {
-                pb.push_rect(r);
+            let kind = scene
+                .live
+                .snap_marker_kinds
+                .get(i)
+                .copied()
+                .unwrap_or(SnapKind::End);
+            match kind {
+                SnapKind::End => {
+                    if let Some(rect) =
+                        Rect::from_xywh(p[0] - half, p[1] - half, 2.0 * half, 2.0 * half)
+                    {
+                        pb.push_rect(rect);
+                    }
+                }
+                SnapKind::Mid => {
+                    pb.move_to(p[0], p[1] - r);
+                    pb.line_to(p[0] + r, p[1] + r * 0.78);
+                    pb.line_to(p[0] - r, p[1] + r * 0.78);
+                    pb.close();
+                }
+                SnapKind::Center => {
+                    push_circle(&mut pb, p[0], p[1], r);
+                }
+                SnapKind::Quadrant => {
+                    pb.move_to(p[0], p[1] - r);
+                    pb.line_to(p[0] + r, p[1]);
+                    pb.line_to(p[0], p[1] + r);
+                    pb.line_to(p[0] - r, p[1]);
+                    pb.close();
+                }
+                SnapKind::Intersection => {
+                    let d = r * 0.9;
+                    pb.move_to(p[0] - d, p[1] - d);
+                    pb.line_to(p[0] + d, p[1] + d);
+                    pb.move_to(p[0] - d, p[1] + d);
+                    pb.line_to(p[0] + d, p[1] - d);
+                }
+                SnapKind::Grid => {
+                    let d = r * 0.85;
+                    push_circle(&mut fill_pb, p[0], p[1], 1.8 * dpr);
+                    pb.move_to(p[0] - d, p[1]);
+                    pb.line_to(p[0] + d, p[1]);
+                    pb.move_to(p[0], p[1] - d);
+                    pb.line_to(p[0], p[1] + d);
+                }
             }
+        }
+        if let Some(fp) = fill_pb.finish() {
+            pm.fill_path(
+                &fp,
+                &solid_paint(pal.marker),
+                tiny_skia::FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
         }
         if let Some(p) = pb.finish() {
             let st = make_stroke(1.5 * dpr, LinePattern::Solid, dpr);
