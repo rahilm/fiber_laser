@@ -58,6 +58,18 @@ pub struct MachineState {
     pub armed: bool,
     pub fault: String,
     pub link_ok: bool,
+    #[serde(default)]
+    pub elapsed_s: f64,
+    #[serde(default)]
+    pub eta_s: f64,
+    #[serde(default)]
+    pub total_time_s: f64,
+    #[serde(default)]
+    pub current_contour: usize,
+    #[serde(default)]
+    pub total_contours: usize,
+    #[serde(default)]
+    pub is_rapid: bool,
 }
 
 impl Default for MachineState {
@@ -87,6 +99,12 @@ impl Default for MachineState {
             armed: false,
             fault: String::new(),
             link_ok: false,
+            elapsed_s: 0.0,
+            eta_s: 0.0,
+            total_time_s: 0.0,
+            current_contour: 0,
+            total_contours: 0,
+            is_rapid: false,
         }
     }
 }

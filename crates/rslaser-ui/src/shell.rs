@@ -16,8 +16,11 @@ use egui::{
 use rslaser_canvas::colors::{COLORBLIND_DARK_HEX, Rgba};
 use rslaser_i18n::LANGUAGES;
 use rslaser_machine::SafetyState;
+use rslaser_services::units::Units;
 use rslaser_services::usermodes::UserMode;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::path::PathBuf;
 
 /// Exact Python `rslaser/ui/shell/menu_spec.py` 10-menu taxonomy.
 pub const MENU_NAMES: [&str; 10] = [
@@ -498,7 +501,18 @@ pub fn apply_theme(ctx: &egui::Context, theme: AppTheme) {
 /// Format machine XYZ coordinate readout wrapped in LTR isolate (`U+200E` + `U+2066..U+2069`)
 /// so negative coordinates never visually reorder under RTL UI (e.g. Arabic).
 pub fn format_machine_coord_ltr(axis: &str, mm: f64, rtl: bool) -> String {
-    let base = format!("{axis}: {mm:+.1} mm");
+    format_machine_coord_ltr_unit(axis, mm, "mm", 1, rtl)
+}
+
+/// Unit-aware LTR-isolated machine coordinate readout formatter.
+pub fn format_machine_coord_ltr_unit(
+    axis: &str,
+    value: f64,
+    unit: &str,
+    decimals: usize,
+    rtl: bool,
+) -> String {
+    let base = format!("{axis}: {value:+.decimals$} {unit}");
     if rtl {
         format!("\u{200E}\u{2066}{base}\u{2069}\u{200E}")
     } else {
@@ -885,9 +899,13 @@ pub struct MenuBar {
     pub menus: Vec<String>,
     pub recent_files: Vec<String>,
     pub undo_label: Option<String>,
+    pub redo_label: Option<String>,
     pub active_theme: Option<AppTheme>,
     pub show_classic_ribbon: bool,
     pub panel_states: Vec<(String, String, bool)>,
+    pub pending_open_recent: Option<PathBuf>,
+    pub checked_commands: BTreeSet<String>,
+    pub active_tool_cmd: Option<String>,
 }
 
 impl MenuBar {
@@ -906,6 +924,7 @@ impl MenuBar {
         recent_files: &[String],
         undo_label: Option<&str>,
     ) -> Option<String> {
+        self.pending_open_recent = None;
         let mut clicked_cmd = None;
         let layout = commands_catalog::menu_layout();
         let active_th = active_theme.unwrap_or_else(|| current_theme_from_ctx(ui.ctx()));
@@ -940,7 +959,7 @@ impl MenuBar {
 
     #[allow(clippy::too_many_arguments)]
     fn render_menu_nodes(
-        &self,
+        &mut self,
         ui: &mut egui::Ui,
         nodes: &[MenuNode],
         mode: UserMode,
@@ -983,7 +1002,8 @@ impl MenuBar {
                                         .and_then(|s| s.to_str())
                                         .unwrap_or(path.as_str());
                                     if ui.button(name).on_hover_text(path).clicked() {
-                                        *clicked_cmd = Some("file.open".to_string());
+                                        self.pending_open_recent = Some(PathBuf::from(path));
+                                        *clicked_cmd = Some(format!("open_recent:{path}"));
                                         ui.close();
                                     }
                                 }
@@ -991,22 +1011,52 @@ impl MenuBar {
                             return;
                         }
                         if id == "docks" {
+                            let tokens = ThemeTokens::for_theme(active_theme);
                             if self.panel_states.is_empty() {
                                 for (pid, plabel) in [
                                     ("partlist.show", "Part list"),
                                     ("props.show", "Properties"),
                                     ("diag.log", "Log"),
                                 ] {
-                                    if ui.button(plabel).clicked() {
+                                    let checked = self.checked_commands.contains(pid);
+                                    let icon_name = if checked { "circle-check" } else { "point" };
+                                    let tint = if checked { tokens.accent } else { text_col };
+                                    if icons::icon_text_button(
+                                        ui,
+                                        icon_name,
+                                        ICON_S,
+                                        plabel,
+                                        tint,
+                                        vec2(160.0, 24.0),
+                                        Some(Color32::TRANSPARENT),
+                                        Some(Stroke::NONE),
+                                        checked,
+                                    )
+                                    .clicked()
+                                    {
                                         *clicked_cmd = Some(pid.to_string());
                                         ui.close();
                                     }
                                 }
                             } else {
-                                for (pid, plabel, visible) in &self.panel_states {
-                                    let mark = if *visible { "[x] " } else { "   " };
-                                    if ui.button(format!("{mark}{plabel}")).clicked() {
-                                        *clicked_cmd = Some(pid.clone());
+                                let states = self.panel_states.clone();
+                                for (pid, plabel, visible) in states {
+                                    let icon_name = if visible { "circle-check" } else { "point" };
+                                    let tint = if visible { tokens.accent } else { text_col };
+                                    if icons::icon_text_button(
+                                        ui,
+                                        icon_name,
+                                        ICON_S,
+                                        plabel,
+                                        tint,
+                                        vec2(160.0, 24.0),
+                                        Some(Color32::TRANSPARENT),
+                                        Some(Stroke::NONE),
+                                        visible,
+                                    )
+                                    .clicked()
+                                    {
+                                        *clicked_cmd = Some(pid);
                                         ui.close();
                                     }
                                 }
@@ -1063,14 +1113,21 @@ impl MenuBar {
             "shell.theme_dark" => active_theme == AppTheme::Dark,
             "shell.theme_high_contrast" => active_theme == AppTheme::HighContrast,
             "shell.theme_system" => active_theme == AppTheme::System,
-            "shell.classic_ribbon" => self.show_classic_ribbon,
-            _ => false,
+            "shell.classic_ribbon" => {
+                self.show_classic_ribbon || self.checked_commands.contains(id)
+            }
+            _ => self.checked_commands.contains(id) || self.active_tool_cmd.as_deref() == Some(id),
         };
         let label = if id == "edit.undo"
             && let Some(step) = undo_label
             && !step.is_empty()
         {
             format!("Undo {step}")
+        } else if id == "edit.redo"
+            && let Some(step) = self.redo_label.as_deref()
+            && !step.is_empty()
+        {
+            format!("Redo {step}")
         } else {
             cmd.label.clone()
         };
@@ -1428,7 +1485,12 @@ pub struct WorkspaceToolbarItem {
 /// Adaptive contextual toolbar (`fit_toolbar`) that progressively sheds non-primary
 /// text labels into icon-only buttons on narrow viewports before wrapping.
 #[derive(Debug, Clone, Default)]
-pub struct WorkspaceToolbar;
+pub struct WorkspaceToolbar {
+    pub checked_commands: BTreeSet<String>,
+    pub undo_label: Option<String>,
+    pub redo_label: Option<String>,
+    pub active_tool_cmd: Option<String>,
+}
 
 impl WorkspaceToolbar {
     pub fn items_for(ws: WorkspaceId) -> &'static [WorkspaceToolbarItem] {
@@ -1647,6 +1709,26 @@ impl WorkspaceToolbar {
                 let reason = commands_catalog::find_command(item.cmd)
                     .and_then(|c| disabled_reason(mode, c.min_mode));
                 let allowed = reason.is_none();
+                let is_active = self.active_tool_cmd.as_deref() == Some(item.cmd)
+                    || self.checked_commands.contains(item.cmd);
+                let tint = if is_active {
+                    tokens.accent
+                } else {
+                    tokens.text
+                };
+                let tooltip = if item.cmd == "edit.undo"
+                    && let Some(step) = self.undo_label.as_deref()
+                    && !step.is_empty()
+                {
+                    format!("Undo {step}")
+                } else if item.cmd == "edit.redo"
+                    && let Some(step) = self.redo_label.as_deref()
+                    && !step.is_empty()
+                {
+                    format!("Redo {step}")
+                } else {
+                    item.label.to_string()
+                };
                 let resp = ui
                     .add_enabled_ui(allowed, |ui| {
                         if show_lbl {
@@ -1655,11 +1737,11 @@ impl WorkspaceToolbar {
                                 item.icon,
                                 ICON_S,
                                 item.label,
-                                tokens.text,
+                                tint,
                                 vec2(0.0, TARGET - 4.0),
                                 None,
                                 None,
-                                false,
+                                is_active,
                             )
                         } else {
                             icons::icon_only_button(
@@ -1667,16 +1749,16 @@ impl WorkspaceToolbar {
                                 item.icon,
                                 ICON_S,
                                 item.label,
-                                tokens.text,
+                                tint,
                                 vec2(30.0, TARGET - 4.0),
-                                false,
+                                is_active,
                             )
                         }
                     })
                     .inner;
                 if let Some(r) = reason {
                     resp.on_disabled_hover_text(r);
-                } else if resp.on_hover_text(item.label).clicked() {
+                } else if resp.on_hover_text(tooltip).clicked() {
                     clicked = Some(item.cmd.to_string());
                 }
             }
@@ -1690,6 +1772,10 @@ pub struct ClassicRibbon {
     pub visible: bool,
     pub active_tab: usize,
     pub tabs: Vec<RibbonTabSpec>,
+    pub checked_commands: BTreeSet<String>,
+    pub undo_label: Option<String>,
+    pub redo_label: Option<String>,
+    pub active_tool_cmd: Option<String>,
 }
 
 impl ClassicRibbon {
@@ -1932,10 +2018,29 @@ impl ClassicRibbon {
         } else {
             btn.text.as_str()
         };
+        let is_active = self.active_tool_cmd.as_deref() == Some(btn.cmd.as_str())
+            || self.checked_commands.contains(btn.cmd.as_str());
         let icon_name = icons::command_icon_name(&btn.cmd).unwrap_or("point");
-        let tint = icons::command_color_role(&btn.cmd)
-            .map(|r| tokens.role_color(r))
-            .unwrap_or(tokens.text);
+        let tint = if is_active {
+            tokens.accent
+        } else {
+            icons::command_color_role(&btn.cmd)
+                .map(|r| tokens.role_color(r))
+                .unwrap_or(tokens.text)
+        };
+        let tooltip = if btn.cmd == "edit.undo"
+            && let Some(step) = self.undo_label.as_deref()
+            && !step.is_empty()
+        {
+            format!("Undo {step}")
+        } else if btn.cmd == "edit.redo"
+            && let Some(step) = self.redo_label.as_deref()
+            && !step.is_empty()
+        {
+            format!("Redo {step}")
+        } else {
+            label.to_string()
+        };
 
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
@@ -1949,7 +2054,7 @@ impl ClassicRibbon {
                         label,
                         tint,
                         vec2(52.0, 68.0),
-                        false,
+                        is_active,
                         true,
                         10.5,
                     )
@@ -1957,7 +2062,7 @@ impl ClassicRibbon {
                 .inner;
             if let Some(ref r) = reason {
                 resp.on_disabled_hover_text(r);
-            } else if resp.on_hover_text(label).clicked() {
+            } else if resp.on_hover_text(tooltip).clicked() {
                 *clicked = Some(btn.cmd.clone());
             }
 
@@ -2007,6 +2112,26 @@ impl ClassicRibbon {
                         } else {
                             btn.text.as_str()
                         };
+                        let is_active = self.active_tool_cmd.as_deref() == Some(btn.cmd.as_str())
+                            || self.checked_commands.contains(btn.cmd.as_str());
+                        let tint = if is_active {
+                            tokens.accent
+                        } else {
+                            tokens.text
+                        };
+                        let tooltip = if btn.cmd == "edit.undo"
+                            && let Some(step) = self.undo_label.as_deref()
+                            && !step.is_empty()
+                        {
+                            format!("Undo {step}")
+                        } else if btn.cmd == "edit.redo"
+                            && let Some(step) = self.redo_label.as_deref()
+                            && !step.is_empty()
+                        {
+                            format!("Redo {step}")
+                        } else {
+                            label.to_string()
+                        };
                         let icon_name = icons::command_icon_name(&btn.cmd).unwrap_or("point");
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing = vec2(1.0, 0.0);
@@ -2017,17 +2142,17 @@ impl ClassicRibbon {
                                         icon_name,
                                         ICON_S,
                                         RichText::new(label).size(11.0),
-                                        tokens.text,
+                                        tint,
                                         vec2(0.0, 22.0),
                                         Some(Color32::TRANSPARENT),
                                         Some(Stroke::NONE),
-                                        false,
+                                        is_active,
                                     )
                                 })
                                 .inner;
                             if let Some(ref r) = reason {
                                 resp.on_disabled_hover_text(r);
-                            } else if resp.on_hover_text(label).clicked() {
+                            } else if resp.on_hover_text(tooltip).clicked() {
                                 *clicked = Some(btn.cmd.clone());
                             }
                             if !btn.menu.is_empty() {
@@ -2070,7 +2195,18 @@ impl ClassicRibbon {
             let label = cmd_meta
                 .map(|c| c.label.as_str())
                 .unwrap_or(sub_id.as_str());
-            let icon_name = icons::command_icon_name(sub_id).unwrap_or("point");
+            let is_active = self.active_tool_cmd.as_deref() == Some(sub_id.as_str())
+                || self.checked_commands.contains(sub_id.as_str());
+            let icon_name = if is_active {
+                "circle-check"
+            } else {
+                icons::command_icon_name(sub_id).unwrap_or("point")
+            };
+            let tint = if is_active {
+                ThemeTokens::for_theme(current_theme_from_ctx(ui.ctx())).accent
+            } else {
+                text_col
+            };
             let resp = ui
                 .add_enabled_ui(reason.is_none(), |ui| {
                     icons::icon_text_button(
@@ -2078,11 +2214,11 @@ impl ClassicRibbon {
                         icon_name,
                         ICON_S,
                         label,
-                        text_col,
+                        tint,
                         vec2(150.0, 22.0),
                         Some(Color32::TRANSPARENT),
                         Some(Stroke::NONE),
-                        false,
+                        is_active,
                     )
                 })
                 .inner;
@@ -2108,6 +2244,8 @@ pub struct StatusBar {
     pub speed_mm_s: f64,
     pub cursor_xy_mm: Option<[f64; 2]>,
     pub rtl: bool,
+    pub length_unit: String,
+    pub speed_unit: String,
 }
 
 impl Default for StatusBar {
@@ -2121,11 +2259,68 @@ impl Default for StatusBar {
             speed_mm_s: 0.0,
             cursor_xy_mm: Some([0.0, 0.0]),
             rtl: false,
+            length_unit: "mm".to_string(),
+            speed_unit: "mm/s".to_string(),
         }
     }
 }
 
 impl StatusBar {
+    pub fn set_units(&mut self, length_unit: &str, speed_unit: &str) {
+        self.length_unit = length_unit.to_string();
+        self.speed_unit = speed_unit.to_string();
+    }
+
+    pub fn format_coord_readout(&self, axis: &str, mm: f64) -> String {
+        let unit = if self.length_unit.trim().is_empty() {
+            "mm"
+        } else {
+            self.length_unit.as_str()
+        };
+        let (val, actual_unit) = match Units::convert(mm, "mm", unit) {
+            Ok(v) => (v, unit),
+            Err(_) => (mm, "mm"),
+        };
+        let decimals = length_decimals(actual_unit);
+        format_machine_coord_ltr_unit(axis, val, actual_unit, decimals, self.rtl)
+    }
+
+    pub fn format_cursor_readout(&self, cx_mm: f64, cy_mm: f64) -> String {
+        let unit = if self.length_unit.trim().is_empty() {
+            "mm"
+        } else {
+            self.length_unit.as_str()
+        };
+        let (cx, cy, actual_unit) = match (
+            Units::convert(cx_mm, "mm", unit),
+            Units::convert(cy_mm, "mm", unit),
+        ) {
+            (Ok(x), Ok(y)) => (x, y, unit),
+            _ => (cx_mm, cy_mm, "mm"),
+        };
+        let dec = length_decimals(actual_unit);
+        format!("Cursor: {cx:.dec$}, {cy:.dec$} {actual_unit}")
+    }
+
+    pub fn format_speed_readout(&self) -> String {
+        let unit = if self.speed_unit.trim().is_empty() {
+            "mm/s"
+        } else {
+            self.speed_unit.as_str()
+        };
+        let (val, actual_unit) = match Units::convert(self.speed_mm_s, "mm/s", unit) {
+            Ok(v) => (v, unit),
+            Err(_) => (self.speed_mm_s, "mm/s"),
+        };
+        let dec = match actual_unit {
+            "mm/s" | "mm/min" => 0,
+            "in/min" => 1,
+            "in/s" => 2,
+            _ => 1,
+        };
+        format!("{val:.dec$} {actual_unit}")
+    }
+
     pub fn show(&self, ui: &mut egui::Ui) {
         let tokens = ThemeTokens::for_theme(current_theme_from_ctx(ui.ctx()));
         let w = ui.available_width();
@@ -2153,7 +2348,7 @@ impl StatusBar {
 
                         if show_cursor && let Some([cx, cy]) = self.cursor_xy_mm {
                             ui.label(
-                                RichText::new(format!("Cursor: {cx:.1}, {cy:.1} mm"))
+                                RichText::new(self.format_cursor_readout(cx, cy))
                                     .monospace()
                                     .small()
                                     .color(tokens.text),
@@ -2163,9 +2358,9 @@ impl StatusBar {
                         }
 
                         // Machine XYZ coordinates (strictly LTR isolated in RTL languages)
-                        let z_str = format_machine_coord_ltr("Z", self.head_xyz_mm[2], self.rtl);
-                        let y_str = format_machine_coord_ltr("Y", self.head_xyz_mm[1], self.rtl);
-                        let x_str = format_machine_coord_ltr("X", self.head_xyz_mm[0], self.rtl);
+                        let z_str = self.format_coord_readout("Z", self.head_xyz_mm[2]);
+                        let y_str = self.format_coord_readout("Y", self.head_xyz_mm[1]);
+                        let x_str = self.format_coord_readout("X", self.head_xyz_mm[0]);
                         ui.label(
                             RichText::new(format!("{x_str}  {y_str}  {z_str}"))
                                 .monospace()
@@ -2176,7 +2371,7 @@ impl StatusBar {
                         if show_speed {
                             ui.separator();
                             ui.label(
-                                RichText::new(format!("{:.0} mm/s", self.speed_mm_s))
+                                RichText::new(self.format_speed_readout())
                                     .monospace()
                                     .small()
                                     .color(tokens.muted),
@@ -2300,15 +2495,63 @@ impl Default for ShellState {
                 dirty: false,
             },
             rail: WorkspaceRail::default(),
-            toolbar: WorkspaceToolbar,
+            toolbar: WorkspaceToolbar::default(),
             ribbon: ClassicRibbon {
                 visible: false,
                 active_tab: 0,
                 tabs: commands_catalog::ribbon_tabs(),
+                ..Default::default()
             },
             status_bar: StatusBar::default(),
             palette: CommandPalette::default(),
             kept_notice: KeptNotice::default(),
         }
+    }
+}
+
+fn length_decimals(unit: &str) -> usize {
+    match unit {
+        "in" => 3,
+        "ft" => 4,
+        "m" => 4,
+        "cm" => 2,
+        _ => 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_bar_converts_metric_and_imperial_units_accurately() {
+        let mut sb = StatusBar {
+            head_xyz_mm: [25.4, -50.8, 0.0],
+            speed_mm_s: 50.0,
+            cursor_xy_mm: Some([25.4, 12.7]),
+            ..Default::default()
+        };
+        assert_eq!(sb.format_coord_readout("X", 25.4), "X: +25.4 mm");
+        assert_eq!(sb.format_speed_readout(), "50 mm/s");
+        assert_eq!(
+            sb.format_cursor_readout(25.4, 12.7),
+            "Cursor: 25.4, 12.7 mm"
+        );
+
+        sb.set_units("in", "mm/min");
+        assert_eq!(sb.format_coord_readout("X", 25.4), "X: +1.000 in");
+        assert_eq!(sb.format_speed_readout(), "3000 mm/min");
+        assert_eq!(
+            sb.format_cursor_readout(25.4, 12.7),
+            "Cursor: 1.000, 0.500 in"
+        );
+
+        sb.set_units("in", "in/min");
+        assert_eq!(sb.format_speed_readout(), "118.1 in/min");
+
+        sb.rtl = true;
+        let x_rtl = sb.format_coord_readout("X", -25.4);
+        assert!(x_rtl.starts_with("\u{200E}\u{2066}") && x_rtl.ends_with("\u{2069}\u{200E}"));
+        assert!(x_rtl.contains("X: -1.000 in"));
     }
 }

@@ -229,6 +229,52 @@ impl JobQueue {
         &self.entries
     }
 
+    pub fn get(&self, id: &str) -> Option<&QueueEntry> {
+        self.entries.iter().find(|e| e.id == id)
+    }
+
+    pub fn move_up(&mut self, id: &str) -> bool {
+        let Some(pos) = self.entries.iter().position(|e| e.id == id) else {
+            return false;
+        };
+        if pos == 0 {
+            return false;
+        }
+        self.entries.swap(pos - 1, pos);
+        let _ = self.save();
+        true
+    }
+
+    pub fn move_down(&mut self, id: &str) -> bool {
+        let Some(pos) = self.entries.iter().position(|e| e.id == id) else {
+            return false;
+        };
+        if pos + 1 >= self.entries.len() {
+            return false;
+        }
+        self.entries.swap(pos, pos + 1);
+        let _ = self.save();
+        true
+    }
+
+    pub fn skip(&mut self, id: &str) -> bool {
+        let Some(pos) = self.entries.iter().position(|e| e.id == id) else {
+            return false;
+        };
+        if matches!(
+            self.entries[pos].status,
+            QueueStatus::Done | QueueStatus::Skipped
+        ) {
+            return false;
+        }
+        self.entries[pos].status = QueueStatus::Skipped;
+        if self.active_id.as_deref() == Some(id) {
+            self.active_id = None;
+        }
+        let _ = self.save();
+        true
+    }
+
     pub fn active_id(&self) -> Option<&str> {
         self.active_id.as_deref()
     }
@@ -492,5 +538,66 @@ mod tests {
         let reopened = JobQueue::open(dir.path()).unwrap();
         assert_eq!(reopened.entries()[0].status, QueueStatus::Interrupted);
         assert!(dir.path().join("production/queue.json").is_file());
+    }
+
+    #[test]
+    fn queue_get_move_up_move_down_and_skip_persist() {
+        let dir = tempdir().unwrap();
+        let mut q = JobQueue::open(dir.path()).unwrap();
+        let id1 = q.enqueue(QueueEntry::new_pending("A", "a.rsz", "SS304", 2.0, 1));
+        let id2 = q.enqueue(QueueEntry::new_pending("B", "b.rsz", "SS304", 2.0, 1));
+        let id3 = q.enqueue(QueueEntry::new_pending("C", "c.rsz", "SS304", 2.0, 1));
+
+        assert_eq!(q.get(&id2).unwrap().name, "B");
+        assert!(q.get("missing").is_none());
+
+        assert!(!q.move_up(&id1));
+        assert!(!q.move_down(&id3));
+        assert!(!q.move_up("missing"));
+        assert!(!q.move_down("missing"));
+
+        assert!(q.move_up(&id2));
+        assert_eq!(
+            q.entries()
+                .iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["B", "A", "C"]
+        );
+        assert!(q.move_down(&id2));
+        assert_eq!(
+            q.entries()
+                .iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["A", "B", "C"]
+        );
+
+        assert!(q.skip(&id2));
+        assert!(!q.skip(&id2));
+        assert!(!q.skip("missing"));
+        assert_eq!(q.get(&id2).unwrap().status, QueueStatus::Skipped);
+
+        // Skipping a running entry clears active_id.
+        let started = q.start_next().unwrap();
+        assert_eq!(started.next_entry_id.as_deref(), Some(id1.as_str()));
+        assert_eq!(q.active_id(), Some(id1.as_str()));
+        assert!(q.skip(&id1));
+        assert_eq!(q.active_id(), None);
+        assert_eq!(q.get(&id1).unwrap().status, QueueStatus::Skipped);
+
+        // Persistence round-trip.
+        let reopened = JobQueue::open(dir.path()).unwrap();
+        assert_eq!(reopened.get(&id1).unwrap().status, QueueStatus::Skipped);
+        assert_eq!(reopened.get(&id2).unwrap().status, QueueStatus::Skipped);
+        assert_eq!(reopened.get(&id3).unwrap().status, QueueStatus::Pending);
+        assert_eq!(
+            reopened
+                .entries()
+                .iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["A", "B", "C"]
+        );
     }
 }

@@ -27,22 +27,345 @@ use rslaser_io::dxf_import::{DxfImportOptions, import_dxf};
 use rslaser_io::svg_import::{SvgImportOptions, import_svg};
 use rslaser_model::{Part, Point, py312_fsum};
 use rslaser_nest::shapes::{
-    contour_ring, extract_part_geometry, point_in_ring, ring_bbox, ring_to_contour,
-    sheet_io_shapes, signed_ring_area, triangulate_ring_with_holes,
+    extract_part_geometry, point_in_ring, ring_bbox, ring_to_contour, sheet_io_shapes,
+    triangulate_ring_with_holes,
 };
 use rslaser_nest::{
     GrainAxis, NestEngineKind, NestExecutionConfig, NestExecutionReport, NestGravity, NestJob,
     NestPart, NestSheet, Placement, ScrapCutMode, SheetLayout,
 };
+use rslaser_services::config::UnitsConfig;
 use rslaser_services::intake::{IntakeEntry, IntakeStatus, IntakeStore};
 use rslaser_services::nesting::{NestRunHistory, NestRunSummary};
 use rslaser_services::orders::{OrderBook, OrderLine};
 use rslaser_services::plugin_manager::{ActiveSlotContribution, PluginManager};
 use rslaser_services::remnants::{Remnant, RemnantLibrary, RemnantStatus};
 use serde_json::Value;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+// =============================================================================
+// Cached Geometry & Triangulated Earcut Meshes (60–120 FPS Nest/Remnant/Approval)
+// =============================================================================
+
+#[derive(Debug, Clone)]
+struct CachedSolidMesh {
+    outer: Vec<[f64; 2]>,
+    holes: Vec<Vec<[f64; 2]>>,
+    depth: usize,
+    verts: Vec<[f64; 2]>,
+    tris: Vec<[u32; 3]>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedPartGeom {
+    geom_hash: u64,
+    metrics: (f64, f64, f64, usize),
+    bbox: [f64; 4],
+    solids: Vec<CachedSolidMesh>,
+    open_polylines: Vec<Vec<[f64; 2]>>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedRingMesh {
+    geom_hash: u64,
+    bbox: [f64; 4],
+    outer: Vec<[f64; 2]>,
+    holes: Vec<Vec<[f64; 2]>>,
+    verts: Vec<[f64; 2]>,
+    tris: Vec<[u32; 3]>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedSheetGeom {
+    geom_hash: u64,
+    solids: Vec<CachedRingMesh>,
+}
+
+fn hash_parts_geom(parts: &[Part]) -> u64 {
+    let mut h = DefaultHasher::new();
+    parts.len().hash(&mut h);
+    for p in parts {
+        p.contours.len().hash(&mut h);
+        for c in &p.contours {
+            c.closed.hash(&mut h);
+            c.segments.len().hash(&mut h);
+            for s in &c.segments {
+                match s {
+                    rslaser_model::Segment::Line(l) => {
+                        0u8.hash(&mut h);
+                        l.start.x.to_bits().hash(&mut h);
+                        l.start.y.to_bits().hash(&mut h);
+                        l.end.x.to_bits().hash(&mut h);
+                        l.end.y.to_bits().hash(&mut h);
+                    }
+                    rslaser_model::Segment::Arc(a) => {
+                        1u8.hash(&mut h);
+                        a.start.x.to_bits().hash(&mut h);
+                        a.start.y.to_bits().hash(&mut h);
+                        a.end.x.to_bits().hash(&mut h);
+                        a.end.y.to_bits().hash(&mut h);
+                        a.center.x.to_bits().hash(&mut h);
+                        a.center.y.to_bits().hash(&mut h);
+                        a.ccw.hash(&mut h);
+                    }
+                }
+            }
+        }
+    }
+    h.finish()
+}
+
+fn hash_rings(rings: &[Vec<[f64; 2]>]) -> u64 {
+    let mut h = DefaultHasher::new();
+    rings.len().hash(&mut h);
+    for r in rings {
+        r.len().hash(&mut h);
+        for &[x, y] in r {
+            x.to_bits().hash(&mut h);
+            y.to_bits().hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+fn hash_sheet(sh: &NestSheet) -> u64 {
+    let mut h = DefaultHasher::new();
+    sh.id.hash(&mut h);
+    sh.width.to_bits().hash(&mut h);
+    sh.height.to_bits().hash(&mut h);
+    if let Some(ref b) = sh.boundary {
+        b.segments.len().hash(&mut h);
+        for s in &b.segments {
+            let p = s.start();
+            p.x.to_bits().hash(&mut h);
+            p.y.to_bits().hash(&mut h);
+        }
+    }
+    sh.holes.len().hash(&mut h);
+    for hole in &sh.holes {
+        hole.segments.len().hash(&mut h);
+    }
+    h.finish()
+}
+
+fn build_cached_part_geom(parts: &[Part], tol: f64) -> CachedPartGeom {
+    let geom_hash = hash_parts_geom(parts);
+    let geom = extract_part_geometry(parts, tol);
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut areas = Vec::new();
+    let mut holes_cnt = 0usize;
+    let mut solids = Vec::with_capacity(geom.solids.len());
+    for solid in geom.solids {
+        areas.push(solid.area);
+        holes_cnt += solid.holes.len();
+        for &[x, y] in &solid.outer {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+        let (verts, tris) = triangulate_ring_with_holes(&solid.outer, &solid.holes);
+        solids.push(CachedSolidMesh {
+            outer: solid.outer,
+            holes: solid.holes,
+            depth: solid.depth,
+            verts,
+            tris,
+        });
+    }
+    if !min_x.is_finite() {
+        for poly in &geom.open_polylines {
+            for &[x, y] in poly {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    let (w, h, bbox) = if min_x.is_finite() {
+        (
+            (max_x - min_x).max(0.0),
+            (max_y - min_y).max(0.0),
+            [min_x, min_y, max_x, max_y],
+        )
+    } else {
+        (0.0, 0.0, [0.0, 0.0, 0.0, 0.0])
+    };
+    CachedPartGeom {
+        geom_hash,
+        metrics: (w, h, py312_fsum(areas.into_iter()).max(0.0), holes_cnt),
+        bbox,
+        solids,
+        open_polylines: geom.open_polylines,
+    }
+}
+
+fn build_cached_ring_mesh(rings: &[Vec<[f64; 2]>]) -> Option<CachedRingMesh> {
+    let outer = rings.first()?.iter().copied().collect::<Vec<_>>();
+    if outer.len() < 3 {
+        return None;
+    }
+    let holes: Vec<Vec<[f64; 2]>> = if rings.len() > 1 {
+        rings[1..].to_vec()
+    } else {
+        Vec::new()
+    };
+    let bbox = ring_bbox(&outer);
+    let (verts, tris) = triangulate_ring_with_holes(&outer, &holes);
+    Some(CachedRingMesh {
+        geom_hash: hash_rings(rings),
+        bbox,
+        outer,
+        holes,
+        verts,
+        tris,
+    })
+}
+
+fn mesh_from_cached(
+    verts: &[[f64; 2]],
+    tris: &[[u32; 3]],
+    placement: Option<&Placement>,
+    to_px: &impl Fn([f64; 2]) -> Pos2,
+    color: Color32,
+) -> Option<egui::Mesh> {
+    if verts.is_empty() || tris.is_empty() {
+        return None;
+    }
+    let mut mesh = egui::Mesh::default();
+    mesh.vertices.reserve(verts.len());
+    for &v in verts {
+        let w = if let Some(pl) = placement {
+            let q = pl.apply(Point::new(v[0], v[1]));
+            [q.x, q.y]
+        } else {
+            v
+        };
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: to_px(w),
+            uv: egui::epaint::WHITE_UV,
+            color,
+        });
+    }
+    let flip = placement.is_some_and(|p| p.mirrored);
+    mesh.indices.reserve(tris.len() * 3);
+    for &t in tris {
+        mesh.indices.push(t[0]);
+        if flip {
+            mesh.indices.push(t[2]);
+            mesh.indices.push(t[1]);
+        } else {
+            mesh.indices.push(t[1]);
+            mesh.indices.push(t[2]);
+        }
+    }
+    Some(mesh)
+}
+
+fn paint_cached_part_thumbnail(
+    painter: &egui::Painter,
+    rect: Rect,
+    cached: &CachedPartGeom,
+    bg: Color32,
+    fill: Color32,
+    stroke: Color32,
+    hole_stroke: Color32,
+) {
+    painter.rect_filled(rect, CornerRadius::same(3), bg);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(3),
+        Stroke::new(1.0, Color32::from_gray(64)),
+        StrokeKind::Inside,
+    );
+    let [min_x, min_y, max_x, max_y] = cached.bbox;
+    if max_x <= min_x && max_y <= min_y {
+        return;
+    }
+    let bw = (max_x - min_x).max(1e-3);
+    let bh = (max_y - min_y).max(1e-3);
+    let inner = rect.shrink(3.0);
+    let scale = (inner.width() / bw as f32).min(inner.height() / bh as f32);
+    let ox = inner.center().x - (bw as f32 * scale) * 0.5;
+    let oy = inner.center().y + (bh as f32 * scale) * 0.5;
+    let to_px = |xy: [f64; 2]| -> Pos2 {
+        pos2(
+            ox + (xy[0] - min_x) as f32 * scale,
+            oy - (xy[1] - min_y) as f32 * scale,
+        )
+    };
+    let s_outer = Stroke::new(1.2, stroke);
+    let s_hole = Stroke::new(1.0, hole_stroke);
+    for solid in &cached.solids {
+        if let Some(mesh) = mesh_from_cached(&solid.verts, &solid.tris, None, &to_px, fill) {
+            painter.add(egui::Shape::mesh(mesh));
+        }
+        push_closed_polyline(painter, &solid.outer, &to_px, s_outer);
+        for hole in &solid.holes {
+            push_closed_polyline(painter, hole, &to_px, s_hole);
+        }
+    }
+    for poly in &cached.open_polylines {
+        let pts: Vec<Pos2> = poly.iter().map(|&xy| to_px(xy)).collect();
+        if pts.len() >= 2 {
+            painter.add(egui::Shape::line(pts, s_outer));
+        }
+    }
+}
+
+fn paint_cached_ring_thumbnail(
+    painter: &egui::Painter,
+    rect: Rect,
+    cached: &CachedRingMesh,
+    bg: Color32,
+    fill: Color32,
+    stroke: Color32,
+    hole_stroke: Color32,
+) {
+    painter.rect_filled(rect, CornerRadius::same(3), bg);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(3),
+        Stroke::new(1.0, Color32::from_gray(64)),
+        StrokeKind::Inside,
+    );
+    let bb = cached.bbox;
+    let bw = (bb[2] - bb[0]).max(1e-3);
+    let bh = (bb[3] - bb[1]).max(1e-3);
+    let inner = rect.shrink(3.0);
+    let scale = (inner.width() / bw as f32).min(inner.height() / bh as f32);
+    let ox = inner.center().x - (bw as f32 * scale) * 0.5;
+    let oy = inner.center().y + (bh as f32 * scale) * 0.5;
+    let to_px = |xy: [f64; 2]| -> Pos2 {
+        pos2(
+            ox + (xy[0] - bb[0]) as f32 * scale,
+            oy - (xy[1] - bb[1]) as f32 * scale,
+        )
+    };
+    if let Some(mesh) = mesh_from_cached(&cached.verts, &cached.tris, None, &to_px, fill) {
+        painter.add(egui::Shape::mesh(mesh));
+    }
+    push_closed_polyline(painter, &cached.outer, &to_px, Stroke::new(1.2, stroke));
+    for h in &cached.holes {
+        push_closed_polyline(painter, h, &to_px, Stroke::new(1.0, hole_stroke));
+    }
+}
+
+fn nest_len_factor_unit(units: &UnitsConfig) -> (f64, &'static str) {
+    if units.length.eq_ignore_ascii_case("in") {
+        (1.0 / 25.4, "in")
+    } else {
+        (1.0, "mm")
+    }
+}
 
 // =============================================================================
 // Shared Geometry, Mesh, Formatting & Persistence Helpers
@@ -645,6 +968,13 @@ pub enum NestOrdersReportAction {
 // State Controllers
 // =============================================================================
 
+/// Extended actions emitted by Nest & Approval views for host routing (`RslaserApp`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NestExtraAction {
+    ExportAllSheets,
+    OpenApprovalInDesign { id: String },
+}
+
 /// Persistent UI & execution controller state for the **Nest** workspace.
 #[derive(Debug, Clone)]
 pub struct NestUiController {
@@ -673,6 +1003,11 @@ pub struct NestUiController {
     pub status_message: String,
     pub project_path: Option<PathBuf>,
     pub dirty: bool,
+    pub units: UnitsConfig,
+    pub pending_extra_action: Option<NestExtraAction>,
+    part_geom_cache: BTreeMap<usize, CachedPartGeom>,
+    sheet_geom_cache: BTreeMap<usize, CachedSheetGeom>,
+    dragging_placement: Option<usize>,
 }
 
 impl Default for NestUiController {
@@ -709,7 +1044,54 @@ impl NestUiController {
             status_message: String::new(),
             project_path: None,
             dirty: false,
+            units: UnitsConfig::default(),
+            pending_extra_action: None,
+            part_geom_cache: BTreeMap::new(),
+            sheet_geom_cache: BTreeMap::new(),
+            dragging_placement: None,
         }
+    }
+
+    pub fn take_pending_extra_action(&mut self) -> Option<NestExtraAction> {
+        self.pending_extra_action.take()
+    }
+
+    fn cached_part(&mut self, np: &NestPart) -> &CachedPartGeom {
+        let h = hash_parts_geom(&np.parts);
+        let needs_rebuild = self
+            .part_geom_cache
+            .get(&np.id)
+            .is_none_or(|c| c.geom_hash != h);
+        if needs_rebuild {
+            let built = build_cached_part_geom(&np.parts, 0.25);
+            self.part_geom_cache.insert(np.id, built);
+        }
+        self.part_geom_cache.get(&np.id).unwrap()
+    }
+
+    fn cached_sheet(&mut self, sh: &NestSheet) -> &CachedSheetGeom {
+        let h = hash_sheet(sh);
+        let needs_rebuild = self
+            .sheet_geom_cache
+            .get(&sh.id)
+            .is_none_or(|c| c.geom_hash != h);
+        if needs_rebuild {
+            let (full, _) = sheet_io_shapes(sh, 0.0, 0.25);
+            let mut solids = Vec::new();
+            for s in &full {
+                if let Some(rm) = build_cached_ring_mesh(s) {
+                    solids.push(rm);
+                }
+            }
+            self.sheet_geom_cache.insert(
+                sh.id,
+                CachedSheetGeom {
+                    geom_hash: h,
+                    solids,
+                },
+            );
+        }
+        self.sheet_geom_cache.get(&sh.id).unwrap()
     }
 
     pub fn clamp_selected_layout(&mut self, layout_count: usize) {
@@ -766,62 +1148,10 @@ impl NestUiController {
     }
 
     /// Sync the currently selected layout (`self.selected_layout_index`) into [`SheetView`],
-    /// resolving `layout.sheet_id` against `job.sheets` (never hardcoding sheet 0).
+    /// delegating directly to `sheet_view.sync_from_nest_job_sheet` so full triangulated solids,
+    /// irregular boundaries, defect holes, and layout metadata remain synchronized.
     pub fn sync_sheet_view(&self, job: &NestJob, sheet_view: &mut SheetView) {
-        sheet_view.placed_contours.clear();
-        let layout_opt = job
-            .result
-            .layouts
-            .get(self.selected_layout_index)
-            .or_else(|| job.result.layouts.first());
-        let Some(layout) = layout_opt else {
-            if let Some(sheet) = job.sheets.first() {
-                sheet_view.width_mm = sheet.width;
-                sheet_view.height_mm = sheet.height;
-            }
-            sheet_view.utilisation = 0.0;
-            return;
-        };
-        if let Some(sheet) = job.sheets.iter().find(|s| s.id == layout.sheet_id) {
-            sheet_view.width_mm = sheet.width;
-            sheet_view.height_mm = sheet.height;
-        } else if let Some(sheet) = job.sheets.first() {
-            sheet_view.width_mm = sheet.width;
-            sheet_view.height_mm = sheet.height;
-        }
-        sheet_view.utilisation = layout.utilization;
-        let parts_by_id: BTreeMap<usize, &NestPart> = job.parts.iter().map(|p| (p.id, p)).collect();
-        for pl in &layout.placements {
-            let Some(np) = parts_by_id.get(&pl.part_id) else {
-                continue;
-            };
-            let mut rings: Vec<Vec<[f64; 2]>> = Vec::new();
-            for model_part in &np.parts {
-                for contour in &model_part.contours {
-                    let pts = contour_ring(contour, 0.5);
-                    if pts.len() >= 3 {
-                        let transformed: Vec<[f64; 2]> = pts
-                            .into_iter()
-                            .map(|xy| {
-                                let q = pl.apply(Point::new(xy[0], xy[1]));
-                                [q.x, q.y]
-                            })
-                            .collect();
-                        rings.push(transformed);
-                    }
-                }
-            }
-            if !rings.is_empty() {
-                rings.sort_by(|a, b| {
-                    signed_ring_area(b)
-                        .abs()
-                        .total_cmp(&signed_ring_area(a).abs())
-                });
-                sheet_view
-                    .placed_contours
-                    .push((rings, np.name.clone(), np.id));
-            }
-        }
+        sheet_view.sync_from_nest_job_sheet(job, self.selected_layout_index);
     }
 
     pub fn part_order_badge(&self, np: &NestPart) -> Option<String> {
@@ -955,9 +1285,26 @@ pub struct ApprovalUiState {
     pub selected_id: Option<String>,
     pub status_message: String,
     pub thumbnail_cache: BTreeMap<String, Option<Vec<Part>>>,
+    pub pending_extra_action: Option<NestExtraAction>,
+    thumb_geom_cache: BTreeMap<String, CachedPartGeom>,
 }
 
 impl ApprovalUiState {
+    pub fn take_pending_extra_action(&mut self) -> Option<NestExtraAction> {
+        self.pending_extra_action.take()
+    }
+
+    fn ensure_thumb_geom(&mut self, entry: &IntakeEntry) -> Option<&CachedPartGeom> {
+        if !self.thumbnail_cache.contains_key(&entry.id) {
+            let loaded = try_load_preview_parts(&entry.file_path);
+            if let Some(ref parts) = loaded {
+                self.thumb_geom_cache
+                    .insert(entry.id.clone(), build_cached_part_geom(parts, 0.5));
+            }
+            self.thumbnail_cache.insert(entry.id.clone(), loaded);
+        }
+        self.thumb_geom_cache.get(&entry.id)
+    }
     pub fn open_for_data_dir(data_dir: &Path) -> Self {
         match IntakeStore::open(data_dir) {
             Ok(intake) => {
@@ -1003,16 +1350,6 @@ impl ApprovalUiState {
         }
         added
     }
-
-    fn ensure_thumbnail(&mut self, entry: &IntakeEntry) -> Option<&[Part]> {
-        if !self.thumbnail_cache.contains_key(&entry.id) {
-            let loaded = try_load_preview_parts(&entry.file_path);
-            self.thumbnail_cache.insert(entry.id.clone(), loaded);
-        }
-        self.thumbnail_cache
-            .get(&entry.id)
-            .and_then(Option::as_deref)
-    }
 }
 
 /// UI state bound directly to [`RemnantLibrary`].
@@ -1029,6 +1366,7 @@ pub struct RemnantsUiState {
     pub manual_height_mm: f64,
     pub manual_location: String,
     pub status_message: String,
+    ring_geom_cache: BTreeMap<String, CachedRingMesh>,
 }
 
 impl Default for RemnantsUiState {
@@ -1045,11 +1383,27 @@ impl Default for RemnantsUiState {
             manual_height_mm: 300.0,
             manual_location: String::new(),
             status_message: String::new(),
+            ring_geom_cache: BTreeMap::new(),
         }
     }
 }
 
 impl RemnantsUiState {
+    fn cached_ring(&mut self, rem: &Remnant) -> Option<&CachedRingMesh> {
+        let h = hash_rings(&rem.rings);
+        let needs_rebuild = self
+            .ring_geom_cache
+            .get(&rem.id)
+            .is_none_or(|c| c.geom_hash != h);
+        if needs_rebuild {
+            if let Some(built) = build_cached_ring_mesh(&rem.rings) {
+                self.ring_geom_cache.insert(rem.id.clone(), built);
+            } else {
+                self.ring_geom_cache.remove(&rem.id);
+            }
+        }
+        self.ring_geom_cache.get(&rem.id)
+    }
     pub fn open_for_data_dir(data_dir: &Path) -> Self {
         match RemnantLibrary::open(data_dir) {
             Ok(library) => {
@@ -1410,6 +1764,13 @@ pub fn show_nest_tab(
         {
             action = Some(NestOrdersReportAction::ExportNestSummaryPdf);
         }
+        if ui
+            .add_enabled(layouts_len > 0, egui::Button::new("Export All Sheets"))
+            .on_hover_text("Export every nested sheet layout (DXF / SVG / PDF)")
+            .clicked()
+        {
+            ctrl.pending_extra_action = Some(NestExtraAction::ExportAllSheets);
+        }
     });
 
     if ctrl.is_running {
@@ -1598,9 +1959,11 @@ fn show_nest_parts_section(
                     }
 
                     let mut remove_id: Option<usize> = None;
+                    let (len_mul, len_unit) = nest_len_factor_unit(&ctrl.units);
                     for (idx, np) in nest_job.parts.iter_mut().enumerate() {
                         let part_id = np.id;
-                        let (w, h, area, holes) = part_metrics(np);
+                        let cached = ctrl.cached_part(np).clone();
+                        let (w, h, area, holes) = cached.metrics;
                         let placed = nest_job.result.placed.get(&part_id).copied().unwrap_or(0);
                         let unplaced = ctrl
                             .last_report
@@ -1611,7 +1974,7 @@ fn show_nest_parts_section(
                         let thumb_col = PART_PALETTE[idx % PART_PALETTE.len()];
 
                         ui.push_id(part_id, |ui| {
-                            // Thumbnail
+                            // Cached thumbnail (0 earcut calls per frame)
                             let (tr, tresp) =
                                 ui.allocate_exact_size(vec2(38.0, 28.0), Sense::click());
                             tresp.widget_info(|| {
@@ -1621,10 +1984,10 @@ fn show_nest_parts_section(
                                     format!("Thumbnail for {}", np.name),
                                 )
                             });
-                            paint_part_thumbnail(
+                            paint_cached_part_thumbnail(
                                 &ui.painter_at(tr),
                                 tr,
-                                &np.parts,
+                                &cached,
                                 Color32::from_rgb(0x13, 0x17, 0x1C),
                                 thumb_col.linear_multiply(0.45),
                                 thumb_col,
@@ -1649,12 +2012,16 @@ fn show_nest_parts_section(
                                 }
                             });
 
-                            // WxH, area, hole count
+                            // WxH, area, hole count (unit-aware)
                             ui.vertical(|ui| {
                                 ui.label(
-                                    RichText::new(format!("{w:.1}×{h:.1} mm"))
-                                        .monospace()
-                                        .small(),
+                                    RichText::new(format!(
+                                        "{:.1}×{:.1} {len_unit}",
+                                        w * len_mul,
+                                        h * len_mul
+                                    ))
+                                    .monospace()
+                                    .small(),
                                 );
                                 ui.label(
                                     RichText::new(format!("{:.0} mm² · {holes}h", area))
@@ -2127,7 +2494,7 @@ fn show_nest_canvas_and_results(
     ui: &mut egui::Ui,
     ctrl: &mut NestUiController,
     sheet_view: &mut SheetView,
-    nest_job: &NestJob,
+    nest_job: &mut NestJob,
 ) -> Option<NestOrdersReportAction> {
     let action = None;
 
@@ -2150,9 +2517,9 @@ fn show_nest_canvas_and_results(
         });
     });
 
-    // True-shape concave-safe interactive sheet canvas
+    // True-shape concave-safe interactive sheet canvas (drag to reposition, R to rotate, red collision highlight)
     let canvas_h = (ui.available_height() * 0.62).clamp(280.0, 480.0);
-    let _ = paint_true_shape_nest_sheet(
+    let _ = paint_true_shape_nest_sheet_interactive(
         ui,
         vec2(ui.available_width().max(260.0), canvas_h),
         ctrl,
@@ -2164,7 +2531,9 @@ fn show_nest_canvas_and_results(
         ui.label(RichText::new(&ctrl.status_message).small().weak());
     }
 
-    // Selected placement info strip
+    // Selected placement info strip + Rotate +90° control
+    let (len_mul, len_unit) = nest_len_factor_unit(&ctrl.units);
+    let mut rotate_selected = false;
     if let Some(pidx) = ctrl.selected_placement_index
         && let Some(lay) = nest_job.result.layouts.get(ctrl.selected_layout_index)
         && let Some(pl) = lay.placements.get(pidx)
@@ -2175,17 +2544,35 @@ fn show_nest_canvas_and_results(
             .find(|p| p.id == pl.part_id)
             .map(|p| p.name.as_str())
             .unwrap_or("Part");
-        ui.label(
-            RichText::new(format!(
-                "Selected: {pname} @ ({:.1}, {:.1}) mm · {:.1}°{}",
-                pl.x,
-                pl.y,
-                pl.angle_deg,
-                if pl.mirrored { " · mirrored" } else { "" }
-            ))
-            .small()
-            .monospace(),
-        );
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "Selected: {pname} @ ({:.1}, {:.1}) {len_unit} · {:.1}°{}",
+                    pl.x * len_mul,
+                    pl.y * len_mul,
+                    pl.angle_deg,
+                    if pl.mirrored { " · mirrored" } else { "" }
+                ))
+                .small()
+                .monospace(),
+            );
+            if ui
+                .small_button("Rotate +90°")
+                .on_hover_text("Rotate selected placement by +90° (R)")
+                .clicked()
+            {
+                rotate_selected = true;
+            }
+        });
+    }
+    if rotate_selected
+        && let Some(pidx) = ctrl.selected_placement_index
+        && let Some(lay) = nest_job.result.layouts.get_mut(ctrl.selected_layout_index)
+        && let Some(pl) = lay.placements.get_mut(pidx)
+    {
+        pl.angle_deg = (pl.angle_deg + 90.0).rem_euclid(360.0);
+        ctrl.dirty = true;
+        ctrl.sync_sheet_view(nest_job, sheet_view);
     }
 
     // Run comparison history table
@@ -2244,8 +2631,43 @@ fn show_nest_canvas_and_results(
     action
 }
 
-/// Interactive concave- & hole-safe nested sheet canvas using `egui::Shape::mesh`
-/// (NEVER `Shape::convex_polygon`). Syncs display dimensions & utilisation to `sheet_view`.
+fn aabbs_overlap_strict(a: [f64; 4], b: [f64; 4]) -> bool {
+    a[2] > b[0] + 1e-3 && b[2] > a[0] + 1e-3 && a[3] > b[1] + 1e-3 && b[3] > a[1] + 1e-3
+}
+
+fn rings_overlap(outer_a: &[[f64; 2]], outer_b: &[[f64; 2]]) -> bool {
+    if outer_a.iter().any(|&p| point_in_ring(p, outer_b))
+        || outer_b.iter().any(|&p| point_in_ring(p, outer_a))
+    {
+        return true;
+    }
+    let seg_cross = |a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]| -> bool {
+        let orient = |p: [f64; 2], q: [f64; 2], r: [f64; 2]| {
+            (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+        };
+        let o1 = orient(a, b, c);
+        let o2 = orient(a, b, d);
+        let o3 = orient(c, d, a);
+        let o4 = orient(c, d, b);
+        (o1 * o2 < 0.0) && (o3 * o4 < 0.0)
+    };
+    for i in 0..outer_a.len() {
+        let a1 = outer_a[i];
+        let a2 = outer_a[(i + 1) % outer_a.len()];
+        for j in 0..outer_b.len() {
+            let b1 = outer_b[j];
+            let b2 = outer_b[(j + 1) % outer_b.len()];
+            if seg_cross(a1, a2, b1, b2) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Interactive concave- & hole-safe nested sheet canvas using cached earcut meshes
+/// (`egui::Shape::mesh`, NEVER `Shape::convex_polygon`). Read-only wrapper; use
+/// [`paint_true_shape_nest_sheet_interactive`] to enable live drag-move & `R` rotation.
 pub fn paint_true_shape_nest_sheet(
     ui: &mut egui::Ui,
     size: Vec2,
@@ -2253,11 +2675,82 @@ pub fn paint_true_shape_nest_sheet(
     sheet_view: &mut SheetView,
     nest_job: &NestJob,
 ) -> Option<usize> {
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
-    let sel_layout: Option<&SheetLayout> = nest_job.result.layouts.get(ctrl.selected_layout_index);
-    let active_sheet: Option<&NestSheet> = sel_layout
+    let sel_layout = nest_job.result.layouts.get(ctrl.selected_layout_index);
+    let active_sheet = sel_layout
         .and_then(|l| nest_job.sheets.iter().find(|s| s.id == l.sheet_id))
         .or_else(|| nest_job.sheets.first());
+    paint_nest_sheet_core(
+        ui,
+        size,
+        ctrl,
+        sheet_view,
+        &nest_job.parts,
+        active_sheet,
+        sel_layout,
+    )
+    .0
+}
+
+/// Interactive concave- & hole-safe nested sheet canvas supporting primary-drag repositioning,
+/// `R` key +90° rotation, cached earcut meshes, and red overlap/out-of-bounds warning highlights.
+pub fn paint_true_shape_nest_sheet_interactive(
+    ui: &mut egui::Ui,
+    size: Vec2,
+    ctrl: &mut NestUiController,
+    sheet_view: &mut SheetView,
+    nest_job: &mut NestJob,
+) -> Option<usize> {
+    let (clicked, drag_delta_mm, rotate_key) = {
+        let sel_layout = nest_job.result.layouts.get(ctrl.selected_layout_index);
+        let active_sheet = sel_layout
+            .and_then(|l| nest_job.sheets.iter().find(|s| s.id == l.sheet_id))
+            .or_else(|| nest_job.sheets.first());
+        paint_nest_sheet_core(
+            ui,
+            size,
+            ctrl,
+            sheet_view,
+            &nest_job.parts,
+            active_sheet,
+            sel_layout,
+        )
+    };
+    let mut mutated = false;
+    if let Some((pidx, dx, dy)) = drag_delta_mm
+        && let Some(lay) = nest_job.result.layouts.get_mut(ctrl.selected_layout_index)
+        && let Some(pl) = lay.placements.get_mut(pidx)
+    {
+        pl.x += dx;
+        pl.y += dy;
+        ctrl.dirty = true;
+        mutated = true;
+    }
+    if rotate_key
+        && let Some(pidx) = ctrl.selected_placement_index
+        && let Some(lay) = nest_job.result.layouts.get_mut(ctrl.selected_layout_index)
+        && let Some(pl) = lay.placements.get_mut(pidx)
+    {
+        pl.angle_deg = (pl.angle_deg + 90.0).rem_euclid(360.0);
+        ctrl.dirty = true;
+        mutated = true;
+    }
+    if mutated {
+        ctrl.sync_sheet_view(nest_job, sheet_view);
+    }
+    clicked
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_nest_sheet_core(
+    ui: &mut egui::Ui,
+    size: Vec2,
+    ctrl: &mut NestUiController,
+    sheet_view: &mut SheetView,
+    parts: &[NestPart],
+    active_sheet: Option<&NestSheet>,
+    sel_layout: Option<&SheetLayout>,
+) -> (Option<usize>, Option<(usize, f64, f64)>, bool) {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
 
     let sheet_w = active_sheet
         .map(|s| s.width)
@@ -2274,7 +2767,9 @@ pub fn paint_true_shape_nest_sheet(
         || (sheet_view.height_mm - sheet_h).abs() > 1e-6
         || (sheet_view.utilisation - util).abs() > 1e-9
     {
-        ctrl.sync_sheet_view(nest_job, sheet_view);
+        sheet_view.width_mm = sheet_w;
+        sheet_view.height_mm = sheet_h;
+        sheet_view.utilisation = util;
     }
 
     resp.widget_info(|| {
@@ -2327,23 +2822,20 @@ pub fn paint_true_shape_nest_sheet(
     let to_world =
         |pt: Pos2| -> [f64; 2] { [((pt.x - ox) / scale) as f64, ((oy - pt.y) / scale) as f64] };
 
-    // Draw sheet background (irregular remnant polygon+holes via Shape::mesh, or plain Rect).
+    // Draw sheet background using cached irregular remnant polygon+holes meshes (0 earcut/frame!).
     let sheet_fill = Color32::from_rgb(0x1D, 0x22, 0x2A);
     let sheet_edge = Stroke::new(1.5, Color32::from_rgb(0x8B, 0x90, 0x99));
     let hole_edge = Stroke::new(1.4, Color32::from_rgb(0xEF, 0x53, 0x50));
     if let Some(sh) = active_sheet {
         if sh.boundary.is_some() || !sh.holes.is_empty() {
-            let (full, _) = sheet_io_shapes(sh, 0.0, 0.25);
-            for s in &full {
-                if let Some(outer) = s.first() {
-                    let holes = if s.len() > 1 { &s[1..] } else { &[] };
-                    if let Some(mesh) = build_triangulated_mesh(outer, holes, to_px, sheet_fill) {
-                        p.add(egui::Shape::mesh(mesh));
-                    }
-                    push_closed_polyline(&p, outer, &to_px, sheet_edge);
-                    for h in holes {
-                        push_closed_polyline(&p, h, &to_px, hole_edge);
-                    }
+            let cached_sh = ctrl.cached_sheet(sh).clone();
+            for s in &cached_sh.solids {
+                if let Some(mesh) = mesh_from_cached(&s.verts, &s.tris, None, &to_px, sheet_fill) {
+                    p.add(egui::Shape::mesh(mesh));
+                }
+                push_closed_polyline(&p, &s.outer, &to_px, sheet_edge);
+                for h in &s.holes {
+                    push_closed_polyline(&p, h, &to_px, hole_edge);
                 }
             }
         } else {
@@ -2383,43 +2875,159 @@ pub fn paint_true_shape_nest_sheet(
         );
     }
 
+    // Build transformed solids & collision flags using cached part meshes.
     let mut hit_targets: Vec<(usize, f64, Vec<[f64; 2]>, Vec<Vec<[f64; 2]>>)> = Vec::new();
     let mut drawn_any = false;
+    let margin = ctrl.exec_config.options.margin_mm.max(0.0);
 
     if let Some(lay) = sel_layout {
-        let parts_by_id: BTreeMap<usize, &NestPart> =
-            nest_job.parts.iter().map(|np| (np.id, np)).collect();
-
-        // Pre-compute placement draw order: largest bbox area first so part-in-part plugs
-        // placed inside bore holes draw cleanly on top of the enclosing ring.
-        let mut draw_items: Vec<(usize, &Placement, &NestPart, f64)> = Vec::new();
+        let parts_by_id: BTreeMap<usize, &NestPart> = parts.iter().map(|np| (np.id, np)).collect();
+        let mut draw_items: Vec<(usize, &Placement, &NestPart, CachedPartGeom, f64)> = Vec::new();
         for (pidx, pl) in lay.placements.iter().enumerate() {
-            let Some(np) = parts_by_id.get(&pl.part_id) else {
+            let Some(&np) = parts_by_id.get(&pl.part_id) else {
                 continue;
             };
-            let (bw, bh, _, _) = part_metrics(np);
-            draw_items.push((pidx, pl, *np, bw * bh));
+            let cached = ctrl.cached_part(np).clone();
+            let (bw, bh, _, _) = cached.metrics;
+            draw_items.push((pidx, pl, np, cached, bw * bh));
         }
-        draw_items.sort_by(|a, b| b.3.total_cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
+        // Largest bbox area first so nested part-in-hole plugs render cleanly on top.
+        draw_items.sort_by(|a, b| b.4.total_cmp(&a.4).then_with(|| a.0.cmp(&b.0)));
 
-        for (pidx, pl, np, _) in draw_items {
-            let geom = extract_part_geometry(&np.parts, 0.25);
+        // Precompute transformed outer/hole rings & AABBs for overlap/OOB detection.
+        struct PlacedBounds {
+            pidx: usize,
+            bbox: [f64; 4],
+            outers: Vec<Vec<[f64; 2]>>,
+            holes: Vec<Vec<[f64; 2]>>,
+        }
+        let mut bounds: Vec<PlacedBounds> = Vec::with_capacity(draw_items.len());
+        let mut colliding: BTreeSet<usize> = BTreeSet::new();
+
+        for (pidx, pl, _, cached, _) in &draw_items {
+            let mut min_x = f64::INFINITY;
+            let mut min_y = f64::INFINITY;
+            let mut max_x = f64::NEG_INFINITY;
+            let mut max_y = f64::NEG_INFINITY;
+            let mut outers = Vec::with_capacity(cached.solids.len());
+            let mut holes = Vec::new();
+            for solid in &cached.solids {
+                let outer_w: Vec<[f64; 2]> = solid
+                    .outer
+                    .iter()
+                    .map(|&xy| {
+                        let q = pl.apply(Point::new(xy[0], xy[1]));
+                        min_x = min_x.min(q.x);
+                        min_y = min_y.min(q.y);
+                        max_x = max_x.max(q.x);
+                        max_y = max_y.max(q.y);
+                        [q.x, q.y]
+                    })
+                    .collect();
+                for hr in &solid.holes {
+                    holes.push(
+                        hr.iter()
+                            .map(|&xy| {
+                                let q = pl.apply(Point::new(xy[0], xy[1]));
+                                [q.x, q.y]
+                            })
+                            .collect(),
+                    );
+                }
+                outers.push(outer_w);
+            }
+            if min_x.is_finite() {
+                let tol = 0.05;
+                if min_x < margin - tol
+                    || min_y < margin - tol
+                    || max_x > sheet_w - margin + tol
+                    || max_y > sheet_h - margin + tol
+                {
+                    colliding.insert(*pidx);
+                }
+                bounds.push(PlacedBounds {
+                    pidx: *pidx,
+                    bbox: [min_x, min_y, max_x, max_y],
+                    outers,
+                    holes,
+                });
+            }
+        }
+        for i in 0..bounds.len() {
+            for j in (i + 1)..bounds.len() {
+                if !aabbs_overlap_strict(bounds[i].bbox, bounds[j].bbox) {
+                    continue;
+                }
+                // Respect valid part-in-hole nesting (small part strictly inside a hole of big part).
+                let inside_i_hole = bounds[j].outers.iter().all(|oj| {
+                    bounds[i]
+                        .holes
+                        .iter()
+                        .any(|hi| oj.iter().all(|&pt| point_in_ring(pt, hi)))
+                });
+                let inside_j_hole = bounds[i].outers.iter().all(|oi| {
+                    bounds[j]
+                        .holes
+                        .iter()
+                        .any(|hj| oi.iter().all(|&pt| point_in_ring(pt, hj)))
+                });
+                if inside_i_hole || inside_j_hole {
+                    continue;
+                }
+                let mut hit = false;
+                for oa in &bounds[i].outers {
+                    for ob in &bounds[j].outers {
+                        if rings_overlap(oa, ob) {
+                            hit = true;
+                            break;
+                        }
+                    }
+                    if hit {
+                        break;
+                    }
+                }
+                if hit {
+                    colliding.insert(bounds[i].pidx);
+                    colliding.insert(bounds[j].pidx);
+                }
+            }
+        }
+
+        for (pidx, pl, np, cached, _) in draw_items {
             let is_selected = ctrl.selected_placement_index == Some(pidx);
+            let is_collision = colliding.contains(&pidx);
             let base_col = PART_PALETTE[np.id % PART_PALETTE.len()];
-            let fill_col = if is_selected {
+            let fill_col = if is_collision {
+                Color32::from_rgba_unmultiplied(0xEF, 0x53, 0x50, 175)
+            } else if is_selected {
                 Color32::from_rgba_unmultiplied(0xFF, 0xD5, 0x4F, 180)
             } else {
                 Color32::from_rgba_unmultiplied(base_col.r(), base_col.g(), base_col.b(), 150)
             };
-            let border_col = if is_selected {
+            let border_col = if is_collision {
+                Color32::from_rgb(0xFF, 0x17, 0x44)
+            } else if is_selected {
                 Color32::from_rgb(0xFF, 0xEA, 0x00)
             } else {
                 base_col
             };
-            let border_stroke = Stroke::new(if is_selected { 2.2 } else { 1.3 }, border_col);
+            let border_stroke = Stroke::new(
+                if is_selected || is_collision {
+                    2.3
+                } else {
+                    1.3
+                },
+                border_col,
+            );
             let h_stroke = Stroke::new(1.1, Color32::from_rgb(0xFF, 0xB3, 0x00));
 
-            for solid in &geom.solids {
+            for solid in &cached.solids {
+                if let Some(mesh) =
+                    mesh_from_cached(&solid.verts, &solid.tris, Some(pl), &to_px, fill_col)
+                {
+                    p.add(egui::Shape::mesh(mesh));
+                    drawn_any = true;
+                }
                 let outer_w: Vec<[f64; 2]> = solid
                     .outer
                     .iter()
@@ -2441,10 +3049,6 @@ pub fn paint_true_shape_nest_sheet(
                     })
                     .collect();
 
-                if let Some(mesh) = build_triangulated_mesh(&outer_w, &holes_w, to_px, fill_col) {
-                    p.add(egui::Shape::mesh(mesh));
-                    drawn_any = true;
-                }
                 push_closed_polyline(&p, &outer_w, &to_px, border_stroke);
                 for hw in &holes_w {
                     push_closed_polyline(&p, hw, &to_px, h_stroke);
@@ -2469,7 +3073,7 @@ pub fn paint_true_shape_nest_sheet(
                 }
                 hit_targets.push((pidx, bbox_area, outer_w, holes_w));
             }
-            for poly in &geom.open_polylines {
+            for poly in &cached.open_polylines {
                 let pts: Vec<Pos2> = poly
                     .iter()
                     .map(|&xy| {
@@ -2481,6 +3085,16 @@ pub fn paint_true_shape_nest_sheet(
                     p.add(egui::Shape::line(pts, border_stroke));
                 }
             }
+        }
+
+        if !colliding.is_empty() {
+            p.text(
+                pos2(rect.min.x + 10.0, rect.min.y + 12.0),
+                Align2::LEFT_CENTER,
+                format!("Overlap / margin warning: {} placement(s)", colliding.len()),
+                FontId::monospace(10.0),
+                Color32::from_rgb(0xFF, 0x52, 0x52),
+            );
         }
     }
 
@@ -2506,25 +3120,21 @@ pub fn paint_true_shape_nest_sheet(
         );
     }
 
-    // Footer readout (zero hardcoded 74.0%!)
+    let (len_mul, len_unit) = nest_len_factor_unit(&ctrl.units);
     p.text(
         pos2(rect.max.x - 10.0, rect.max.y - 10.0),
         Align2::RIGHT_CENTER,
         format!(
-            "{:.0}×{:.0} mm · {:.1}% used",
-            sheet_w,
-            sheet_h,
+            "{:.0}×{:.0} {len_unit} · {:.1}% used",
+            sheet_w * len_mul,
+            sheet_h * len_mul,
             util * 100.0
         ),
         FontId::monospace(10.0),
         Color32::from_gray(220),
     );
 
-    // Hit-test placed parts on primary click (prefer smallest enclosing solid, respecting holes).
-    let mut clicked_part = None;
-    if resp.clicked()
-        && let Some(pos) = resp.interact_pointer_pos()
-    {
+    let hit_test = |pos: Pos2| -> Option<usize> {
         let wpt = to_world(pos);
         let mut best: Option<(usize, f64)> = None;
         for (pidx, area, outer, holes) in &hit_targets {
@@ -2536,10 +3146,45 @@ pub fn paint_true_shape_nest_sheet(
                 }
             }
         }
-        clicked_part = best.map(|(i, _)| i);
+        best.map(|(i, _)| i)
+    };
+
+    // Hit-test placed parts on primary click & drag-move selected placement.
+    let mut clicked_part = None;
+    let mut drag_delta_mm = None;
+    if resp.drag_started_by(egui::PointerButton::Primary)
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        if let Some(hit) = hit_test(pos) {
+            ctrl.selected_placement_index = Some(hit);
+            ctrl.dragging_placement = Some(hit);
+        } else {
+            ctrl.dragging_placement = None;
+        }
+    }
+    if resp.dragged_by(egui::PointerButton::Primary)
+        && let Some(pidx) = ctrl.dragging_placement
+    {
+        let d = resp.drag_delta();
+        if d.x.abs() > 0.0 || d.y.abs() > 0.0 {
+            drag_delta_mm = Some((pidx, (d.x / scale) as f64, (-d.y / scale) as f64));
+        }
+    }
+    if resp.drag_stopped() {
+        ctrl.dragging_placement = None;
+    }
+    if resp.clicked()
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        clicked_part = hit_test(pos);
         ctrl.selected_placement_index = clicked_part;
     }
-    clicked_part
+
+    let rotate_key = ctrl.selected_placement_index.is_some()
+        && ui.ctx().memory(|m| m.focused().is_none())
+        && ui.input(|i| i.key_pressed(egui::Key::R) && !i.modifiers.command && !i.modifiers.ctrl);
+
+    (clicked_part, drag_delta_mm, rotate_key)
 }
 
 // =============================================================================
@@ -2965,17 +3610,16 @@ pub fn show_approval_panel(
                             let meta = approval.intake.entry_meta(id).cloned().unwrap_or_default();
                             let is_sel = selected_id.as_deref() == Some(id.as_str());
                             let fname = file_basename(&entry.file_path.to_string_lossy());
-                            let preview_parts =
-                                approval.ensure_thumbnail(entry).map(|p| p.to_vec());
+                            let cached_thumb = approval.ensure_thumb_geom(entry).cloned();
 
                             ui.push_id(id, |ui| {
                                 let (tr, _) =
                                     ui.allocate_exact_size(vec2(48.0, 32.0), Sense::hover());
-                                if let Some(parts) = preview_parts {
-                                    paint_part_thumbnail(
+                                if let Some(ref cached) = cached_thumb {
+                                    paint_cached_part_thumbnail(
                                         &ui.painter_at(tr),
                                         tr,
-                                        &parts,
+                                        cached,
                                         Color32::from_rgb(0x13, 0x17, 0x1C),
                                         Color32::from_rgba_unmultiplied(0x56, 0xB4, 0xE9, 80),
                                         Color32::from_rgb(0x56, 0xB4, 0xE9),
@@ -3029,9 +3673,16 @@ pub fn show_approval_panel(
         if ui
             .add_enabled(can_act, egui::Button::new("Reject"))
             .clicked()
-            && let Some(id) = selected_id
+            && let Some(id) = selected_id.clone()
         {
             action = Some(NestOrdersReportAction::RejectIntake { id });
+        }
+        if ui
+            .add_enabled(can_act, egui::Button::new("Open in Design"))
+            .clicked()
+            && let Some(id) = selected_id
+        {
+            approval.pending_extra_action = Some(NestExtraAction::OpenApprovalInDesign { id });
         }
     });
 
@@ -3187,17 +3838,26 @@ pub fn show_remnants_tab(
                         let (w, h) = rem.size_mm();
                         let holes = rem.rings.len().saturating_sub(1);
                         let is_sel = remnants.selected_id.as_deref() == Some(rem.id.as_str());
+                        let cached_rm = remnants.cached_ring(rem).cloned();
                         ui.push_id(&rem.id, |ui| {
                             let (tr, _) = ui.allocate_exact_size(vec2(48.0, 32.0), Sense::hover());
-                            paint_rings_thumbnail(
-                                &ui.painter_at(tr),
-                                tr,
-                                &rem.rings,
-                                Color32::from_rgb(0x13, 0x17, 0x1C),
-                                Color32::from_rgba_unmultiplied(0x00, 0x9E, 0x73, 95),
-                                Color32::from_rgb(0x00, 0xE5, 0xB0),
-                                Color32::from_rgb(0xFF, 0xB3, 0x00),
-                            );
+                            if let Some(ref crm) = cached_rm {
+                                paint_cached_ring_thumbnail(
+                                    &ui.painter_at(tr),
+                                    tr,
+                                    crm,
+                                    Color32::from_rgb(0x13, 0x17, 0x1C),
+                                    Color32::from_rgba_unmultiplied(0x00, 0x9E, 0x73, 95),
+                                    Color32::from_rgb(0x00, 0xE5, 0xB0),
+                                    Color32::from_rgb(0xFF, 0xB3, 0x00),
+                                );
+                            } else {
+                                ui.painter_at(tr).rect_filled(
+                                    tr,
+                                    CornerRadius::same(3),
+                                    Color32::from_rgb(0x13, 0x17, 0x1C),
+                                );
+                            }
                             if ui.selectable_label(is_sel, &rem.id).clicked() {
                                 remnants.selected_id = Some(rem.id.clone());
                             }

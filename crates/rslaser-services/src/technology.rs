@@ -5,6 +5,7 @@
 
 use crate::thickness;
 use indexmap::{IndexMap, IndexSet};
+use parking_lot::Mutex;
 use rslaser_formats_cad::params::{ParamRegistry, XmlParamFile};
 use rslaser_model::{Document, LayerParams, LeadParams};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -12,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
 
 pub const FORMAT: &str = "rslaser-technology/1";
@@ -546,12 +548,26 @@ fn quarantine_sqlite_file(path: &Path) {
     }
 }
 
-/// SQLite-backed technology database with append-only version history.
+type TechMeta = (String, Option<f64>, Option<f64>);
+
+#[derive(Default)]
+struct TechCache {
+    list: Option<Vec<Technology>>,
+    list_deleted: Option<Vec<Technology>>,
+    by_id: IndexMap<String, Option<Technology>>,
+    meta_by_id: IndexMap<String, Option<TechMeta>>,
+}
+
+/// SQLite-backed technology database with append-only version history and in-memory read cache.
 pub struct TechnologyStore {
     conn: Connection,
     path: Option<PathBuf>,
     profile: String,
     load_error: String,
+    generation: AtomicU64,
+    cache: Mutex<TechCache>,
+    #[cfg(test)]
+    db_reads: AtomicU64,
 }
 
 impl std::fmt::Debug for TechnologyStore {
@@ -559,6 +575,7 @@ impl std::fmt::Debug for TechnologyStore {
         f.debug_struct("TechnologyStore")
             .field("profile", &self.profile)
             .field("path", &self.path)
+            .field("generation", &self.generation())
             .finish_non_exhaustive()
     }
 }
@@ -730,6 +747,10 @@ impl TechnologyStore {
             path,
             profile,
             load_error,
+            generation: AtomicU64::new(0),
+            cache: Mutex::new(TechCache::default()),
+            #[cfg(test)]
+            db_reads: AtomicU64::new(0),
         };
         if store.meta("schema")?.is_none() {
             store.set_meta("schema", &SCHEMA_VERSION.to_string())?;
@@ -770,6 +791,21 @@ impl TechnologyStore {
         &self.load_error
     }
 
+    /// Monotonically increasing cache generation counter, bumped on every mutation.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Clear all cached reads and bump [`Self::generation`].
+    pub fn invalidate_cache(&self) {
+        let mut cache = self.cache.lock();
+        cache.list = None;
+        cache.list_deleted = None;
+        cache.by_id.clear();
+        cache.meta_by_id.clear();
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+
     /// Seed the 9 canonical example recipes once and record `meta.seeded_examples = "1"`.
     pub fn seed_examples(&mut self) -> Result<usize, TechnologyError> {
         let mut inserted = 0usize;
@@ -792,40 +828,58 @@ impl TechnologyStore {
         density_g_cm3: Option<f64>,
         gas_flow_l_min: Option<f64>,
     ) -> Result<(), TechnologyError> {
+        let mut mutated = false;
         if let Some(orig) = origin {
             self.conn.execute(
                 "UPDATE technologies SET origin = ?1 WHERE id = ?2",
                 params![orig, id],
             )?;
+            mutated = true;
         }
         if let Some(d) = density_g_cm3 {
             self.conn.execute(
                 "UPDATE technologies SET density_g_cm3 = ?1 WHERE id = ?2",
                 params![d, id],
             )?;
+            mutated = true;
         }
         if let Some(f) = gas_flow_l_min {
             self.conn.execute(
                 "UPDATE technologies SET gas_flow_l_min = ?1 WHERE id = ?2",
                 params![f, id],
             )?;
+            mutated = true;
+        }
+        if mutated {
+            self.invalidate_cache();
         }
         Ok(())
     }
 
-    /// Read `(origin, density_g_cm3, gas_flow_l_min)` metadata for a recipe.
+    /// Read `(origin, density_g_cm3, gas_flow_l_min)` metadata for a recipe (cached).
     pub fn metadata(
         &self,
         id: &str,
     ) -> Result<Option<(String, Option<f64>, Option<f64>)>, TechnologyError> {
-        self.conn
+        if let Some(cached) = self.cache.lock().meta_by_id.get(id) {
+            return Ok(cached.clone());
+        }
+        #[cfg(test)]
+        self.db_reads.fetch_add(1, Ordering::Relaxed);
+        let meta = self
+            .conn
             .query_row(
                 "SELECT origin, density_g_cm3, gas_flow_l_min FROM technologies WHERE id = ?1",
                 params![id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
-            .map_err(TechnologyError::Sqlite)
+            .map_err(TechnologyError::Sqlite)?;
+        self.cache
+            .lock()
+            .meta_by_id
+            .insert(id.to_string(), meta.clone());
+        Ok(meta)
     }
 
     /// Save a recipe as a new version; identical content returns the current version without
@@ -921,6 +975,7 @@ impl TechnologyStore {
                     params![tech.key.nozzle, factory_update, tech.id],
                 )?;
                 tx.commit()?;
+                self.invalidate_cache();
                 return Ok(cur_ver);
             }
         }
@@ -1015,12 +1070,18 @@ impl TechnologyStore {
             ],
         )?;
         tx.commit()?;
+        self.invalidate_cache();
         Ok(next_version)
     }
 
-    /// Retrieve a recipe by ID (deleted or active). For soft-deleted rows whose `nozzle` was
-    /// retired with `\x1f`, restores the real key from `technology_versions`.
+    /// Retrieve a recipe by ID (deleted or active, cached). For soft-deleted rows whose `nozzle`
+    /// was retired with `\x1f`, restores the real key from `technology_versions`.
     pub fn get(&self, id: &str) -> Result<Option<Technology>, TechnologyError> {
+        if let Some(cached) = self.cache.lock().by_id.get(id) {
+            return Ok(cached.clone());
+        }
+        #[cfg(test)]
+        self.db_reads.fetch_add(1, Ordering::Relaxed);
         let mut stmt = self.conn.prepare(
             r#"
             SELECT id, version, material, thickness_mm, gas, nozzle, power_w,
@@ -1028,15 +1089,18 @@ impl TechnologyStore {
             FROM technologies WHERE id = ?1
             "#,
         )?;
-        let Some(mut tech) = stmt.query_row(params![id], row_to_technology).optional()? else {
-            return Ok(None);
-        };
-        if tech.key.nozzle.starts_with(RETIRED_PREFIX)
+        let mut result = stmt.query_row(params![id], row_to_technology).optional()?;
+        if let Some(ref mut tech) = result
+            && tech.key.nozzle.starts_with(RETIRED_PREFIX)
             && let Some(ver) = self.get_version(id, tech.version)?
         {
             tech.key = ver.key;
         }
-        Ok(Some(tech))
+        self.cache
+            .lock()
+            .by_id
+            .insert(id.to_string(), result.clone());
+        Ok(result)
     }
 
     pub fn is_deleted(&self, id: &str) -> Result<bool, TechnologyError> {
@@ -1062,6 +1126,7 @@ impl TechnologyStore {
         if changed == 0 {
             return Err(TechnologyError::NotFound(id.to_string()));
         }
+        self.invalidate_cache();
         Ok(())
     }
 
@@ -1125,11 +1190,18 @@ impl TechnologyStore {
             ],
         )?;
         tx.commit()?;
+        self.invalidate_cache();
         Ok(orig)
     }
 
-    /// List all soft-deleted recipes (with their real keys recovered from `technology_versions`).
+    /// List all soft-deleted recipes (with their real keys recovered from `technology_versions`,
+    /// cached).
     pub fn list_deleted(&self) -> Result<Vec<Technology>, TechnologyError> {
+        if let Some(cached) = self.cache.lock().list_deleted.as_ref() {
+            return Ok(cached.clone());
+        }
+        #[cfg(test)]
+        self.db_reads.fetch_add(1, Ordering::Relaxed);
         let mut stmt = self
             .conn
             .prepare("SELECT id, version FROM technologies WHERE deleted = 1 ORDER BY id")?;
@@ -1157,6 +1229,16 @@ impl TechnologyStore {
                 .then_with(|| a.key.nozzle.cmp(&b.key.nozzle))
                 .then_with(|| a.key.power_w.cmp(&b.key.power_w))
         });
+        {
+            let mut cache = self.cache.lock();
+            for item in &out {
+                cache
+                    .by_id
+                    .entry(item.id.clone())
+                    .or_insert_with(|| Some(item.clone()));
+            }
+            cache.list_deleted = Some(out.clone());
+        }
         Ok(out)
     }
 
@@ -1240,6 +1322,11 @@ impl TechnologyStore {
     }
 
     pub fn list(&self) -> Result<Vec<Technology>, TechnologyError> {
+        if let Some(cached) = self.cache.lock().list.as_ref() {
+            return Ok(cached.clone());
+        }
+        #[cfg(test)]
+        self.db_reads.fetch_add(1, Ordering::Relaxed);
         let mut stmt = self.conn.prepare(
             r#"
             SELECT id, version, material, thickness_mm, gas, nozzle, power_w,
@@ -1253,6 +1340,13 @@ impl TechnologyStore {
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
+        }
+        {
+            let mut cache = self.cache.lock();
+            for item in &out {
+                cache.by_id.insert(item.id.clone(), Some(item.clone()));
+            }
+            cache.list = Some(out.clone());
         }
         Ok(out)
     }
@@ -2069,5 +2163,112 @@ mod tests {
             guess_key(Path::new("Mild steel 0.190in.xml")),
             ("Mild steel".into(), 4.826)
         );
+    }
+
+    #[test]
+    fn read_cache_avoids_sqlite_queries_and_generation_bumps_on_mutations() {
+        let dir = tempdir().unwrap();
+        let mut store = TechnologyStore::open_for_profile(dir.path(), "cache-test").unwrap();
+        let g0 = store.generation();
+        assert!(g0 > 0);
+
+        let before_list = store.db_reads.load(Ordering::Relaxed);
+        let l1 = store.list().unwrap();
+        assert_eq!(l1.len(), 9);
+        let after_first_list = store.db_reads.load(Ordering::Relaxed);
+        assert_eq!(after_first_list, before_list + 1);
+
+        // Subsequent list(), get(), and repeated missing get() hit memory only.
+        let l2 = store.list().unwrap();
+        assert_eq!(l2.len(), 9);
+        assert_eq!(store.get("1").unwrap().unwrap().id, "1");
+        assert_eq!(store.db_reads.load(Ordering::Relaxed), after_first_list);
+
+        assert!(store.get("does_not_exist").unwrap().is_none());
+        let after_miss = store.db_reads.load(Ordering::Relaxed);
+        assert_eq!(after_miss, after_first_list + 1);
+        assert!(store.get("does_not_exist").unwrap().is_none());
+        assert_eq!(store.db_reads.load(Ordering::Relaxed), after_miss);
+
+        assert!(store.metadata("1").unwrap().is_some());
+        let after_meta = store.db_reads.load(Ordering::Relaxed);
+        assert_eq!(after_meta, after_miss + 1);
+        assert!(store.metadata("1").unwrap().is_some());
+        assert_eq!(store.db_reads.load(Ordering::Relaxed), after_meta);
+
+        // set_metadata bumps generation and invalidates cached metadata.
+        store
+            .set_metadata("1", Some("custom"), Some(8.0), Some(123.0))
+            .unwrap();
+        let g1 = store.generation();
+        assert!(g1 > g0);
+        assert_eq!(
+            store.metadata("1").unwrap(),
+            Some(("custom".to_string(), Some(8.0), Some(123.0)))
+        );
+
+        // delete_soft invalidates list & caches list_deleted.
+        store.delete_soft("1").unwrap();
+        let g2 = store.generation();
+        assert!(g2 > g1);
+        assert_eq!(store.list().unwrap().len(), 8);
+        let d_reads_0 = store.db_reads.load(Ordering::Relaxed);
+        assert_eq!(store.list_deleted().unwrap().len(), 1);
+        let d_reads_1 = store.db_reads.load(Ordering::Relaxed);
+        assert_eq!(d_reads_1, d_reads_0 + 1);
+        assert_eq!(store.list_deleted().unwrap().len(), 1);
+        assert_eq!(store.db_reads.load(Ordering::Relaxed), d_reads_1);
+        // Deleted recipe lookup recovers real key from version table.
+        assert_eq!(store.get("1").unwrap().unwrap().key.nozzle, "1.0 double");
+
+        // restore_deleted bumps generation.
+        let restored = store.restore_deleted("1").unwrap();
+        assert_eq!(restored.id, "1");
+        let g3 = store.generation();
+        assert!(g3 > g2);
+        assert_eq!(store.list().unwrap().len(), 9);
+        assert_eq!(store.list_deleted().unwrap().len(), 0);
+
+        // rename_recipe & revert_to_version bump generation.
+        let renamed = store
+            .rename_recipe("1", "Mild steel S235", 1.5, "O2", "1.0 double", 1500)
+            .unwrap();
+        let g4 = store.generation();
+        assert!(g4 > g3);
+        assert!((renamed.key.thickness_mm - 1.5).abs() < 1e-9);
+        assert!((store.get("1").unwrap().unwrap().key.thickness_mm - 1.5).abs() < 1e-9);
+
+        let mut edited = renamed.clone();
+        edited.params.insert("GP.CutSpeed".into(), json!(123.0));
+        let v3 = store.save(&edited, false).unwrap();
+        let g5 = store.generation();
+        assert!(g5 > g4);
+        assert_eq!(v3, 3);
+
+        let reverted = store.revert_to_version("1", 1).unwrap();
+        let g6 = store.generation();
+        assert!(g6 > g5);
+        assert_eq!(reverted.params["GP.CutSpeed"], json!(100.0));
+        assert_eq!(
+            store.get("1").unwrap().unwrap().params["GP.CutSpeed"],
+            json!(100.0)
+        );
+
+        // import_json & import_layer_xml bump generation.
+        let dumped = store.export_json().unwrap();
+        let mut import_store = TechnologyStore::open_in_memory().unwrap();
+        let ig0 = import_store.generation();
+        assert_eq!(import_store.import_json(&dumped).unwrap(), 9);
+        assert!(import_store.generation() > ig0);
+
+        let xml_path = dir.path().join("LayerPara.xml");
+        store.export_layer_xml(&["1".into()], &xml_path).unwrap();
+        let mut xml_store = TechnologyStore::open_in_memory().unwrap();
+        let xg0 = xml_store.generation();
+        assert_eq!(
+            xml_store.import_layer_xml(&xml_path, &renamed.key).unwrap(),
+            1
+        );
+        assert!(xml_store.generation() > xg0);
     }
 }

@@ -19,14 +19,17 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import platform
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
 import zipfile
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -202,6 +205,225 @@ def maybe_strip(binary: Path, os_name: str, skip_strip: bool) -> dict[str, Any]:
     }
 
 
+def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(chunk_type)
+    crc = zlib.crc32(data, crc) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+
+def _encode_png_rgba(width: int, height: int, rgba: bytes | bytearray) -> bytes:
+    stride = width * 4
+    raw = bytearray((stride + 1) * height)
+    for y in range(height):
+        src_off = y * stride
+        dst_off = y * (stride + 1)
+        raw[dst_off] = 0  # PNG filter type 0 (None)
+        raw[dst_off + 1 : dst_off + 1 + stride] = rgba[src_off : src_off + stride]
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    idat = zlib.compress(bytes(raw), level=6)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"IDAT", idat)
+        + _png_chunk(b"IEND", b"")
+    )
+
+
+def _clamp01(v: float) -> float:
+    return 0.0 if v <= 0.0 else (1.0 if v >= 1.0 else v)
+
+
+def _render_rslaser_icon_rgba(size: int) -> bytearray:
+    """Render an anti-aliased RGBA rslaser emblem (dark squircle, reticle, laser head & beam)."""
+    buf = bytearray(size * size * 4)
+    inv = 1.0 / float(size)
+    sqrt = math.sqrt
+    clamp = _clamp01
+
+    # Coordinates are normalized in [0, 1024] to match assets/ui/icons/app/rslaser.svg.
+    scale = 1024.0 * inv
+    aa = max(1.0, scale)
+
+    for py in range(size):
+        y = (py + 0.5) * scale
+        row_off = py * size * 4
+
+        # Precompute y-dependent squircle bounds for outer box [64..960], corner radius 200.
+        dy_box = max(abs(y - 512.0) - 248.0, 0.0)
+        dy_spark = y - 702.0
+        dy_ret = y - 512.0
+        in_beam_y = 428.0 <= y <= 704.0
+        in_head_body = 150.0 <= y <= 330.0
+        in_head_cone = 330.0 < y <= 430.0
+        in_head_band = 196.0 <= y <= 218.0
+        in_sheet_y = 560.0 <= y <= 840.0
+        t_bg = clamp((y - 64.0) / 896.0)
+        bg_r = 44.0 + (22.0 - 44.0) * t_bg  # #2c3440 -> #16181b
+        bg_g = 52.0 + (24.0 - 52.0) * t_bg
+        bg_b = 64.0 + (27.0 - 64.0) * t_bg
+        sheet_half_w = (362.0 * (1.0 - abs(y - 700.0) / 140.0)) if in_sheet_y else -1.0
+        kerf_half_w = (182.0 * (1.0 - abs(y - 702.0) / 70.0)) if 632.0 <= y <= 772.0 else -1.0
+        cone_half_w = (80.0 - 44.0 * ((y - 330.0) / 100.0)) if in_head_cone else 0.0
+        beam_half_w = (10.0 - 6.0 * ((y - 430.0) / 270.0)) if in_beam_y else 0.0
+        core_half_w = (3.0 - 2.0 * ((y - 430.0) / 270.0)) if in_beam_y else 0.0
+        in_v_tick = (176.0 <= y <= 238.0) or (786.0 <= y <= 848.0)
+        in_h_tick = abs(dy_ret) <= 10.0
+
+        for px in range(size):
+            x = (px + 0.5) * scale
+            dx_box = max(abs(x - 512.0) - 248.0, 0.0)
+            dist_sq = sqrt(dx_box * dx_box + dy_box * dy_box) - 200.0
+            bg_a = clamp(0.5 - dist_sq / aa)
+            if bg_a <= 0.0:
+                continue
+
+            r = bg_r
+            g = bg_g
+            b = bg_b
+
+            # Subtle metallic border rim around the squircle (#3d434b).
+            if -14.0 <= dist_sq <= 2.0:
+                rim = clamp(1.0 - abs(dist_sq + 6.0) / 8.0) * 0.55
+                r += (61.0 - r) * rim
+                g += (67.0 - g) * rim
+                b += (75.0 - b) * rim
+
+            # Blue laser reticle ring & crosshair ticks (#3b82f6).
+            dx_ret = x - 512.0
+            d_ret = sqrt(dx_ret * dx_ret + dy_ret * dy_ret)
+            if 290.0 <= d_ret <= 326.0:
+                ring_a = clamp(1.0 - abs(d_ret - 308.0) / 14.0) * 0.42
+                r += (59.0 - r) * ring_a
+                g += (130.0 - g) * ring_a
+                b += (246.0 - b) * ring_a
+            if (in_v_tick and abs(dx_ret) <= 10.0) or (
+                in_h_tick and ((176.0 <= x <= 238.0) or (786.0 <= x <= 848.0))
+            ):
+                tick_a = 0.48
+                r += (59.0 - r) * tick_a
+                g += (130.0 - g) * tick_a
+                b += (246.0 - b) * tick_a
+
+            # Perspective metal sheet diamond (#c9d1db -> #8a96a5).
+            if sheet_half_w > 0.0:
+                sd = abs(dx_ret) - sheet_half_w
+                if sd <= aa:
+                    sa = clamp(0.5 - sd / aa)
+                    ts = clamp(((x - 150.0) / 724.0 + (y - 560.0) / 280.0) * 0.5)
+                    sr = 201.0 + (138.0 - 201.0) * ts
+                    sg = 209.0 + (150.0 - 209.0) * ts
+                    sb = 219.0 + (165.0 - 219.0) * ts
+                    r += (sr - r) * sa
+                    g += (sg - g) * sa
+                    b += (sb - b) * sa
+
+            # Inner cut-part kerf outline (#1d2430).
+            if kerf_half_w >= 0.0:
+                kd = abs(abs(dx_ret) - kerf_half_w)
+                if kd <= 12.0:
+                    ka = clamp(1.0 - kd / 12.0) * 0.92
+                    r += (29.0 - r) * ka
+                    g += (36.0 - g) * ka
+                    b += (48.0 - b) * ka
+
+            # Fiber-laser cutting head body & nozzle cone (#e6ebf0 -> #ffffff -> #aeb8c4).
+            hx = abs(dx_ret)
+            if in_head_body and hx <= 80.0 + aa:
+                ha = clamp(0.5 - (hx - 80.0) / aa)
+                th = clamp((x - 432.0) / 160.0)
+                if th < 0.5:
+                    f = th * 2.0
+                    hr = 230.0 + 25.0 * f
+                    hg = 235.0 + 20.0 * f
+                    hb = 240.0 + 15.0 * f
+                else:
+                    f = (th - 0.5) * 2.0
+                    hr = 255.0 + (174.0 - 255.0) * f
+                    hg = 255.0 + (184.0 - 255.0) * f
+                    hb = 255.0 + (196.0 - 255.0) * f
+                if in_head_band:
+                    hr, hg, hb = 107.0, 119.0, 135.0
+                r += (hr - r) * ha
+                g += (hg - g) * ha
+                b += (hb - b) * ha
+            elif in_head_cone and hx <= cone_half_w + aa:
+                ha = clamp(0.5 - (hx - cone_half_w) / aa)
+                th = clamp((x - 432.0) / 160.0)
+                hr = 230.0 - 46.0 * th
+                hg = 235.0 - 41.0 * th
+                hb = 240.0 - 34.0 * th
+                r += (hr - r) * ha
+                g += (hg - g) * ha
+                b += (hb - b) * ha
+
+            # Outer orange beam halo (#ff6b00) + bright red-orange beam (#ff3b1f) + white-peach core.
+            if in_beam_y:
+                if hx <= beam_half_w + 14.0:
+                    ga = clamp(1.0 - max(0.0, hx - beam_half_w) / 14.0) * 0.45
+                    r += (255.0 - r) * ga
+                    g += (107.0 - g) * ga
+                    b += (0.0 - b) * ga
+                if hx <= beam_half_w + aa:
+                    ba = clamp(0.5 - (hx - beam_half_w) / aa)
+                    r += (255.0 - r) * ba
+                    g += (59.0 - g) * ba
+                    b += (31.0 - b) * ba
+                if hx <= core_half_w + aa:
+                    ca = clamp(0.5 - (hx - core_half_w) / aa)
+                    r += (255.0 - r) * ca
+                    g += (208.0 - g) * ca
+                    b += (196.0 - b) * ca
+
+            # Radial focal spark at (512, 702): #ffffff -> #ffd27a -> #ff6b00 (transparent).
+            d_spark = sqrt(dx_ret * dx_ret + dy_spark * dy_spark)
+            if d_spark < 96.0:
+                sp_t = d_spark / 96.0
+                if sp_t < 0.35:
+                    f = sp_t / 0.35
+                    sr = 255.0
+                    sg = 255.0 + (210.0 - 255.0) * f
+                    sb = 255.0 + (122.0 - 255.0) * f
+                    sa = 1.0 - 0.12 * f
+                else:
+                    f = (sp_t - 0.35) / 0.65
+                    sr = 255.0
+                    sg = 210.0 + (107.0 - 210.0) * f
+                    sb = 122.0 + (0.0 - 122.0) * f
+                    sa = (1.0 - f) * 0.88
+                r += (sr - r) * sa
+                g += (sg - g) * sa
+                b += (sb - b) * sa
+
+            o = row_off + px * 4
+            buf[o] = int(round(clamp(r / 255.0) * 255.0))
+            buf[o + 1] = int(round(clamp(g / 255.0) * 255.0))
+            buf[o + 2] = int(round(clamp(b / 255.0) * 255.0))
+            buf[o + 3] = int(round(bg_a * 255.0))
+
+    return buf
+
+
+def build_macos_icns_bytes() -> bytes:
+    """Pack deterministic 128/256/512 RGBA PNGs into a valid Apple .icns container."""
+    entries: list[tuple[bytes, bytes]] = []
+    for ostype, size in ((b"ic07", 128), (b"ic08", 256), (b"ic09", 512)):
+        png = _encode_png_rgba(size, size, _render_rslaser_icon_rgba(size))
+        entries.append((ostype, png))
+    total_len = 8 + sum(8 + len(data) for _, data in entries)
+    out = bytearray(b"icns" + struct.pack(">I", total_len))
+    for ostype, data in entries:
+        out.extend(ostype)
+        out.extend(struct.pack(">I", 8 + len(data)))
+        out.extend(data)
+    return bytes(out)
+
+
+def write_macos_icns(out_path: Path) -> Path:
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(build_macos_icns_bytes())
+    return out_path
+
+
 def write_internal_sha256sums(bundle_root: Path) -> None:
     lines: list[str] = []
     for p in sorted(bundle_root.rglob("*")):
@@ -258,6 +480,7 @@ def stage_bundle(
         shutil.copytree(assets_src, res_dir / "assets")
         write_licenses(res_dir / "LICENSES", assets_src, version)
         shutil.copy2(ROOT / "README.md", res_dir / "README.md")
+        write_macos_icns(res_dir / "rslaser.icns")
         write_internal_sha256sums(res_dir)
 
         # Apple Silicon requires valid Mach-O and CFBundle code signatures after `strip -x`.

@@ -243,6 +243,21 @@ impl SpatialIndex {
         shift_held: bool,
         extra: &[([f64; 2], SnapKind)],
     ) -> Option<SnapHit> {
+        self.snap_excluding(parts, world_pt, mm_per_px, tol_px, shift_held, extra, &[])
+    }
+
+    /// Object snap excluding any part whose `id` is listed in `exclude_part_ids`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn snap_excluding(
+        &self,
+        parts: &[CanvasPart],
+        world_pt: [f64; 2],
+        mm_per_px: f64,
+        tol_px: f64,
+        shift_held: bool,
+        extra: &[([f64; 2], SnapKind)],
+        exclude_part_ids: &[u64],
+    ) -> Option<SnapHit> {
         if shift_held {
             return None;
         }
@@ -286,6 +301,9 @@ impl SpatialIndex {
             let Some(part) = parts.get(entry.part_index) else {
                 continue;
             };
+            if !exclude_part_ids.is_empty() && exclude_part_ids.contains(&part.id) {
+                continue;
+            }
             for contour in &part.contours {
                 let cbb = [
                     contour.bbox[0] - bb_pad,

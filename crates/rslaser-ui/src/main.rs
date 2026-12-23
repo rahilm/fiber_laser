@@ -1,7 +1,8 @@
 use clap::Parser;
 use rslaser_services::usermodes::UserMode;
 use rslaser_ui::{
-    AppConfig, AppTheme, RslaserApp, WorkspaceId, all_commands, is_half_screen_folded, ribbon_tabs,
+    AppConfig, AppTheme, RslaserApp, WorkspaceId, all_commands, default_app_data_dir,
+    is_half_screen_folded, load_app_window_icon, ribbon_tabs,
 };
 
 #[derive(Debug, Parser)]
@@ -63,6 +64,13 @@ fn main() -> eframe::Result<()> {
     };
     let secret_store = rslaser_ui::open_persistent_secret_store();
     let plugins_dir = rslaser_ui::default_plugins_dir();
+    let data_dir = if args.data_dir.is_none() && !args.smoke_test {
+        let dir = default_app_data_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        Some(dir)
+    } else {
+        args.data_dir
+    };
     let cfg = AppConfig {
         language: args.lang,
         rtl_override: args.rtl,
@@ -71,10 +79,11 @@ fn main() -> eframe::Result<()> {
         use_classic_ribbon: args.classic,
         simulator_mode,
         demo_mode: args.demo,
-        data_dir: args.data_dir,
+        data_dir,
         plugins_dir: Some(plugins_dir),
         secret_store: Some(secret_store),
         restore_enabled_plugins: !args.smoke_test,
+        enable_native_os_dialogs: !args.smoke_test,
         ..AppConfig::default()
     };
 
@@ -98,7 +107,18 @@ fn main() -> eframe::Result<()> {
     }
 
     let laser_off = args.laser_off;
-    let options = eframe::NativeOptions::default();
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("rslaser")
+        .with_app_id("io.github.rslaser")
+        .with_inner_size([1440.0, 900.0])
+        .with_min_inner_size([683.0, 540.0]);
+    if let Some(icon) = load_app_window_icon() {
+        viewport = viewport.with_icon(std::sync::Arc::new(icon));
+    }
+    let options = eframe::NativeOptions {
+        viewport,
+        ..eframe::NativeOptions::default()
+    };
     eframe::run_native(
         "rslaser",
         options,
@@ -106,6 +126,7 @@ fn main() -> eframe::Result<()> {
             let mut app = RslaserApp::new(cfg.clone()).with_laser_off(laser_off);
             rslaser_ui::apply_theme(&cc.egui_ctx, app.shell.theme);
             app.set_language(cfg.language.clone(), cfg.rtl_override);
+            app.install_native_macos_menu();
             Ok(Box::new(app))
         }),
     )

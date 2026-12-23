@@ -11,7 +11,8 @@ use crate::preflight::{
 use crate::safety::{SafetyFsm, SafetyState, SafetyStatus};
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
-use rslaser_model::{Document, dist2d};
+use rslaser_model::{Document, LayerParams, dist2d};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -20,17 +21,290 @@ pub const DEMO_TABLE: (f64, f64, f64, f64) = (0.0, 0.0, 3000.0, 1500.0);
 pub const DEMO_JOG_SLOW: f64 = 20.0;
 pub const DEMO_JOG_FAST: f64 = 200.0;
 pub const DEMO_RAPID: f64 = 400.0;
+const DEMO_DEFAULT_CUT_SPEED: f64 = 50.0;
 
 pub type DemoClockFn = Arc<dyn Fn() -> f64 + Send + Sync>;
+
+#[derive(Debug, Clone, Copy)]
+enum TimedSeg {
+    Rapid {
+        p0: (f64, f64),
+        p1: (f64, f64),
+        speed_mm_s: f64,
+        len_mm: f64,
+        contour_idx: usize,
+    },
+    Pierce {
+        pt: (f64, f64),
+        dwell_s: f64,
+        contour_idx: usize,
+    },
+    Cut {
+        p0: (f64, f64),
+        p1: (f64, f64),
+        speed_mm_s: f64,
+        len_mm: f64,
+        contour_idx: usize,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SamplePoint {
+    x: f64,
+    y: f64,
+    speed_mm_s: f64,
+    contour_idx: usize,
+    is_rapid: bool,
+    is_emitting: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct Trajectory {
+    segs: Vec<TimedSeg>,
+    end_time_s: Vec<f64>,
+    end_len_mm: Vec<f64>,
+    total_time_s: f64,
+    total_len_mm: f64,
+    total_contours: usize,
+}
+
+impl Trajectory {
+    fn is_empty(&self) -> bool {
+        self.segs.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.segs.clear();
+        self.end_time_s.clear();
+        self.end_len_mm.clear();
+        self.total_time_s = 0.0;
+        self.total_len_mm = 0.0;
+        self.total_contours = 0;
+    }
+
+    fn from_segs(segs: Vec<TimedSeg>, total_contours: usize) -> Self {
+        let mut end_time_s = Vec::with_capacity(segs.len());
+        let mut end_len_mm = Vec::with_capacity(segs.len());
+        let mut t = 0.0_f64;
+        let mut d = 0.0_f64;
+        for seg in &segs {
+            let (dt, dl) = match *seg {
+                TimedSeg::Rapid {
+                    len_mm, speed_mm_s, ..
+                }
+                | TimedSeg::Cut {
+                    len_mm, speed_mm_s, ..
+                } => {
+                    let spd = speed_mm_s.max(1e-6);
+                    (len_mm / spd, len_mm)
+                }
+                TimedSeg::Pierce { dwell_s, .. } => (dwell_s.max(0.0), 0.0),
+            };
+            t += dt;
+            d += dl;
+            end_time_s.push(t);
+            end_len_mm.push(d);
+        }
+        Self {
+            segs,
+            end_time_s,
+            end_len_mm,
+            total_time_s: t,
+            total_len_mm: d,
+            total_contours,
+        }
+    }
+
+    fn sample_at(&self, t_s: f64, fallback_xy: (f64, f64)) -> SamplePoint {
+        if self.segs.is_empty() {
+            return SamplePoint {
+                x: fallback_xy.0,
+                y: fallback_xy.1,
+                speed_mm_s: 0.0,
+                contour_idx: 0,
+                is_rapid: false,
+                is_emitting: false,
+            };
+        }
+        let t = t_s.clamp(0.0, self.total_time_s);
+        let idx = self
+            .end_time_s
+            .partition_point(|&et| et < t)
+            .min(self.segs.len() - 1);
+        let t0 = if idx == 0 {
+            0.0
+        } else {
+            self.end_time_s[idx - 1]
+        };
+        let t1 = self.end_time_s[idx];
+        let dt = t1 - t0;
+        let frac = if dt > 1e-12 {
+            ((t - t0) / dt).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        match self.segs[idx] {
+            TimedSeg::Rapid {
+                p0,
+                p1,
+                speed_mm_s,
+                contour_idx,
+                ..
+            } => SamplePoint {
+                x: p0.0 + (p1.0 - p0.0) * frac,
+                y: p0.1 + (p1.1 - p0.1) * frac,
+                speed_mm_s,
+                contour_idx,
+                is_rapid: true,
+                is_emitting: false,
+            },
+            TimedSeg::Pierce {
+                pt, contour_idx, ..
+            } => SamplePoint {
+                x: pt.0,
+                y: pt.1,
+                speed_mm_s: 0.0,
+                contour_idx,
+                is_rapid: false,
+                is_emitting: true,
+            },
+            TimedSeg::Cut {
+                p0,
+                p1,
+                speed_mm_s,
+                contour_idx,
+                ..
+            } => SamplePoint {
+                x: p0.0 + (p1.0 - p0.0) * frac,
+                y: p0.1 + (p1.1 - p0.1) * frac,
+                speed_mm_s,
+                contour_idx,
+                is_rapid: false,
+                is_emitting: true,
+            },
+        }
+    }
+
+    fn distance_at_time(&self, t_s: f64) -> f64 {
+        if self.segs.is_empty() {
+            return 0.0;
+        }
+        let t = t_s.clamp(0.0, self.total_time_s);
+        let idx = self
+            .end_time_s
+            .partition_point(|&et| et < t)
+            .min(self.segs.len() - 1);
+        let t0 = if idx == 0 {
+            0.0
+        } else {
+            self.end_time_s[idx - 1]
+        };
+        let t1 = self.end_time_s[idx];
+        let d0 = if idx == 0 {
+            0.0
+        } else {
+            self.end_len_mm[idx - 1]
+        };
+        let d1 = self.end_len_mm[idx];
+        let dt = t1 - t0;
+        let frac = if dt > 1e-12 {
+            ((t - t0) / dt).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        d0 + (d1 - d0) * frac
+    }
+
+    fn time_for_distance(&self, dist_mm: f64) -> f64 {
+        if self.segs.is_empty() || self.total_len_mm <= 0.0 {
+            return 0.0;
+        }
+        let d = dist_mm.clamp(0.0, self.total_len_mm);
+        let idx = self
+            .end_len_mm
+            .partition_point(|&el| el < d)
+            .min(self.segs.len() - 1);
+        let d0 = if idx == 0 {
+            0.0
+        } else {
+            self.end_len_mm[idx - 1]
+        };
+        let d1 = self.end_len_mm[idx];
+        let t0 = if idx == 0 {
+            0.0
+        } else {
+            self.end_time_s[idx - 1]
+        };
+        let t1 = self.end_time_s[idx];
+        let dd = d1 - d0;
+        let frac = if dd > 1e-12 {
+            ((d - d0) / dd).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        t0 + (t1 - t0) * frac
+    }
+}
+
+fn layer_pierce_dwell_s(layer: Option<&LayerParams>) -> f64 {
+    let Some(lp) = layer else {
+        return 0.0;
+    };
+    let proc_obj = lp.extra.get("process").and_then(Value::as_object);
+    let get_num = |k: &str| -> Option<f64> {
+        proc_obj
+            .and_then(|m| m.get(k))
+            .and_then(Value::as_f64)
+            .or_else(|| lp.params.get(k).copied())
+    };
+    if let Some(manu) =
+        get_num("GP.ManuType").or_else(|| lp.pierce.get("type").and_then(Value::as_f64))
+    {
+        let stages = match manu.round_ties_even() as i64 {
+            2 => 1,
+            3 => 2,
+            4 => 3,
+            6 => 4,
+            7 => 5,
+            _ => 0,
+        };
+        if stages == 0 {
+            return 0.0;
+        }
+        let mut total_ms = 0.0;
+        for s in 0..stages {
+            let key = format!("GP.DrillDelay{s}");
+            if let Some(ms) = get_num(&key)
+                && ms.is_finite()
+                && ms > 0.0
+            {
+                total_ms += ms;
+            }
+        }
+        return total_ms / 1000.0;
+    }
+    if let Some(dwell) = lp.pierce.get("dwell_s").and_then(Value::as_f64)
+        && dwell.is_finite()
+        && dwell > 0.0
+    {
+        return dwell;
+    }
+    if let Some(ms) = lp.pierce.get("delay_ms").and_then(Value::as_f64)
+        && ms.is_finite()
+        && ms > 0.0
+    {
+        return ms / 1000.0;
+    }
+    0.0
+}
 
 struct DemoInner {
     s: MachineState,
     t: f64,
     jog: BTreeMap<String, (i32, f64)>,
-    path: Vec<(f64, f64)>,
-    path_len: f64,
-    path_pos: f64,
-    path_speed: f64,
+    traj: Trajectory,
+    elapsed_s: f64,
+    snapshot_dirty: bool,
     resume_mode: String,
     job_t0: f64,
     emits: bool,
@@ -43,33 +317,196 @@ struct DemoInner {
 }
 
 impl DemoInner {
-    fn point_at(&self, d: f64) -> (f64, f64) {
-        let mut acc = 0.0;
-        for pair in self.path.windows(2) {
-            let (a, b) = (pair[0], pair[1]);
-            let len = dist2d(a.0, a.1, b.0, b.1);
-            if acc + len >= d && len > 0.0 {
-                let t = (d - acc) / len;
-                return (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
-            }
-            acc += len;
-        }
-        self.path.last().copied().unwrap_or((self.s.x, self.s.y))
-    }
-
-    fn doc_points(doc: &Document, selected_only: bool) -> Vec<(f64, f64)> {
-        let mut pts = Vec::new();
+    fn build_doc_trajectory(
+        doc: &Document,
+        start_xy: (f64, f64),
+        selected_only: bool,
+        include_pierce: bool,
+    ) -> Trajectory {
+        let mut segs = Vec::new();
+        let mut cur = start_xy;
+        let mut contour_count = 0usize;
         for p in &doc.parts {
             if selected_only && !p.selected {
                 continue;
             }
             for c in &p.contours {
-                for q in c.points(0.5) {
-                    pts.push((q.x, q.y));
+                let pts = c.points(0.5);
+                if pts.is_empty() {
+                    continue;
+                }
+                let layer_idx = c
+                    .craft
+                    .as_ref()
+                    .map(|cr| cr.layer)
+                    .or(p.layer)
+                    .unwrap_or(p.craft.layer);
+                let layer = doc.layers.get(&layer_idx);
+                let cut_speed = layer
+                    .map(|l| l.speed)
+                    .filter(|s| s.is_finite() && *s > 0.0)
+                    .unwrap_or(DEMO_DEFAULT_CUT_SPEED);
+                let contour_idx = contour_count;
+                contour_count += 1;
+
+                let first = (pts[0].x, pts[0].y);
+                let rapid_len = dist2d(cur.0, cur.1, first.0, first.1);
+                if rapid_len > 1e-9 {
+                    segs.push(TimedSeg::Rapid {
+                        p0: cur,
+                        p1: first,
+                        speed_mm_s: DEMO_RAPID,
+                        len_mm: rapid_len,
+                        contour_idx,
+                    });
+                }
+                if include_pierce {
+                    let dwell_s = layer_pierce_dwell_s(layer);
+                    if dwell_s > 0.0 {
+                        segs.push(TimedSeg::Pierce {
+                            pt: first,
+                            dwell_s,
+                            contour_idx,
+                        });
+                    }
+                }
+                for pair in pts.windows(2) {
+                    let len = dist2d(pair[0].x, pair[0].y, pair[1].x, pair[1].y);
+                    if len > 1e-9 {
+                        segs.push(TimedSeg::Cut {
+                            p0: (pair[0].x, pair[0].y),
+                            p1: (pair[1].x, pair[1].y),
+                            speed_mm_s: cut_speed,
+                            len_mm: len,
+                            contour_idx,
+                        });
+                    }
+                }
+                if c.closed && pts.len() >= 2 {
+                    let last = pts[pts.len() - 1];
+                    let close_len = dist2d(last.x, last.y, first.0, first.1);
+                    if close_len > 1e-9 {
+                        segs.push(TimedSeg::Cut {
+                            p0: (last.x, last.y),
+                            p1: first,
+                            speed_mm_s: cut_speed,
+                            len_mm: close_len,
+                            contour_idx,
+                        });
+                        cur = first;
+                    } else {
+                        cur = (last.x, last.y);
+                    }
+                } else {
+                    let last = pts[pts.len() - 1];
+                    cur = (last.x, last.y);
                 }
             }
         }
-        pts
+        if contour_count > 0 && segs.is_empty() {
+            segs.push(TimedSeg::Rapid {
+                p0: start_xy,
+                p1: start_xy,
+                speed_mm_s: DEMO_RAPID,
+                len_mm: 0.0,
+                contour_idx: 0,
+            });
+        }
+        Trajectory::from_segs(segs, contour_count)
+    }
+
+    fn build_point_trajectory(
+        pts: &[(f64, f64)],
+        start_xy: (f64, f64),
+        speed_mm_s: f64,
+        is_rapid: bool,
+    ) -> Trajectory {
+        if pts.is_empty() {
+            return Trajectory::default();
+        }
+        let speed = if speed_mm_s.is_finite() && speed_mm_s > 0.0 {
+            speed_mm_s
+        } else {
+            DEMO_RAPID / 2.0
+        };
+        let mut segs = Vec::with_capacity(pts.len());
+        let mut cur = start_xy;
+        for &next in pts {
+            let len = dist2d(cur.0, cur.1, next.0, next.1);
+            if len > 1e-9 {
+                let seg = if is_rapid {
+                    TimedSeg::Rapid {
+                        p0: cur,
+                        p1: next,
+                        speed_mm_s: speed,
+                        len_mm: len,
+                        contour_idx: 0,
+                    }
+                } else {
+                    TimedSeg::Cut {
+                        p0: cur,
+                        p1: next,
+                        speed_mm_s: speed,
+                        len_mm: len,
+                        contour_idx: 0,
+                    }
+                };
+                segs.push(seg);
+                cur = next;
+            }
+        }
+        if segs.is_empty() {
+            segs.push(TimedSeg::Rapid {
+                p0: start_xy,
+                p1: start_xy,
+                speed_mm_s: speed,
+                len_mm: 0.0,
+                contour_idx: 0,
+            });
+        }
+        Trajectory::from_segs(segs, 1)
+    }
+
+    fn build_frame_trajectory(bb: (f64, f64, f64, f64), start_xy: (f64, f64)) -> Trajectory {
+        let (x0, y0, x1, y1) = bb;
+        let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)];
+        let frame_speed = DEMO_RAPID / 2.0;
+        let mut segs = Vec::with_capacity(5);
+        let mut cur = start_xy;
+        let lead_len = dist2d(cur.0, cur.1, corners[0].0, corners[0].1);
+        if lead_len > 1e-9 {
+            segs.push(TimedSeg::Rapid {
+                p0: cur,
+                p1: corners[0],
+                speed_mm_s: DEMO_RAPID,
+                len_mm: lead_len,
+                contour_idx: 0,
+            });
+            cur = corners[0];
+        }
+        for &next in &corners[1..] {
+            let len = dist2d(cur.0, cur.1, next.0, next.1);
+            if len > 1e-9 {
+                segs.push(TimedSeg::Rapid {
+                    p0: cur,
+                    p1: next,
+                    speed_mm_s: frame_speed,
+                    len_mm: len,
+                    contour_idx: 0,
+                });
+                cur = next;
+            }
+        }
+        if segs.is_empty() {
+            segs.push(TimedSeg::Rapid {
+                p0: start_xy,
+                p1: start_xy,
+                speed_mm_s: frame_speed,
+                len_mm: 0.0,
+                contour_idx: 0,
+            });
+        }
+        Trajectory::from_segs(segs, 1)
     }
 }
 
@@ -109,10 +546,9 @@ impl DemoController {
                 s,
                 t: now,
                 jog: BTreeMap::new(),
-                path: Vec::new(),
-                path_len: 0.0,
-                path_pos: 0.0,
-                path_speed: 0.0,
+                traj: Trajectory::default(),
+                elapsed_s: 0.0,
+                snapshot_dirty: false,
                 resume_mode: "process".to_string(),
                 job_t0: 0.0,
                 emits: false,
@@ -170,42 +606,90 @@ impl DemoController {
             let mut inner = self.inner.lock();
             let dt = (now - inner.t).max(0.0);
             inner.t = now;
-            let jog_copy: Vec<_> = inner.jog.iter().map(|(k, &v)| (k.clone(), v)).collect();
-            for (axis, (dir, v)) in jog_copy {
-                match axis.as_str() {
-                    "X" => inner.s.x += dir as f64 * v * dt,
-                    "Y" => inner.s.y += dir as f64 * v * dt,
-                    "Z" => inner.s.z += dir as f64 * v * dt,
-                    "W" => inner.s.w += dir as f64 * v * dt,
-                    _ => {}
+            let mut dirty = inner.snapshot_dirty;
+            if !inner.jog.is_empty() && dt > 0.0 {
+                let jog_copy: Vec<_> = inner.jog.iter().map(|(k, &v)| (k.clone(), v)).collect();
+                for (axis, (dir, v)) in jog_copy {
+                    let delta = dir as f64 * v * dt;
+                    if delta != 0.0 {
+                        match axis.as_str() {
+                            "X" => inner.s.x += delta,
+                            "Y" => inner.s.y += delta,
+                            "Z" => inner.s.z += delta,
+                            "W" => inner.s.w += delta,
+                            _ => {}
+                        }
+                        dirty = true;
+                    }
                 }
             }
-            if !inner.path.is_empty()
+            let st = self.fsm.status();
+            if !inner.traj.is_empty()
                 && matches!(
                     inner.s.mode.as_str(),
                     "process" | "frame" | "dry_run" | "origin"
                 )
             {
-                inner.path_pos = (inner.path_pos + inner.path_speed * dt).min(inner.path_len);
-                let (nx, ny) = inner.point_at(inner.path_pos);
-                inner.s.x = nx;
-                inner.s.y = ny;
-                inner.s.progress = if inner.path_len > 0.0 {
-                    inner.path_pos / inner.path_len
+                let total_t = inner.traj.total_time_s;
+                let total_c = inner.traj.total_contours;
+                let prev_elapsed = inner.elapsed_s;
+                inner.elapsed_s = (inner.elapsed_s + dt).min(total_t);
+                let sample = inner
+                    .traj
+                    .sample_at(inner.elapsed_s, (inner.s.x, inner.s.y));
+                let nx = sample.x.clamp(DEMO_TABLE.0, DEMO_TABLE.2);
+                let ny = sample.y.clamp(DEMO_TABLE.1, DEMO_TABLE.3);
+                let progress = if total_t > 0.0 {
+                    (inner.elapsed_s / total_t).clamp(0.0, 1.0)
                 } else {
                     1.0
                 };
-                inner.s.speed = inner.path_speed;
-                if inner.path_pos >= inner.path_len {
+                let eta_s = (total_t - inner.elapsed_s).max(0.0);
+                let laser_on = inner.emits && st.armed && sample.is_emitting;
+
+                if inner.elapsed_s != prev_elapsed
+                    || inner.s.x != nx
+                    || inner.s.y != ny
+                    || inner.s.progress != progress
+                    || inner.s.eta_s != eta_s
+                    || inner.s.total_time_s != total_t
+                    || inner.s.current_contour != sample.contour_idx
+                    || inner.s.total_contours != total_c
+                    || inner.s.is_rapid != sample.is_rapid
+                    || inner.s.speed != sample.speed_mm_s
+                    || inner.s.outputs.get("laser").copied().unwrap_or(false) != laser_on
+                {
+                    inner.s.x = nx;
+                    inner.s.y = ny;
+                    inner.s.progress = progress;
+                    inner.s.elapsed_s = inner.elapsed_s;
+                    inner.s.eta_s = eta_s;
+                    inner.s.total_time_s = total_t;
+                    inner.s.current_contour = sample.contour_idx;
+                    inner.s.total_contours = total_c;
+                    inner.s.is_rapid = sample.is_rapid;
+                    inner.s.speed = sample.speed_mm_s;
+                    inner.s.outputs.insert("laser".to_string(), laser_on);
+                    dirty = true;
+                }
+
+                if inner.elapsed_s >= total_t {
                     let mode = inner.s.mode.clone();
                     if mode == "origin" {
                         inner.s.homed = true;
                         events_out.push(MachineEvent::HomingDone { ok: true });
                     }
-                    inner.path.clear();
+                    inner.traj.clear();
+                    inner.elapsed_s = 0.0;
                     inner.s.mode = "ready".to_string();
                     inner.s.speed = 0.0;
+                    inner.s.progress = 1.0;
+                    inner.s.elapsed_s = total_t;
+                    inner.s.eta_s = 0.0;
+                    inner.s.current_contour = total_c;
+                    inner.s.is_rapid = false;
                     inner.s.outputs.insert("laser".to_string(), false);
+                    dirty = true;
                     if mode != "origin" {
                         let keep = inner.keep_armed;
                         inner.keep_armed = false;
@@ -218,23 +702,53 @@ impl DemoController {
                         ));
                     }
                 }
-            } else if inner.jog.is_empty() && inner.s.mode != "pause" {
+            } else if inner.jog.is_empty() && inner.s.mode != "pause" && inner.s.speed != 0.0 {
                 inner.s.speed = 0.0;
+                dirty = true;
             }
-            inner.s.x = inner.s.x.clamp(DEMO_TABLE.0, DEMO_TABLE.2);
-            inner.s.y = inner.s.y.clamp(DEMO_TABLE.1, DEMO_TABLE.3);
+            let cx = inner.s.x.clamp(DEMO_TABLE.0, DEMO_TABLE.2);
+            let cy = inner.s.y.clamp(DEMO_TABLE.1, DEMO_TABLE.3);
+            if cx != inner.s.x || cy != inner.s.y {
+                inner.s.x = cx;
+                inner.s.y = cy;
+                dirty = true;
+            }
             if inner.laser_until > 0.0 && now >= inner.laser_until {
                 inner.laser_until = 0.0;
                 inner.s.outputs.insert("laser".to_string(), false);
+                dirty = true;
             }
-            let st = self.fsm.status();
-            inner.s.safety = st.state.as_str().to_string();
-            inner.s.armed = st.armed;
-            inner.s.fault = st.fault;
-            self.snapshot.store(Arc::new(inner.s.clone()));
+            let safety_str = st.state.as_str();
+            if inner.s.safety != safety_str
+                || inner.s.armed != st.armed
+                || inner.s.fault != st.fault
+            {
+                inner.s.safety = safety_str.to_string();
+                inner.s.armed = st.armed;
+                inner.s.fault = st.fault;
+                dirty = true;
+            }
+            if dirty {
+                inner.snapshot_dirty = false;
+                self.snapshot.store(Arc::new(inner.s.clone()));
+            }
         }
         if let Some((mode, ok, reason, dur, disarm)) = finished {
             self.fsm.job_ended(&reason, disarm);
+            let mut inner = self.inner.lock();
+            let st = self.fsm.status();
+            let safety_str = st.state.as_str();
+            if inner.s.safety != safety_str
+                || inner.s.armed != st.armed
+                || inner.s.fault != st.fault
+            {
+                inner.s.safety = safety_str.to_string();
+                inner.s.armed = st.armed;
+                inner.s.fault = st.fault;
+                inner.snapshot_dirty = false;
+                self.snapshot.store(Arc::new(inner.s.clone()));
+            }
+            drop(inner);
             events_out.push(MachineEvent::JobFinished {
                 mode,
                 ok,
@@ -247,12 +761,13 @@ impl DemoController {
         events_out
     }
 
-    fn run_path(&self, pts: Vec<(f64, f64)>, speed: f64, mode: &str, emits: bool) -> bool {
+    fn run_trajectory(&self, traj: Trajectory, mode: &str, emits: bool) -> bool {
         if mode != "origin" && self.fsm.job_started(emits).is_err() {
             return false;
         }
         let now = (self.clock)();
-        let len = {
+        let len = traj.total_len_mm;
+        {
             let mut inner = self.inner.lock();
             if mode != "origin" {
                 inner.emits = emits;
@@ -262,25 +777,26 @@ impl DemoController {
                     false
                 };
             }
-            let mut path = Vec::with_capacity(pts.len() + 1);
-            path.push((inner.s.x, inner.s.y));
-            path.extend(pts);
-            let total: f64 = path
-                .windows(2)
-                .map(|w| dist2d(w[0].0, w[0].1, w[1].0, w[1].1))
-                .sum();
-            inner.path = path;
-            inner.path_len = total;
-            inner.path_pos = 0.0;
-            inner.path_speed = speed;
+            let sample0 = traj.sample_at(0.0, (inner.s.x, inner.s.y));
+            inner.s.total_time_s = traj.total_time_s;
+            inner.s.elapsed_s = 0.0;
+            inner.s.eta_s = traj.total_time_s;
+            inner.s.total_contours = traj.total_contours;
+            inner.s.current_contour = sample0.contour_idx;
+            inner.s.is_rapid = sample0.is_rapid;
+            inner.s.speed = sample0.speed_mm_s;
             inner.s.mode = mode.to_string();
             inner.s.progress = 0.0;
+            inner.elapsed_s = 0.0;
+            inner.t = now;
             inner.job_t0 = now;
-            if emits {
-                inner.s.outputs.insert("laser".to_string(), true);
-            }
-            total
-        };
+            inner.s.outputs.insert(
+                "laser".to_string(),
+                emits && self.fsm.armed() && sample0.is_emitting,
+            );
+            inner.traj = traj;
+            inner.snapshot_dirty = true;
+        }
         if mode != "origin" {
             self.events.publish(MachineEvent::JobStarted {
                 mode: mode.to_string(),
@@ -347,6 +863,7 @@ impl MachineApi for DemoController {
             inner.s.ftc = "ready".to_string();
             inner.s.laser = "ready".to_string();
             inner.s.link_ok = true;
+            inner.snapshot_dirty = true;
         }
         self.fsm.set_simulator(true);
         if !self.laser_enabled {
@@ -362,17 +879,23 @@ impl MachineApi for DemoController {
         if self.job_active() {
             MachineApi::safe_halt(self, "disconnect");
         }
-        {
+        let snap = {
             let mut inner = self.inner.lock();
             let (x, y) = (inner.s.x, inner.s.y);
+            inner.traj.clear();
+            inner.elapsed_s = 0.0;
+            inner.jog.clear();
+            inner.laser_until = 0.0;
             inner.s = MachineState {
                 x,
                 y,
                 ..MachineState::default()
             };
-        }
+            inner.snapshot_dirty = false;
+            inner.s.clone()
+        };
         self.fsm.offline("disconnected");
-        self.snapshot.store(Arc::new(self.inner.lock().s.clone()));
+        self.snapshot.store(Arc::new(snap));
     }
 
     fn state(&self) -> MachineState {
@@ -494,7 +1017,13 @@ impl MachineApi for DemoController {
         } else {
             DEMO_RAPID / 2.0
         };
-        self.run_path(job.points.clone(), speed, &job.mode, emits)
+        let cur_xy = {
+            let inner = self.inner.lock();
+            (inner.s.x, inner.s.y)
+        };
+        let traj =
+            DemoInner::build_point_trajectory(&job.points, cur_xy, speed, job.mode == "frame");
+        self.run_trajectory(traj, &job.mode, emits)
     }
 
     fn disarm(&self, reason: &str) {
@@ -560,17 +1089,21 @@ impl MachineApi for DemoController {
             return;
         }
         let _ = self.advance();
-        let (x, y) = {
+        let (cur_xy, target_xy) = {
             let mut inner = self.inner.lock();
-            if axes.contains('Z') {
+            if axes.contains('Z') && inner.s.z != 0.0 {
                 inner.s.z = 0.0;
+                inner.snapshot_dirty = true;
             }
-            (
+            let cur = (inner.s.x, inner.s.y);
+            let target = (
                 if axes.contains('X') { 0.0 } else { inner.s.x },
                 if axes.contains('Y') { 0.0 } else { inner.s.y },
-            )
+            );
+            (cur, target)
         };
-        let _ = self.run_path(vec![(x, y)], DEMO_RAPID, "origin", false);
+        let traj = DemoInner::build_point_trajectory(&[target_xy], cur_xy, DEMO_RAPID, true);
+        let _ = self.run_trajectory(traj, "origin", false);
     }
 
     fn jog_start(&self, axis: &str, direction: i32, fast: bool) {
@@ -587,6 +1120,7 @@ impl MachineApi for DemoController {
             ),
         );
         inner.s.mode = "jog".to_string();
+        inner.snapshot_dirty = true;
     }
 
     fn jog_stop(&self, axis: Option<&str>) {
@@ -599,6 +1133,7 @@ impl MachineApi for DemoController {
         }
         if inner.jog.is_empty() && inner.s.mode == "jog" {
             inner.s.mode = "ready".to_string();
+            inner.snapshot_dirty = true;
         }
     }
 
@@ -616,8 +1151,9 @@ impl MachineApi for DemoController {
             "Y" => inner.s.y += delta,
             "Z" => inner.s.z += delta,
             "W" => inner.s.w += delta,
-            _ => {}
+            _ => return,
         }
+        inner.snapshot_dirty = true;
     }
 
     fn move_to(&self, x: f64, y: f64) {
@@ -629,7 +1165,12 @@ impl MachineApi for DemoController {
             return;
         }
         let _ = self.advance();
-        let _ = self.run_path(vec![(x, y)], DEMO_RAPID, "dry_run", false);
+        let cur_xy = {
+            let inner = self.inner.lock();
+            (inner.s.x, inner.s.y)
+        };
+        let traj = DemoInner::build_point_trajectory(&[(x, y)], cur_xy, DEMO_RAPID, true);
+        let _ = self.run_trajectory(traj, "dry_run", false);
     }
 
     fn move_by(&self, dx: f64, dy: f64, _speed: Option<f64>, _acc: Option<f64>) {
@@ -652,15 +1193,24 @@ impl MachineApi for DemoController {
             return Err(format!("output {name} refused: not armed"));
         }
         inner.s.outputs.insert(name.to_string(), on);
+        inner.snapshot_dirty = true;
         Ok(())
     }
 
     fn set_gas_type(&self, gas_type: i32) {
-        self.inner.lock().s.gas_type = gas_type;
+        let mut inner = self.inner.lock();
+        if inner.s.gas_type != gas_type {
+            inner.s.gas_type = gas_type;
+            inner.snapshot_dirty = true;
+        }
     }
 
     fn set_laser_power(&self, pct: f64) {
-        self.inner.lock().s.laser_power_pct = pct;
+        let mut inner = self.inner.lock();
+        if inner.s.laser_power_pct != pct {
+            inner.s.laser_power_pct = pct;
+            inner.snapshot_dirty = true;
+        }
     }
 
     fn laser_press(&self) {
@@ -672,11 +1222,11 @@ impl MachineApi for DemoController {
     }
 
     fn laser_off(&self) {
-        self.inner
-            .lock()
-            .s
-            .outputs
-            .insert("laser".to_string(), false);
+        let mut inner = self.inner.lock();
+        if inner.s.outputs.get("laser").copied().unwrap_or(false) {
+            inner.s.outputs.insert("laser".to_string(), false);
+            inner.snapshot_dirty = true;
+        }
     }
 
     fn laser_test(&self, duration_s: f64, power_pct: Option<f64>) {
@@ -690,21 +1240,30 @@ impl MachineApi for DemoController {
         }
         inner.s.outputs.insert("laser".to_string(), true);
         inner.laser_until = now + duration_s.max(0.0);
+        inner.snapshot_dirty = true;
     }
 
     fn start(&self, document: &Document, selected_only: bool) {
         if !self.motion_ok() {
             return;
         }
-        if self.inner.lock().s.mode == "pause" && !self.inner.lock().path.is_empty() {
-            self.resume("exact", Some(document));
-            return;
-        }
-        let pts = DemoInner::doc_points(document, selected_only);
-        if pts.is_empty() {
-            return;
+        {
+            let inner = self.inner.lock();
+            if inner.s.mode == "pause" && !inner.traj.is_empty() {
+                drop(inner);
+                self.resume("exact", Some(document));
+                return;
+            }
         }
         let _ = self.advance();
+        let cur_xy = {
+            let inner = self.inner.lock();
+            (inner.s.x, inner.s.y)
+        };
+        let traj = DemoInner::build_doc_trajectory(document, cur_xy, selected_only, true);
+        if traj.is_empty() {
+            return;
+        }
         let emits = self.laser_enabled;
         let rep = self.preflight(
             if emits {
@@ -719,32 +1278,27 @@ impl MachineApi for DemoController {
         if self.refuse_if_bad(rep) {
             return;
         }
-        let speed = document
-            .layers
-            .values()
-            .map(|l| l.speed)
-            .fold(f64::INFINITY, f64::min);
-        let speed = if speed.is_finite() {
-            speed.max(1.0)
-        } else {
-            100.0
-        };
-        let _ = self.run_path(pts, speed, "process", emits);
+        let _ = self.run_trajectory(traj, "process", emits);
     }
 
     fn dry_run(&self, document: &Document) {
         if !self.motion_ok() || self.job_active() {
             return;
         }
-        let pts = DemoInner::doc_points(document, false);
-        if pts.is_empty() {
+        let _ = self.advance();
+        let cur_xy = {
+            let inner = self.inner.lock();
+            (inner.s.x, inner.s.y)
+        };
+        let traj = DemoInner::build_doc_trajectory(document, cur_xy, false, false);
+        if traj.is_empty() {
             return;
         }
         let rep = self.preflight(PreflightAction::DryRun, Some(document), false, None);
         if self.refuse_if_bad(rep) {
             return;
         }
-        let _ = self.run_path(pts, DEMO_RAPID / 2.0, "dry_run", false);
+        let _ = self.run_trajectory(traj, "dry_run", false);
     }
 
     fn frame(&self, document: &Document) {
@@ -759,13 +1313,13 @@ impl MachineApi for DemoController {
         if self.refuse_if_bad(rep) {
             return;
         }
-        let (x0, y0, x1, y1) = bb.to_tuple();
-        let _ = self.run_path(
-            vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)],
-            DEMO_RAPID / 2.0,
-            "frame",
-            false,
-        );
+        let _ = self.advance();
+        let cur_xy = {
+            let inner = self.inner.lock();
+            (inner.s.x, inner.s.y)
+        };
+        let traj = DemoInner::build_frame_trajectory(bb.to_tuple(), cur_xy);
+        let _ = self.run_trajectory(traj, "frame", false);
     }
 
     fn pause(&self) {
@@ -774,7 +1328,9 @@ impl MachineApi for DemoController {
         if matches!(inner.s.mode.as_str(), "process" | "dry_run" | "frame") {
             inner.resume_mode = inner.s.mode.clone();
             inner.s.mode = "pause".to_string();
+            inner.s.speed = 0.0;
             inner.s.outputs.insert("laser".to_string(), false);
+            inner.snapshot_dirty = true;
             drop(inner);
             self.fsm.job_paused(true);
         }
@@ -788,6 +1344,14 @@ impl MachineApi for DemoController {
         let mut inner = self.inner.lock();
         if inner.s.mode == "pause" {
             inner.s.mode = inner.resume_mode.clone();
+            let sample = inner
+                .traj
+                .sample_at(inner.elapsed_s, (inner.s.x, inner.s.y));
+            inner.s.speed = sample.speed_mm_s;
+            inner.s.is_rapid = sample.is_rapid;
+            let laser_on = inner.emits && self.fsm.armed() && sample.is_emitting;
+            inner.s.outputs.insert("laser".to_string(), laser_on);
+            inner.snapshot_dirty = true;
             drop(inner);
             self.fsm.job_resumed();
         }
@@ -808,7 +1372,8 @@ impl MachineApi for DemoController {
             } else {
                 inner.s.mode.clone()
             };
-            inner.path.clear();
+            inner.traj.clear();
+            inner.elapsed_s = 0.0;
             inner.jog.clear();
             inner.s.mode = if inner.s.connected {
                 "ready".to_string()
@@ -816,7 +1381,12 @@ impl MachineApi for DemoController {
                 "offline".to_string()
             };
             inner.s.speed = 0.0;
+            inner.s.elapsed_s = 0.0;
+            inner.s.eta_s = 0.0;
+            inner.s.total_time_s = 0.0;
+            inner.s.is_rapid = false;
             inner.s.outputs.insert("laser".to_string(), false);
+            inner.snapshot_dirty = true;
             let dur = (self.clock)() - inner.job_t0;
             let disarm = inner.emits;
             inner.keep_armed = false;
@@ -838,22 +1408,50 @@ impl MachineApi for DemoController {
     fn step_backward(&self, length_mm: f64) {
         let _ = self.advance();
         let mut inner = self.inner.lock();
-        if !inner.path.is_empty() && inner.s.mode == "pause" {
-            inner.path_pos = (inner.path_pos - length_mm).max(0.0);
-            let (x, y) = inner.point_at(inner.path_pos);
-            inner.s.x = x;
-            inner.s.y = y;
+        if !inner.traj.is_empty() && inner.s.mode == "pause" {
+            let cur_d = inner.traj.distance_at_time(inner.elapsed_s);
+            let new_d = (cur_d - length_mm).max(0.0);
+            inner.elapsed_s = inner.traj.time_for_distance(new_d);
+            let sample = inner
+                .traj
+                .sample_at(inner.elapsed_s, (inner.s.x, inner.s.y));
+            inner.s.x = sample.x.clamp(DEMO_TABLE.0, DEMO_TABLE.2);
+            inner.s.y = sample.y.clamp(DEMO_TABLE.1, DEMO_TABLE.3);
+            inner.s.elapsed_s = inner.elapsed_s;
+            inner.s.eta_s = (inner.traj.total_time_s - inner.elapsed_s).max(0.0);
+            inner.s.progress = if inner.traj.total_time_s > 0.0 {
+                (inner.elapsed_s / inner.traj.total_time_s).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            inner.s.current_contour = sample.contour_idx;
+            inner.s.is_rapid = sample.is_rapid;
+            inner.snapshot_dirty = true;
         }
     }
 
     fn step_forward(&self, length_mm: f64) {
         let _ = self.advance();
         let mut inner = self.inner.lock();
-        if !inner.path.is_empty() && inner.s.mode == "pause" {
-            inner.path_pos = (inner.path_pos + length_mm).min(inner.path_len);
-            let (x, y) = inner.point_at(inner.path_pos);
-            inner.s.x = x;
-            inner.s.y = y;
+        if !inner.traj.is_empty() && inner.s.mode == "pause" {
+            let cur_d = inner.traj.distance_at_time(inner.elapsed_s);
+            let new_d = (cur_d + length_mm).min(inner.traj.total_len_mm);
+            inner.elapsed_s = inner.traj.time_for_distance(new_d);
+            let sample = inner
+                .traj
+                .sample_at(inner.elapsed_s, (inner.s.x, inner.s.y));
+            inner.s.x = sample.x.clamp(DEMO_TABLE.0, DEMO_TABLE.2);
+            inner.s.y = sample.y.clamp(DEMO_TABLE.1, DEMO_TABLE.3);
+            inner.s.elapsed_s = inner.elapsed_s;
+            inner.s.eta_s = (inner.traj.total_time_s - inner.elapsed_s).max(0.0);
+            inner.s.progress = if inner.traj.total_time_s > 0.0 {
+                (inner.elapsed_s / inner.traj.total_time_s).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            inner.s.current_contour = sample.contour_idx;
+            inner.s.is_rapid = sample.is_rapid;
+            inner.snapshot_dirty = true;
         }
     }
 
@@ -883,7 +1481,296 @@ impl MachineApi for DemoController {
 
     fn clear_alarms(&self) {
         let mut inner = self.inner.lock();
-        inner.s.alarms.clear();
-        inner.active_alarms.clear();
+        if !inner.s.alarms.is_empty() || !inner.active_alarms.is_empty() {
+            inner.s.alarms.clear();
+            inner.active_alarms.clear();
+            inner.snapshot_dirty = true;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rslaser_model::{Contour, Craft, Line, Part, Point, Segment};
+
+    fn rect_contour(x: f64, y: f64, w: f64, h: f64) -> Contour {
+        Contour::new(
+            vec![
+                Segment::Line(Line::new(Point::new(x, y), Point::new(x + w, y))),
+                Segment::Line(Line::new(Point::new(x + w, y), Point::new(x + w, y + h))),
+                Segment::Line(Line::new(Point::new(x + w, y + h), Point::new(x, y + h))),
+                Segment::Line(Line::new(Point::new(x, y + h), Point::new(x, y))),
+            ],
+            true,
+        )
+    }
+
+    fn make_two_layer_doc() -> Document {
+        let mut doc = Document::default();
+        let mut l0 = LayerParams::default();
+        l0.index = 0;
+        l0.speed = 50.0;
+        l0.params.insert("GP.ManuType".into(), 2.0);
+        l0.params.insert("GP.DrillDelay0".into(), 500.0);
+        doc.layers.insert(0, l0);
+
+        let mut l1 = LayerParams::default();
+        l1.index = 1;
+        l1.speed = 100.0;
+        doc.layers.insert(1, l1);
+
+        let mut c0 = Craft::default();
+        c0.layer = 0;
+        // Closed 50x25 rectangle on layer 0 (perimeter 150 mm at 50 mm/s = 3.0 s)
+        let mut p0 = Part::new("P0", vec![rect_contour(10.0, 0.0, 50.0, 25.0)], c0);
+        p0.layer = Some(0);
+        doc.parts.push(p0);
+
+        let mut c1 = Craft::default();
+        c1.layer = 1;
+        // 100x50 rectangle starting at (110, 0) (rapid 100 mm at 400 mm/s = 0.25 s, cut 300 mm at 100 mm/s = 3.0 s)
+        let mut p1 = Part::new("P1", vec![rect_contour(110.0, 0.0, 100.0, 50.0)], c1);
+        p1.layer = Some(1);
+        doc.parts.push(p1);
+        doc
+    }
+
+    #[test]
+    fn timed_process_trajectory_respects_speeds_pierce_rapid_laser_and_eta() {
+        let now = Arc::new(Mutex::new(0.0_f64));
+        let now_c = Arc::clone(&now);
+        let ctl = DemoController::new(Some(Arc::new(move || *now_c.lock())), true);
+        let seen_finished = Arc::new(Mutex::new(Vec::new()));
+        let seen_c = Arc::clone(&seen_finished);
+        let _sub = ctl.events().subscribe(Arc::new(move |env| {
+            if let MachineEvent::JobFinished {
+                mode, ok, reason, ..
+            } = &env.event
+            {
+                seen_c.lock().push((mode.clone(), *ok, reason.clone()));
+            }
+        }));
+
+        assert!(ctl.connect(None, None));
+        assert!(ctl.arm("cut", "operator"));
+
+        let doc = make_two_layer_doc();
+        // Rapid(0,0 -> 10,0): 10/400 = 0.025s
+        // Pierce layer 0: 0.500s
+        // Cut layer 0 (150mm @ 50mm/s): 3.000s
+        // Rapid(10,0 -> 110,0): 100/400 = 0.250s
+        // Cut layer 1 (300mm @ 100mm/s): 3.000s
+        // Total = 6.775s
+        ctl.start(&doc, false);
+        let s0 = ctl.snapshot();
+        assert_eq!(s0.mode, "process");
+        assert_eq!(s0.total_contours, 2);
+        assert_eq!(s0.current_contour, 0);
+        assert!(s0.is_rapid);
+        assert!(!s0.outputs["laser"], "laser must stay off during rapid");
+        assert!((s0.total_time_s - 6.775).abs() < 1e-6);
+        assert!((s0.eta_s - 6.775).abs() < 1e-6);
+
+        // During pierce dwell on contour 0
+        *now.lock() = 0.25;
+        let sp = ctl.snapshot();
+        assert!(!sp.is_rapid);
+        assert!(
+            sp.outputs["laser"],
+            "laser must fire during pierce when armed"
+        );
+        assert!((sp.x - 10.0).abs() < 1e-6 && sp.y.abs() < 1e-6);
+        assert!((sp.speed - 0.0).abs() < 1e-6);
+        assert!((sp.eta_s - 6.525).abs() < 1e-6);
+
+        // Mid-cut on contour 0 (t = 1.025 => 0.5s into cut => 25 mm along bottom edge from x=10)
+        *now.lock() = 1.025;
+        let sc0 = ctl.snapshot();
+        assert!(!sc0.is_rapid);
+        assert!(sc0.outputs["laser"]);
+        assert_eq!(sc0.current_contour, 0);
+        assert!((sc0.speed - 50.0).abs() < 1e-6);
+        assert!((sc0.x - 35.0).abs() < 1e-6 && sc0.y.abs() < 1e-6);
+        assert!((sc0.progress - 1.025 / 6.775).abs() < 1e-6);
+        assert!((sc0.eta_s - 5.75).abs() < 1e-6);
+
+        // During rapid between contour 0 and contour 1 (t = 3.65 => halfway from x=10 to x=110)
+        *now.lock() = 3.65;
+        let sr = ctl.snapshot();
+        assert!(sr.is_rapid);
+        assert!(
+            !sr.outputs["laser"],
+            "laser must turn off during inter-contour rapid"
+        );
+        assert_eq!(sr.current_contour, 1);
+        assert!((sr.speed - DEMO_RAPID).abs() < 1e-6);
+        assert!((sr.x - 60.0).abs() < 1e-6);
+
+        // Pause/step/resume mid-contour 1 (t = 4.275 => 0.5s into contour 1 => x=160)
+        *now.lock() = 4.275;
+        ctl.pause();
+        let spaused = ctl.snapshot();
+        assert_eq!(spaused.mode, "pause");
+        assert!(!spaused.outputs["laser"]);
+        assert!((spaused.x - 160.0).abs() < 1e-6);
+        ctl.step_backward(20.0);
+        let sback = ctl.snapshot();
+        assert!((sback.x - 140.0).abs() < 1e-6);
+        ctl.step_forward(10.0);
+        let sfwd = ctl.snapshot();
+        assert!((sfwd.x - 150.0).abs() < 1e-6);
+        ctl.resume("exact", None);
+        let sres = ctl.snapshot();
+        assert_eq!(sres.mode, "process");
+        assert!(sres.outputs["laser"]);
+
+        // Complete the job
+        *now.lock() = 8.0;
+        let sdone = ctl.snapshot();
+        assert_eq!(sdone.mode, "ready");
+        assert!((sdone.progress - 1.0).abs() < 1e-9);
+        assert!((sdone.eta_s - 0.0).abs() < 1e-9);
+        assert!(!sdone.outputs["laser"]);
+        assert!(
+            !sdone.armed,
+            "armed process job must auto-disarm on completion"
+        );
+        assert_eq!(
+            *seen_finished.lock(),
+            vec![("process".to_string(), true, "done".to_string())]
+        );
+    }
+
+    #[test]
+    fn dry_run_skips_pierce_and_keeps_laser_off_even_when_armed() {
+        let now = Arc::new(Mutex::new(0.0_f64));
+        let now_c = Arc::clone(&now);
+        let ctl = DemoController::new(Some(Arc::new(move || *now_c.lock())), true);
+        assert!(ctl.connect(None, None));
+        assert!(ctl.arm("test", "operator"));
+
+        let doc = make_two_layer_doc();
+        ctl.dry_run(&doc);
+        let s0 = ctl.snapshot();
+        assert_eq!(s0.mode, "dry_run");
+        // Same as process minus the 0.500s pierce dwell => 6.275s
+        assert!((s0.total_time_s - 6.275).abs() < 1e-6);
+        assert!(!s0.outputs["laser"]);
+
+        *now.lock() = 1.0;
+        let smid = ctl.snapshot();
+        assert!(!smid.outputs["laser"], "dry_run must never fire laser");
+        assert!((smid.eta_s - 5.275).abs() < 1e-6);
+    }
+
+    #[test]
+    fn frame_traverses_bbox_perimeter_with_eta_and_emits_job_finished() {
+        let now = Arc::new(Mutex::new(0.0_f64));
+        let now_c = Arc::clone(&now);
+        let ctl = DemoController::new(Some(Arc::new(move || *now_c.lock())), true);
+        let finished = Arc::new(Mutex::new(false));
+        let finished_c = Arc::clone(&finished);
+        let _sub = ctl.events().subscribe(Arc::new(move |env| {
+            if let MachineEvent::JobFinished { mode, ok, .. } = &env.event
+                && mode == "frame"
+                && *ok
+            {
+                *finished_c.lock() = true;
+            }
+        }));
+        assert!(ctl.connect(None, None));
+        assert!(ctl.arm("frame_test", "operator"));
+
+        let mut doc = Document::default();
+        doc.parts.push(Part::new(
+            "Box",
+            vec![rect_contour(0.0, 0.0, 100.0, 50.0)],
+            Craft::default(),
+        ));
+        // Head starts at (0,0), bbox perimeter = 300 mm @ 200 mm/s = 1.5 s
+        ctl.frame(&doc);
+        let s0 = ctl.snapshot();
+        assert_eq!(s0.mode, "frame");
+        assert!((s0.total_time_s - 1.5).abs() < 1e-6);
+        assert!(!s0.outputs["laser"]);
+
+        *now.lock() = 0.5;
+        let s1 = ctl.snapshot();
+        assert!((s1.x - 100.0).abs() < 1e-6 && s1.y.abs() < 1e-6);
+        assert!((s1.eta_s - 1.0).abs() < 1e-6);
+        assert!(!s1.outputs["laser"]);
+
+        *now.lock() = 1.0;
+        let s2 = ctl.snapshot();
+        assert!((s2.x - 50.0).abs() < 1e-6 && (s2.y - 50.0).abs() < 1e-6);
+
+        *now.lock() = 1.6;
+        let sdone = ctl.snapshot();
+        assert_eq!(sdone.mode, "ready");
+        assert!((sdone.progress - 1.0).abs() < 1e-9);
+        assert!((sdone.eta_s - 0.0).abs() < 1e-9);
+        assert!(*finished.lock());
+    }
+
+    #[test]
+    fn idle_snapshot_is_dirty_guarded_and_reuses_arc() {
+        let now = Arc::new(Mutex::new(0.0_f64));
+        let now_c = Arc::clone(&now);
+        let ctl = DemoController::new(Some(Arc::new(move || *now_c.lock())), true);
+        assert!(ctl.connect(None, None));
+        let a = ctl.snapshot();
+        *now.lock() = 1.0;
+        let b = ctl.snapshot();
+        *now.lock() = 2.0;
+        let c = ctl.snapshot();
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(Arc::ptr_eq(&b, &c));
+
+        // Mutating gas_type marks dirty and produces a fresh Arc.
+        ctl.set_gas_type(2);
+        let d = ctl.snapshot();
+        assert!(!Arc::ptr_eq(&c, &d));
+        assert_eq!(d.gas_type, 2);
+        let e = ctl.snapshot();
+        assert!(Arc::ptr_eq(&d, &e));
+    }
+
+    #[test]
+    fn home_at_origin_completes_and_machine_state_serde_defaults() {
+        let now = Arc::new(Mutex::new(0.0_f64));
+        let now_c = Arc::clone(&now);
+        let ctl = DemoController::new(Some(Arc::new(move || *now_c.lock())), true);
+        let homed = Arc::new(Mutex::new(false));
+        let homed_c = Arc::clone(&homed);
+        let _sub = ctl.events().subscribe(Arc::new(move |env| {
+            if matches!(env.event, MachineEvent::HomingDone { ok: true }) {
+                *homed_c.lock() = true;
+            }
+        }));
+        assert!(ctl.connect(None, None));
+        ctl.home("XY");
+        let s = ctl.snapshot();
+        assert!(s.homed);
+        assert_eq!(s.mode, "ready");
+        assert!(*homed.lock());
+
+        // Legacy MachineState JSON without telemetry fields deserializes cleanly.
+        let mut legacy = serde_json::to_value(MachineState::default()).unwrap();
+        let obj = legacy.as_object_mut().unwrap();
+        for k in [
+            "elapsed_s",
+            "eta_s",
+            "total_time_s",
+            "current_contour",
+            "total_contours",
+            "is_rapid",
+        ] {
+            obj.remove(k);
+        }
+        let decoded: MachineState = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded.eta_s, 0.0);
+        assert_eq!(decoded.total_contours, 0);
+        assert!(!decoded.is_rapid);
     }
 }

@@ -6,6 +6,7 @@ use rslaser_geom::{contour_bbox, contour_contains_contour, signed_area};
 use rslaser_model::{Contour, Document, LayerParams, Point, py312_fsum};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 /// Atmospheric pressure (bar) and standard gas temperature (K) at 20 °C.
 pub const P_ATM_BAR: f64 = 1.01325;
@@ -613,8 +614,11 @@ pub fn compute_document_cost_card(
     let mut thickness_mm = 0.0_f64;
     let mut prev_end = Point::new(0.0, 0.0);
 
+    let mut layer_meta_cache: BTreeMap<i32, LayerMeta> = BTreeMap::new();
     for &(layer_idx, c) in &contours {
-        let meta = extract_layer_meta(doc.layers.get(&layer_idx), store);
+        let meta = layer_meta_cache
+            .entry(layer_idx)
+            .or_insert_with(|| extract_layer_meta(doc.layers.get(&layer_idx), store));
         if density_g_cm3 <= 0.0
             && let Some(d) = meta.density_g_cm3
         {
@@ -845,5 +849,26 @@ mod tests {
         assert_eq!(slow.pierce_count, 2);
         assert!(slow.cut_time_s > fast.cut_time_s);
         assert!(fast.net_mass_kg > slow.net_mass_kg);
+    }
+
+    #[test]
+    fn cost_card_memoizes_layer_metadata_with_store() {
+        let mut store = TechnologyStore::open_in_memory().unwrap();
+        store.seed_examples().unwrap();
+        let mut lp = LayerParams::new(0);
+        store.apply_to_layer_by_id("1", &mut lp).unwrap();
+        let mut layers = IndexMap::new();
+        layers.insert(0, lp);
+        let contours = vec![
+            rect(0.0, 0.0, 100.0, 50.0),
+            rect(150.0, 0.0, 40.0, 40.0),
+            rect(250.0, 0.0, 40.0, 40.0),
+        ];
+        let mut part = Part::new("multi", contours, Craft::default());
+        part.layer = Some(0);
+        let doc = Document::new(vec![part], layers);
+        let card = compute_document_cost_card(&doc, Some(&store), &CostRates::default());
+        assert_eq!(card.pierce_count, 3);
+        assert!(card.total_time_s > 0.0);
     }
 }

@@ -9,7 +9,9 @@ pub mod app;
 pub mod commands_catalog;
 pub mod design_ui;
 pub mod dialogs_wizards;
+pub mod file_dialog;
 pub mod icons;
+pub mod native_menu;
 pub mod nest_orders_report_ui;
 pub mod plugin_host_ui;
 pub mod process_ui;
@@ -19,7 +21,7 @@ pub mod shell;
 pub mod widgets;
 pub mod workspaces;
 
-pub use app::{AppConfig, RslaserApp};
+pub use app::{AppConfig, RslaserApp, default_app_data_dir, load_app_window_icon};
 pub use commands_catalog::{
     CatalogCommand, CatalogIntegrityReport, CommandPlacement, EXPECTED_COMMAND_COUNT,
     EXPECTED_RIBBON_TABS, FileMenuItem, RibbonButtonSpec, RibbonTabSpec, all_commands, file_menu,
@@ -30,6 +32,8 @@ pub use dialogs_wizards::{
     ActiveModal, BitmapDialog, DialogState, HelpBrowser, ImportReviewDialog, PluginManagerDialog,
     SettingsDialog, WizardDialog, WizardKind,
 };
+pub use file_dialog::{FileBrowserModal, FileDialogController, FileDialogMode, FileFilter};
+pub use native_menu::{NativeMenuController, NativeMenuEvent, NativeMenuSyncState};
 pub use plugin_host_ui::{
     AppPendantBridge, AppPendantSink, PluginHostUiState, PluginUiAction,
     build_pendant_machine_status, create_ephemeral_plugins_dir, create_ephemeral_secret_store,

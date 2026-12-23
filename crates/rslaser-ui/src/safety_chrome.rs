@@ -589,11 +589,15 @@ impl RunBar {
 
                     // Progress bar & ETA (always visible)
                     let bar_w = if width < 520.0 { 100.0 } else { 150.0 };
-                    ui.add(
+                    let pct_text = format!("{:.0}%", (self.progress * 100.0).clamp(0.0, 100.0));
+                    let pb_resp = ui.add(
                         egui::ProgressBar::new(self.progress)
                             .desired_width(bar_w)
-                            .show_percentage(),
+                            .text(pct_text.clone()),
                     );
+                    pb_resp.widget_info(move || {
+                        WidgetInfo::labeled(Role::ProgressIndicator, true, pct_text.clone())
+                    });
                     if !eta_text.is_empty() {
                         ui.label(RichText::new(eta_text).monospace().small());
                     }

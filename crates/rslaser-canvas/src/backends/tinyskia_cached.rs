@@ -137,10 +137,18 @@ impl TinySkiaCachedBackend {
 
     pub fn last_color_image(&self) -> Option<ColorImage> {
         let pm = self.last_frame.as_ref()?;
-        Some(ColorImage::from_rgba_unmultiplied(
+        Some(ColorImage::from_rgba_premultiplied(
             [pm.width() as usize, pm.height() as usize],
             pm.data(),
         ))
+    }
+
+    pub fn has_static_cache(&self) -> bool {
+        self.static_pixmap.is_some() && self.last_frame.is_some()
+    }
+
+    pub fn record_cache_hit(&mut self) {
+        self.stats.cached_composites += 1;
     }
 
     /// Render bypassing the static & `_under` caches (reference ground truth for equality tests).
@@ -157,7 +165,7 @@ impl TinySkiaCachedBackend {
         let mut drawn = 0_usize;
         let mut dots = 0_usize;
         self.draw_static(&mut pm, cam, scene, theme, &mut drawn, &mut dots);
-        self.draw_live_all(&mut pm, cam, scene, theme, &mut drawn);
+        self.draw_live_all(&mut pm, cam, scene, theme, &mut drawn, true);
         let out = pixmap_to_target(&pm);
         self.last_frame = Some(pm);
         self.stats.full_renders += 1;
@@ -174,6 +182,32 @@ impl TinySkiaCachedBackend {
         scene: &CanvasScene,
         theme: &ResolvedTheme,
     ) -> Result<RenderTargetRgba, String> {
+        self.render_cached_inner(cam, scene, theme, true, true)?
+            .ok_or_else(|| "tiny-skia render_cached returned no target".to_string())
+    }
+
+    /// Fast widget render path: updates `self.last_frame` in place without allocating an unused
+    /// `RenderTargetRgba` copy, and lets the caller skip baking snap markers into the pixmap when
+    /// `egui` paints them crisp on the foreground overlay.
+    pub(crate) fn render_cached_widget(
+        &mut self,
+        cam: &Camera2D,
+        scene: &CanvasScene,
+        theme: &ResolvedTheme,
+        draw_snap: bool,
+    ) -> Result<(), String> {
+        self.render_cached_inner(cam, scene, theme, false, draw_snap)?;
+        Ok(())
+    }
+
+    fn render_cached_inner(
+        &mut self,
+        cam: &Camera2D,
+        scene: &CanvasScene,
+        theme: &ResolvedTheme,
+        copy_target: bool,
+        draw_snap: bool,
+    ) -> Result<Option<RenderTargetRgba>, String> {
         let t0 = Instant::now();
         let (_origin, [w, h]) = cam.cache_device_rect();
         let key = StaticKey::from(cam, scene, theme, [w, h]);
@@ -291,9 +325,9 @@ impl TinySkiaCachedBackend {
                 draw_trail_chunks(&mut frame, &mapper, tr, start..tr.chunks.len(), &mut drawn);
             }
         }
-        draw_live_non_trails(&mut frame, &mapper, scene, theme, &mut drawn);
+        draw_live_non_trails(&mut frame, &mapper, scene, theme, &mut drawn, draw_snap);
 
-        let out = pixmap_to_target(&frame);
+        let out = copy_target.then(|| pixmap_to_target(&frame));
         self.last_frame = Some(frame);
         if need_static {
             self.stats.full_renders += 1;
@@ -775,6 +809,7 @@ impl TinySkiaCachedBackend {
         scene: &CanvasScene,
         theme: &ResolvedTheme,
         drawn: &mut usize,
+        draw_snap: bool,
     ) {
         let mapper = DeviceMapper::new(cam);
         draw_trail_chunks(
@@ -787,7 +822,7 @@ impl TinySkiaCachedBackend {
         for tr in &scene.live.sim_trails {
             draw_trail_chunks(pm, &mapper, tr, 0..tr.chunks.len(), drawn);
         }
-        draw_live_non_trails(pm, &mapper, scene, theme, drawn);
+        draw_live_non_trails(pm, &mapper, scene, theme, drawn, draw_snap);
     }
 }
 
@@ -917,6 +952,7 @@ fn draw_live_non_trails(
     scene: &CanvasScene,
     theme: &ResolvedTheme,
     drawn: &mut usize,
+    draw_snap: bool,
 ) {
     let pal = &theme.palette;
     let dpr = mapper.dpr as f32;
@@ -1025,7 +1061,7 @@ fn draw_live_non_trails(
         }
     }
 
-    if !scene.live.snap_markers.is_empty() {
+    if draw_snap && !scene.live.snap_markers.is_empty() {
         let mut pb = PathBuilder::new();
         let mut fill_pb = PathBuilder::new();
         let r = 5.5 * dpr;

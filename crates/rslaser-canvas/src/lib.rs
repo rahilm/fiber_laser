@@ -41,5 +41,6 @@ pub use tools::{
     Measurement, ToolButton, ToolKey, ToolMods, ToolOutput,
 };
 pub use widget::{
-    CadCanvasState, CadCanvasWidget, CanvasMode, PartCycleStep, PlanState, SelectionBandState,
+    CadCanvasState, CadCanvasWidget, CanvasEdit, CanvasMode, PartCycleStep, PlanState,
+    SelectionBandState, TransformHandle,
 };

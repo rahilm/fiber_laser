@@ -9,7 +9,7 @@ use egui::{
     StrokeKind, TextureId, WidgetInfo, pos2, vec2,
 };
 use egui_extras::{Column, TableBuilder};
-use egui_plot::{Bar, BarChart, Line, Plot, PlotPoints};
+use egui_plot::{Bar, BarChart, Line, Plot, PlotPoints, Points};
 use indexmap::IndexMap;
 use rslaser_cam_nc::cam::leads::{lead_in as cam_lead_in, lead_out as cam_lead_out};
 use rslaser_formats_cad::params::{N_LAYERS as REGISTRY_N_LAYERS, ParamDef, ParamRegistry};
@@ -19,6 +19,7 @@ use rslaser_nest::shapes::{
     contour_ring, ensure_ccw_ring, ensure_cw_ring, extract_part_geometry, signed_ring_area,
     triangulate_ring_with_holes,
 };
+use rslaser_services::config::UnitsConfig;
 use rslaser_services::inheritance::ValueOrigin;
 use rslaser_services::technology::{GAS_NAMES, pierce_stages};
 use rslaser_services::units::{QuantityKind, Units};
@@ -663,16 +664,20 @@ impl CurvePlot {
             &self.title
         };
         ui.label(RichText::new(title).strong());
-        let pts: Vec<[f64; 2]> = if self.points.is_empty() {
-            (0..20)
-                .map(|i| {
-                    let h = i as f64 * 0.5;
-                    [h, 1200.0 / (1.0 + h * 0.42)]
-                })
-                .collect()
-        } else {
-            self.points.clone()
-        };
+        if self.points.is_empty() {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.set_min_height(96.0);
+                ui.centered_and_justified(|ui| {
+                    ui.label(
+                        RichText::new("Uncalibrated — run calibration or add curve nodes")
+                            .small()
+                            .weak(),
+                    );
+                });
+            });
+            return;
+        }
+        let pts = self.points.clone();
         Plot::new(("curve_plot", title))
             .height(180.0)
             .show_axes([true, true])
@@ -2444,6 +2449,201 @@ pub fn parse_param_str_to_json(entry: &TechParamEntry, raw: &str) -> Result<Valu
     }
 }
 
+/// Parent switch parameter (`DEPENDS` map matching Python `techform.py`).
+fn parent_switch_for(key: &str) -> Option<&'static str> {
+    match key {
+        "GP.SlowStartLength" | "GP.SlowStartSpeed" => Some("GP.SlowStart"),
+        k if k.starts_with("GP.SmoothPierce") => Some("GP.EnableSmoothPierce"),
+        k if k.starts_with("GP.CleanResidue_") && k != "GP.CleanResidue_Enable" => {
+            Some("GP.CleanResidue_Enable")
+        }
+        "GP.PWMCurveNodes" | "GP.PowerCurveSmoothType" => Some("GP.PowerAdjustWithSpeed"),
+        "GP.FreqCurveNodes" | "GP.FreqCurveSmoothType" => Some("GP.FreqAdjustWithSpeed"),
+        "GP.BoltDrill_Power_1" | "GP.BoltDrill_Freq_1" => Some("GP.BoltDrill_Enable_1"),
+        "GP.BoltDrill_Power_2" | "GP.BoltDrill_Freq_2" => Some("GP.BoltDrill_Enable_2"),
+        "GP.BoltDrill_Power_3" | "GP.BoltDrill_Freq_3" => Some("GP.BoltDrill_Enable_3"),
+        "GP.BoltDrill_Power_4" | "GP.BoltDrill_Freq_4" => Some("GP.BoltDrill_Enable_4"),
+        "GP.BoltDrill_Power_5" | "GP.BoltDrill_Freq_5" => Some("GP.BoltDrill_Enable_5"),
+        "GP.FocusGradualEndPos0" | "GP.FocusGradualTime0" => Some("GP.EnableFocusGradual0"),
+        "GP.FocusGradualEndPos1" | "GP.FocusGradualTime1" => Some("GP.EnableFocusGradual1"),
+        "GP.FocusGradualEndPos2" | "GP.FocusGradualTime2" => Some("GP.EnableFocusGradual2"),
+        "GP.FocusGradualEndPos3" | "GP.FocusGradualTime3" => Some("GP.EnableFocusGradual3"),
+        "GP.FocusGradualEndPos4" | "GP.FocusGradualTime4" => Some("GP.EnableFocusGradual4"),
+        "GP.GradualTime0" => Some("GP.EnableGradualDrill0"),
+        "GP.GradualTime1" => Some("GP.EnableGradualDrill1"),
+        "GP.GradualTime2" => Some("GP.EnableGradualDrill2"),
+        "GP.GradualTime3" => Some("GP.EnableGradualDrill3"),
+        "GP.GradualTime4" => Some("GP.EnableGradualDrill4"),
+        _ => None,
+    }
+}
+
+fn tech_unit_conversion(canonical_unit: &str, units: &UnitsConfig) -> (f64, String) {
+    let norm = canonical_unit.replace(' ', "");
+    match norm.as_str() {
+        "mm/s" => {
+            if units.speed.eq_ignore_ascii_case("mm/min") {
+                (60.0, "mm/min".to_string())
+            } else if units.speed.eq_ignore_ascii_case("in/min") {
+                (60.0 / 25.4, "in/min".to_string())
+            } else {
+                (1.0, "mm/s".to_string())
+            }
+        }
+        "mm" => {
+            if units.length.eq_ignore_ascii_case("in") {
+                (1.0 / 25.4, "in".to_string())
+            } else {
+                (1.0, "mm".to_string())
+            }
+        }
+        "bar" => {
+            if units.pressure.eq_ignore_ascii_case("MPa") {
+                (0.1, "MPa".to_string())
+            } else if units.pressure.eq_ignore_ascii_case("psi") {
+                (14.503_773_773_020_923, "psi".to_string())
+            } else {
+                (1.0, "bar".to_string())
+            }
+        }
+        _ => (1.0, canonical_unit.to_string()),
+    }
+}
+
+fn parse_curve_nodes(raw: &str) -> Vec<[f64; 2]> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return vec![[0.0, 20.0], [50.0, 60.0], [100.0, 100.0]];
+    }
+    if s.starts_with('[')
+        && let Ok(pts) = serde_json::from_str::<Vec<[f64; 2]>>(s)
+        && !pts.is_empty()
+    {
+        return pts;
+    }
+    let mut out = Vec::new();
+    for pair in s.split(';') {
+        let mut it = pair.split(',');
+        if let (Some(xs), Some(ys)) = (it.next(), it.next())
+            && let (Ok(x), Ok(y)) = (xs.trim().parse::<f64>(), ys.trim().parse::<f64>())
+            && x.is_finite()
+            && y.is_finite()
+        {
+            out.push([x.clamp(0.0, 100.0), y.clamp(0.0, 100.0)]);
+        }
+    }
+    if out.is_empty() {
+        vec![[0.0, 20.0], [50.0, 60.0], [100.0, 100.0]]
+    } else {
+        out.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        out
+    }
+}
+
+fn format_curve_nodes(nodes: &[[f64; 2]]) -> String {
+    nodes
+        .iter()
+        .map(|p| {
+            format!(
+                "{:.1},{:.1}",
+                p[0].clamp(0.0, 100.0),
+                p[1].clamp(0.0, 100.0)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+fn render_speed_curve_editor(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    title: &str,
+    y_label: &str,
+    raw_value: &mut String,
+    read_only: bool,
+) -> Option<String> {
+    let mut nodes = parse_curve_nodes(raw_value);
+    let mut changed = false;
+    ui.push_id(id_salt, |ui| {
+        ui.label(RichText::new(title).small().strong());
+        let plot_resp = Plot::new(("speed_curve_plot", id_salt))
+            .height(140.0)
+            .include_x(0.0)
+            .include_x(100.0)
+            .include_y(0.0)
+            .include_y(100.0)
+            .allow_scroll(false)
+            .show_axes([true, true])
+            .show_grid([true, true])
+            .show(ui, |plot_ui| {
+                let line_pts = PlotPoints::new(nodes.clone());
+                plot_ui
+                    .line(Line::new(y_label, line_pts).color(Color32::from_rgb(0x56, 0xB4, 0xE9)));
+                let dot_pts = PlotPoints::new(nodes.clone());
+                plot_ui.points(
+                    Points::new("Nodes", dot_pts)
+                        .radius(4.5)
+                        .color(Color32::from_rgb(0xE6, 0x9F, 0x00)),
+                );
+                if !read_only && plot_ui.response().clicked() {
+                    plot_ui.pointer_coordinate()
+                } else {
+                    None
+                }
+            });
+        if let Some(coord) = plot_resp.inner {
+            let nx = coord.x.clamp(0.0, 100.0);
+            let ny = coord.y.clamp(0.0, 100.0);
+            if let Some(near) = nodes.iter_mut().find(|p| (p[0] - nx).abs() < 4.0) {
+                near[1] = ny;
+            } else if nodes.len() < 16 {
+                nodes.push([nx, ny]);
+                nodes.sort_by(|a, b| a[0].total_cmp(&b[0]));
+            }
+            changed = true;
+        }
+        ui.horizontal_wrapped(|ui| {
+            for idx in 0..nodes.len() {
+                ui.label(RichText::new(format!("#{}:", idx + 1)).small().weak());
+                changed |= ui
+                    .add_enabled(
+                        !read_only,
+                        egui::DragValue::new(&mut nodes[idx][0])
+                            .range(0.0..=100.0)
+                            .speed(1.0)
+                            .suffix("%"),
+                    )
+                    .changed();
+                changed |= ui
+                    .add_enabled(
+                        !read_only,
+                        egui::DragValue::new(&mut nodes[idx][1])
+                            .range(0.0..=100.0)
+                            .speed(1.0)
+                            .suffix("%"),
+                    )
+                    .changed();
+            }
+            if !read_only && nodes.len() > 2 && ui.small_button("Remove last").clicked() {
+                nodes.pop();
+                changed = true;
+            }
+            if !read_only && ui.small_button("Reset").clicked() {
+                nodes = vec![[0.0, 20.0], [50.0, 60.0], [100.0, 100.0]];
+                changed = true;
+            }
+        });
+    });
+    if changed {
+        nodes.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        let s = format_curve_nodes(&nodes);
+        *raw_value = s.clone();
+        Some(s)
+    } else {
+        None
+    }
+}
+
 /// Searchable 164-parameter `GP.*` technology recipe editor form loaded strictly from
 /// `ParamRegistry::embedded().layer_params()`.
 #[derive(Debug, Clone, Default)]
@@ -2451,6 +2651,10 @@ pub struct TechForm {
     pub params: Vec<TechParamEntry>,
     pub filter: String,
     pub show_all: bool,
+    pub units: UnitsConfig,
+    input_ids: Vec<egui::Id>,
+    next_input_ids: Vec<egui::Id>,
+    display_drafts: IndexMap<String, String>,
 }
 
 impl TechForm {
@@ -2491,7 +2695,31 @@ impl TechForm {
             params,
             filter: String::new(),
             show_all: false,
+            units: UnitsConfig::default(),
+            input_ids: Vec::new(),
+            next_input_ids: Vec::new(),
+            display_drafts: IndexMap::new(),
         }
+    }
+
+    pub fn set_units(&mut self, units: UnitsConfig) {
+        if self.units != units {
+            self.units = units;
+            self.display_drafts.clear();
+        }
+    }
+
+    pub fn has_focused_input(&self, ctx: &egui::Context) -> bool {
+        ctx.memory(|m| m.focused().is_some_and(|id| self.input_ids.contains(&id)))
+    }
+
+    fn bool_param_is_on(&self, key: &str) -> bool {
+        self.entry(key).is_some_and(|e| {
+            matches!(
+                e.value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
     }
 
     pub fn entry(&self, key: &str) -> Option<&TechParamEntry> {
@@ -2568,6 +2796,7 @@ impl TechForm {
     /// `ValueSourceTag` override chips with one-click `"Reset"`.
     pub fn show_interactive(&mut self, ui: &mut egui::Ui, read_only: bool) -> Vec<TechFormEvent> {
         let mut events = Vec::new();
+        self.next_input_ids.clear();
         let override_count = self
             .params
             .iter()
@@ -2580,6 +2809,7 @@ impl TechForm {
                     .hint_text("Search 164 GP.* parameters…")
                     .desired_width((ui.available_width() - 180.0).max(100.0)),
             );
+            self.next_input_ids.push(search.id);
             search.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Search parameters"));
             ui.checkbox(&mut self.show_all, "Show all");
             ui.label(
@@ -2599,6 +2829,34 @@ impl TechForm {
 
         let q = self.filter.trim().to_ascii_lowercase();
         let active_stages = self.active_pierce_stages();
+        let power_curve_on = self.bool_param_is_on("GP.PowerAdjustWithSpeed");
+        let freq_curve_on = self.bool_param_is_on("GP.FreqAdjustWithSpeed");
+        let parent_states: IndexMap<&'static str, bool> = [
+            "GP.SlowStart",
+            "GP.EnableSmoothPierce",
+            "GP.CleanResidue_Enable",
+            "GP.PowerAdjustWithSpeed",
+            "GP.FreqAdjustWithSpeed",
+            "GP.BoltDrill_Enable_1",
+            "GP.BoltDrill_Enable_2",
+            "GP.BoltDrill_Enable_3",
+            "GP.BoltDrill_Enable_4",
+            "GP.BoltDrill_Enable_5",
+            "GP.EnableFocusGradual0",
+            "GP.EnableFocusGradual1",
+            "GP.EnableFocusGradual2",
+            "GP.EnableFocusGradual3",
+            "GP.EnableFocusGradual4",
+            "GP.EnableGradualDrill0",
+            "GP.EnableGradualDrill1",
+            "GP.EnableGradualDrill2",
+            "GP.EnableGradualDrill3",
+            "GP.EnableGradualDrill4",
+        ]
+        .into_iter()
+        .map(|k| (k, self.bool_param_is_on(k)))
+        .collect();
+        let units_snapshot = self.units.clone();
         let all_groups = [
             TECH_GROUPS[0],
             TECH_GROUPS[1],
@@ -2637,7 +2895,13 @@ impl TechForm {
                             }
                             if let Some(st) = p.stage
                                 && !self.show_all
-                                && st >= active_stages.max(1)
+                                && st >= active_stages
+                            {
+                                return None;
+                            }
+                            if let Some(parent_key) = parent_switch_for(&p.key)
+                                && !self.show_all
+                                && !parent_states.get(parent_key).copied().unwrap_or(false)
                             {
                                 return None;
                             }
@@ -2661,7 +2925,8 @@ impl TechForm {
                                 | "Pierce Stage 1"
                                 | "Gas & Nozzle"
                                 | "Height Follower"
-                        );
+                        )
+                        || (group == "Corner / Speed Curve" && (power_curve_on || freq_curve_on));
                     egui::CollapsingHeader::new(format!("{group} ({})", idxs.len()))
                         .id_salt(("tech_sec", group))
                         .default_open(open)
@@ -2672,15 +2937,49 @@ impl TechForm {
                                 .show(ui, |ui| {
                                     for i in idxs {
                                         let entry = &mut self.params[i];
+                                        let parent_req = parent_switch_for(&entry.key);
+                                        let dep_enabled = parent_req.is_none_or(|pk| {
+                                            parent_states.get(pk).copied().unwrap_or(false)
+                                        });
+                                        let row_editable = !read_only && dep_enabled;
+                                        let (unit_factor, display_unit) =
+                                            tech_unit_conversion(&entry.unit, &units_snapshot);
+                                        let scaled = (unit_factor - 1.0).abs() > 1e-9
+                                            && matches!(entry.type_name.as_str(), "double" | "int");
                                         let hover_txt = match (entry.min, entry.max) {
-                                            (Some(lo), Some(hi)) if hi > lo => format!(
-                                                "{}\nRange: {lo} .. {hi} {}",
-                                                entry.key, entry.unit
-                                            ),
-                                            _ => entry.key.clone(),
+                                            (Some(lo), Some(hi)) if hi > lo => {
+                                                let base = format!(
+                                                    "{}\nRange: {} .. {} {}",
+                                                    entry.key,
+                                                    format_trimmed(lo * unit_factor, '.'),
+                                                    format_trimmed(hi * unit_factor, '.'),
+                                                    display_unit
+                                                );
+                                                if let Some(pk) =
+                                                    parent_req.filter(|_| !dep_enabled)
+                                                {
+                                                    format!("{base}\nRequires {pk}")
+                                                } else {
+                                                    base
+                                                }
+                                            }
+                                            _ => {
+                                                if let Some(pk) =
+                                                    parent_req.filter(|_| !dep_enabled)
+                                                {
+                                                    format!("{}\nRequires {pk}", entry.key)
+                                                } else {
+                                                    entry.key.clone()
+                                                }
+                                            }
                                         };
                                         ui.horizontal(|ui| {
-                                            ui.label(&entry.label).on_hover_text(&hover_txt);
+                                            let lbl_rt = if dep_enabled {
+                                                RichText::new(&entry.label)
+                                            } else {
+                                                RichText::new(&entry.label).weak()
+                                            };
+                                            ui.label(lbl_rt).on_hover_text(&hover_txt);
                                             if entry.origin != ValueSourceTag::Recipe
                                                 || entry.overridden_from.is_some()
                                             {
@@ -2697,11 +2996,11 @@ impl TechForm {
                                                 .unwrap_or_else(|| cur_key.clone());
                                             let combo_id =
                                                 egui::Id::unique(("tech_cb", &entry.key));
-                                            let selected_disp = format!("{cur_label}");
+                                            let selected_disp = cur_label.to_string();
                                             let combo = egui::ComboBox::from_id_salt(combo_id)
                                                 .selected_text(&selected_disp)
                                                 .width(136.0);
-                                            let inner = ui.add_enabled_ui(!read_only, |ui| {
+                                            let inner = ui.add_enabled_ui(row_editable, |ui| {
                                                 combo.show_ui(ui, |ui| {
                                                     let mut chosen = None;
                                                     for (opt_k, opt_v) in &entry.options {
@@ -2719,7 +3018,7 @@ impl TechForm {
                                             inner.inner.response.widget_info(move || {
                                                 WidgetInfo::labeled(
                                                     Role::ComboBox,
-                                                    !read_only,
+                                                    row_editable,
                                                     a11y_label.clone(),
                                                 )
                                             });
@@ -2742,14 +3041,14 @@ impl TechForm {
                                                 "1" | "true" | "yes" | "on"
                                             );
                                             let cb = ui.add_enabled(
-                                                !read_only,
+                                                row_editable,
                                                 egui::Checkbox::without_text(&mut flag),
                                             );
                                             let lbl = entry.label.clone();
                                             cb.widget_info(move || {
                                                 WidgetInfo::labeled(
                                                     Role::CheckBox,
-                                                    !read_only,
+                                                    row_editable,
                                                     lbl.clone(),
                                                 )
                                             });
@@ -2761,17 +3060,78 @@ impl TechForm {
                                                     value: Value::Bool(flag),
                                                 });
                                             }
-                                        } else {
+                                        } else if scaled {
+                                            let canonical_val = entry
+                                                .value
+                                                .trim()
+                                                .replace(',', ".")
+                                                .parse::<f64>()
+                                                .unwrap_or(0.0);
+                                            let disp_buf = self
+                                                .display_drafts
+                                                .entry(entry.key.clone())
+                                                .or_insert_with(|| {
+                                                    format_trimmed(canonical_val * unit_factor, '.')
+                                                });
                                             let edit = ui.add_enabled(
-                                                !read_only,
-                                                egui::TextEdit::singleline(&mut entry.value)
+                                                row_editable,
+                                                egui::TextEdit::singleline(disp_buf)
                                                     .desired_width(88.0),
                                             );
+                                            self.next_input_ids.push(edit.id);
                                             let param_label = entry.label.clone();
                                             edit.widget_info(move || {
                                                 WidgetInfo::labeled(
                                                     Role::TextInput,
-                                                    !read_only,
+                                                    row_editable,
+                                                    param_label.clone(),
+                                                )
+                                            });
+                                            let committed = edit.lost_focus()
+                                                || (edit.has_focus()
+                                                    && ui.input(|inp| {
+                                                        inp.key_pressed(egui::Key::Enter)
+                                                    }));
+                                            if committed {
+                                                if let Ok(dv) =
+                                                    disp_buf.trim().replace(',', ".").parse::<f64>()
+                                                    && dv.is_finite()
+                                                {
+                                                    let canon = dv / unit_factor;
+                                                    let canon_str = if entry.type_name == "int" {
+                                                        (canon.round_ties_even() as i64).to_string()
+                                                    } else {
+                                                        format_trimmed(canon, '.')
+                                                    };
+                                                    entry.value = canon_str.clone();
+                                                    if let Ok(jv) =
+                                                        parse_param_str_to_json(entry, &canon_str)
+                                                    {
+                                                        events.push(TechFormEvent::ValueChanged {
+                                                            key: entry.key.clone(),
+                                                            value: jv,
+                                                        });
+                                                    }
+                                                }
+                                                self.display_drafts.shift_remove(&entry.key);
+                                            } else if !edit.has_focus() {
+                                                *disp_buf = format_trimmed(
+                                                    canonical_val * unit_factor,
+                                                    '.',
+                                                );
+                                            }
+                                        } else {
+                                            let edit = ui.add_enabled(
+                                                row_editable,
+                                                egui::TextEdit::singleline(&mut entry.value)
+                                                    .desired_width(88.0),
+                                            );
+                                            self.next_input_ids.push(edit.id);
+                                            let param_label = entry.label.clone();
+                                            edit.widget_info(move || {
+                                                WidgetInfo::labeled(
+                                                    Role::TextInput,
+                                                    row_editable,
                                                     param_label.clone(),
                                                 )
                                             });
@@ -2790,7 +3150,7 @@ impl TechForm {
                                             }
                                         }
 
-                                        ui.label(RichText::new(&entry.unit).small().weak());
+                                        ui.label(RichText::new(display_unit).small().weak());
 
                                         if !read_only
                                             && (entry.origin != ValueSourceTag::Recipe
@@ -2819,10 +3179,52 @@ impl TechForm {
                                         ui.end_row();
                                     }
                                 });
+
+                            // Interactive Speed-vs-Power / Speed-vs-Frequency curve editors
+                            if group == "Corner / Speed Curve" {
+                                if power_curve_on
+                                    && let Some(entry) =
+                                        self.params.iter_mut().find(|p| p.key == "GP.PWMCurveNodes")
+                                    && let Some(serialized) = render_speed_curve_editor(
+                                        ui,
+                                        "pwm_speed_curve",
+                                        "PWM Power vs Speed Curve (%)",
+                                        "Power %",
+                                        &mut entry.value,
+                                        read_only,
+                                    )
+                                {
+                                    events.push(TechFormEvent::ValueChanged {
+                                        key: "GP.PWMCurveNodes".to_string(),
+                                        value: Value::String(serialized),
+                                    });
+                                }
+                                if freq_curve_on
+                                    && let Some(entry) = self
+                                        .params
+                                        .iter_mut()
+                                        .find(|p| p.key == "GP.FreqCurveNodes")
+                                    && let Some(serialized) = render_speed_curve_editor(
+                                        ui,
+                                        "freq_speed_curve",
+                                        "PWM Frequency vs Speed Curve (%)",
+                                        "Frequency %",
+                                        &mut entry.value,
+                                        read_only,
+                                    )
+                                {
+                                    events.push(TechFormEvent::ValueChanged {
+                                        key: "GP.FreqCurveNodes".to_string(),
+                                        value: Value::String(serialized),
+                                    });
+                                }
+                            }
                         });
                 }
             });
 
+        std::mem::swap(&mut self.input_ids, &mut self.next_input_ids);
+        self.next_input_ids.clear();
         events
     }
 }

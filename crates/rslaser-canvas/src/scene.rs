@@ -335,6 +335,153 @@ impl CanvasSegment {
         }
     }
 
+    /// Project point `p` onto the closest point on this line or circular arc.
+    pub fn project_point(&self, p: [f64; 2]) -> [f64; 2] {
+        match *self {
+            Self::Line { p0, p1 } => {
+                let dx = p1[0] - p0[0];
+                let dy = p1[1] - p0[1];
+                let l2 = dx * dx + dy * dy;
+                let t = if l2 <= 1e-24 {
+                    0.0
+                } else {
+                    (((p[0] - p0[0]) * dx + (p[1] - p0[1]) * dy) / l2).clamp(0.0, 1.0)
+                };
+                [p0[0] + t * dx, p0[1] + t * dy]
+            }
+            Self::Arc {
+                p0,
+                p1,
+                center,
+                ccw,
+            } => {
+                let Some((r, a0, sweep)) = self.arc_sweep() else {
+                    return p0;
+                };
+                let vx = p[0] - center[0];
+                let vy = p[1] - center[1];
+                let dp = vx.hypot(vy);
+                if dp <= 1e-12 {
+                    return p0;
+                }
+                let ap = vy.atan2(vx);
+                let inside = if ccw {
+                    let mut d = ap - a0;
+                    while d < 0.0 {
+                        d += TAU;
+                    }
+                    d <= sweep + 1e-9
+                } else {
+                    let mut d = a0 - ap;
+                    while d < 0.0 {
+                        d += TAU;
+                    }
+                    d <= (-sweep) + 1e-9
+                };
+                if inside {
+                    [center[0] + r * (vx / dp), center[1] + r * (vy / dp)]
+                } else if dist2d(p, p0) <= dist2d(p, p1) {
+                    p0
+                } else {
+                    p1
+                }
+            }
+        }
+    }
+
+    /// Return a translated copy of this segment.
+    #[inline]
+    pub fn translated(self, dx: f64, dy: f64) -> Self {
+        match self {
+            Self::Line { p0, p1 } => Self::Line {
+                p0: [p0[0] + dx, p0[1] + dy],
+                p1: [p1[0] + dx, p1[1] + dy],
+            },
+            Self::Arc {
+                p0,
+                p1,
+                center,
+                ccw,
+            } => Self::Arc {
+                p0: [p0[0] + dx, p0[1] + dy],
+                p1: [p1[0] + dx, p1[1] + dy],
+                center: [center[0] + dx, center[1] + dy],
+                ccw,
+            },
+        }
+    }
+
+    /// Return a rotated copy of this segment (CCW around `center` by `angle_rad`).
+    #[inline]
+    pub fn rotated(self, center: [f64; 2], angle_rad: f64) -> Self {
+        let (s, c) = angle_rad.sin_cos();
+        let rot = |p: [f64; 2]| -> [f64; 2] {
+            let dx = p[0] - center[0];
+            let dy = p[1] - center[1];
+            [center[0] + dx * c - dy * s, center[1] + dx * s + dy * c]
+        };
+        match self {
+            Self::Line { p0, p1 } => Self::Line {
+                p0: rot(p0),
+                p1: rot(p1),
+            },
+            Self::Arc {
+                p0,
+                p1,
+                center: ac,
+                ccw,
+            } => Self::Arc {
+                p0: rot(p0),
+                p1: rot(p1),
+                center: rot(ac),
+                ccw,
+            },
+        }
+    }
+
+    /// Translate in place.
+    #[inline]
+    pub fn translate(&mut self, dx: f64, dy: f64) {
+        *self = self.translated(dx, dy);
+    }
+
+    /// Rotate CCW in place around `center` by `angle_rad`.
+    #[inline]
+    pub fn rotate_about(&mut self, center: [f64; 2], angle_rad: f64) {
+        *self = self.rotated(center, angle_rad);
+    }
+
+    /// Scale in place around `anchor` by `(sx, sy)`. For circular arcs under uniform scaling
+    /// or axis reflections this stays exact; flips `ccw` when `sx * sy < 0.0`.
+    #[inline]
+    pub fn scale_about(&mut self, anchor: [f64; 2], sx: f64, sy: f64) {
+        let sc = |p: [f64; 2]| -> [f64; 2] {
+            [
+                anchor[0] + (p[0] - anchor[0]) * sx,
+                anchor[1] + (p[1] - anchor[1]) * sy,
+            ]
+        };
+        match self {
+            Self::Line { p0, p1 } => {
+                *p0 = sc(*p0);
+                *p1 = sc(*p1);
+            }
+            Self::Arc {
+                p0,
+                p1,
+                center,
+                ccw,
+            } => {
+                *p0 = sc(*p0);
+                *p1 = sc(*p1);
+                *center = sc(*center);
+                if sx * sy < 0.0 {
+                    *ccw = !*ccw;
+                }
+            }
+        }
+    }
+
     /// Flatten into polyline points with max chord error `tol_mm`.
     pub fn flatten_into(&self, tol_mm: f64, out: &mut Vec<[f64; 2]>) {
         match *self {
@@ -1006,6 +1153,21 @@ impl CanvasScene {
         let mut bb: Option<[f64; 4]> = None;
         for part in &self.parts {
             if part.contours.is_empty() && part.raster.is_none() {
+                continue;
+            }
+            bb = Some(match bb {
+                None => part.bbox,
+                Some(prev) => union_bbox(prev, part.bbox),
+            });
+        }
+        bb
+    }
+
+    /// Union world bounding box of all currently selected parts.
+    pub fn selection_bbox(&self) -> Option<[f64; 4]> {
+        let mut bb: Option<[f64; 4]> = None;
+        for part in &self.parts {
+            if !part.selected || (part.contours.is_empty() && part.raster.is_none()) {
                 continue;
             }
             bb = Some(match bb {

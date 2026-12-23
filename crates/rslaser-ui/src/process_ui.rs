@@ -16,6 +16,7 @@ use indexmap::{IndexMap, IndexSet};
 use rslaser_cam_nc::cam::collision::{self, LeadCheckParams, LeadIssue};
 use rslaser_cam_nc::cam::tipping::{self, BedModel, TipPiece, TipStrategy};
 use rslaser_model::{Document, LayerParams};
+use rslaser_services::config::UnitsConfig;
 use rslaser_services::costing::{CostCardSummary, CostRates, compute_document_cost_card};
 use rslaser_services::inheritance::{
     clear_contour_override, clear_layer_override, clear_part_override, effective_param,
@@ -28,6 +29,8 @@ use rslaser_services::technology::{
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 
 /// Number of canonical cutting layers displayed in the Process workspace (`0..=10`).
 pub const PROCESS_LAYER_COUNT: usize = N_LAYERS;
@@ -508,10 +511,18 @@ pub struct ProcessUiState {
     pub library_status: String,
     pub strategy: CuttingStrategyState,
     pub cost_rates: CostRates,
+    pub units: UnitsConfig,
+    pub store_rev: u64,
     pub recipe_picker: RecipePickerDialog,
     pub compare_dialog: TechCompareDialog,
     loaded_library_id: Option<String>,
     loaded_library_ver: u32,
+    cached_outdated_key: u64,
+    cached_outdated: Vec<(i32, u32, u32)>,
+    cached_store_dv: Option<(Option<String>, i64)>,
+    cached_tech_sync_key: u64,
+    cached_cost_key: u64,
+    cached_cost_summary: Option<CostCardSummary>,
 }
 
 impl Default for ProcessUiState {
@@ -530,15 +541,32 @@ impl Default for ProcessUiState {
             library_status: String::new(),
             strategy: CuttingStrategyState::default(),
             cost_rates: CostRates::default(),
+            units: UnitsConfig::default(),
+            store_rev: 0,
             recipe_picker: RecipePickerDialog::default(),
             compare_dialog: TechCompareDialog::default(),
             loaded_library_id: None,
             loaded_library_ver: 0,
+            cached_outdated_key: 0,
+            cached_outdated: Vec::new(),
+            cached_store_dv: None,
+            cached_tech_sync_key: 0,
+            cached_cost_key: 0,
+            cached_cost_summary: None,
         }
     }
 }
 
 impl ProcessUiState {
+    /// Invalidate cached outdated-layer checks, resolved `TechForm`, and `CostCardSummary`.
+    pub fn invalidate_caches(&mut self) {
+        self.store_rev = self.store_rev.wrapping_add(1);
+        self.cached_outdated_key = 0;
+        self.cached_tech_sync_key = 0;
+        self.cached_cost_key = 0;
+        self.cached_cost_summary = None;
+    }
+
     fn load_recipe_into_editor(&mut self, store: &TechnologyStore, id: &str) {
         if let Ok(Some(tech)) = store.get(id) {
             let meta = store.metadata(id).ok().flatten();
@@ -781,9 +809,25 @@ pub fn show_process_workspace_full(
 
     // Modals owned by Process workspace
     if let Some((layer, recipe_id)) = state.recipe_picker.show(ui.ctx(), store) {
+        state.invalidate_caches();
         actions.push(ProcessUiAction::AssignRecipeToLayer { layer, recipe_id });
     }
     state.compare_dialog.show(ui.ctx(), store);
+
+    if actions.iter().any(|a| {
+        matches!(
+            a,
+            ProcessUiAction::LibraryChanged
+                | ProcessUiAction::UpdateOutdatedLayer(_)
+                | ProcessUiAction::UpdateAllOutdatedLayers
+                | ProcessUiAction::AssignRecipeToLayer { .. }
+                | ProcessUiAction::SetParamOverride { .. }
+                | ProcessUiAction::ResetParamOverride { .. }
+                | ProcessUiAction::ResetAllOverrides { .. }
+        )
+    }) {
+        state.invalidate_caches();
+    }
 
     actions
 }
@@ -848,6 +892,89 @@ fn find_target_part_for_layer(doc: &Document, layer_idx: i32) -> Option<usize> {
         .map(|(pi, _)| pi)
 }
 
+fn hash_doc_and_layers(doc: &Document) -> u64 {
+    let mut h = DefaultHasher::new();
+    doc.parts.len().hash(&mut h);
+    for p in &doc.parts {
+        p.uid.hash(&mut h);
+        p.selected.hash(&mut h);
+        p.layer.hash(&mut h);
+        p.craft.layer.hash(&mut h);
+        p.contours.len().hash(&mut h);
+        let bb = p.bbox();
+        bb.min.x.to_bits().hash(&mut h);
+        bb.min.y.to_bits().hash(&mut h);
+        bb.max.x.to_bits().hash(&mut h);
+        bb.max.y.to_bits().hash(&mut h);
+        p.craft.extra.len().hash(&mut h);
+        for (k, v) in &p.craft.extra {
+            k.hash(&mut h);
+            if k == "overrides" {
+                v.to_string().hash(&mut h);
+            }
+        }
+        for c in &p.contours {
+            c.closed.hash(&mut h);
+            c.segments.len().hash(&mut h);
+            if let Some(ref cc) = c.craft
+                && let Some(ov) = cc.extra.get("overrides")
+            {
+                ov.to_string().hash(&mut h);
+            }
+            if let Some(ov) = c.extra.get("overrides") {
+                ov.to_string().hash(&mut h);
+            }
+        }
+    }
+    doc.layers.len().hash(&mut h);
+    for (&li, lp) in &doc.layers {
+        li.hash(&mut h);
+        lp.speed.to_bits().hash(&mut h);
+        lp.power_pct.to_bits().hash(&mut h);
+        lp.frequency_hz.to_bits().hash(&mut h);
+        lp.duty_pct.to_bits().hash(&mut h);
+        lp.gas.hash(&mut h);
+        lp.gas_pressure.to_bits().hash(&mut h);
+        lp.cut_height.to_bits().hash(&mut h);
+        lp.extra.len().hash(&mut h);
+        for (k, v) in &lp.extra {
+            k.hash(&mut h);
+            v.to_string().hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+fn hash_cost_rates(rates: &CostRates) -> u64 {
+    let mut h = DefaultHasher::new();
+    rates.currency.hash(&mut h);
+    rates.machine_per_hour.to_bits().hash(&mut h);
+    rates.gas_per_m3.to_bits().hash(&mut h);
+    rates.gas_flow_l_min.to_bits().hash(&mut h);
+    rates.energy_per_kwh.to_bits().hash(&mut h);
+    rates.laser_power_kw.to_bits().hash(&mut h);
+    rates.per_pierce.to_bits().hash(&mut h);
+    rates.material_per_m2.to_bits().hash(&mut h);
+    h.finish()
+}
+
+fn hash_units(units: &UnitsConfig) -> u64 {
+    let mut h = DefaultHasher::new();
+    units.length.hash(&mut h);
+    units.speed.hash(&mut h);
+    units.pressure.hash(&mut h);
+    h.finish()
+}
+
+fn hash_combine(a: u64, b: u64, c: u64, d: u64) -> u64 {
+    let mut h = DefaultHasher::new();
+    a.hash(&mut h);
+    b.hash(&mut h);
+    c.hash(&mut h);
+    d.hash(&mut h);
+    h.finish().max(1)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn show_process_drawing_tab(
     ui: &mut egui::Ui,
@@ -860,15 +987,50 @@ fn show_process_drawing_tab(
     store: Option<&TechnologyStore>,
     actions: &mut Vec<ProcessUiAction>,
 ) {
-    // 1. Outdated Recipe Warning Banner
-    if let Some(st) = store {
-        let mut outdated: Vec<(i32, u32, u32)> = Vec::new();
-        for (&idx, lp) in &doc.layers {
-            if let Some((old_v, new_v)) = is_layer_outdated(lp, st) {
-                outdated.push((idx, old_v, new_v));
+    tech_form.set_units(state.units.clone());
+    let doc_hash = hash_doc_and_layers(doc);
+    let store_id = store.and_then(|s| s.path().map(|p| p.to_string_lossy().into_owned()));
+    let store_db_rev: (i64, u64, u64) = store
+        .map(|s| {
+            let conn = s.connection();
+            let dv: i64 = conn
+                .query_row("PRAGMA data_version", [], |r| r.get(0))
+                .unwrap_or(0);
+            if let Some((ref prev_id, prev_dv)) = state.cached_store_dv {
+                if *prev_id == store_id && prev_dv != dv {
+                    // External SQLite connection wrote to the DB; drop stale cached rows.
+                    s.invalidate_cache();
+                }
             }
+            state.cached_store_dv = Some((store_id.clone(), dv));
+            (dv, conn.total_changes(), s.generation())
+        })
+        .unwrap_or((0, 0, 0));
+    let store_sig = {
+        let mut h = DefaultHasher::new();
+        state.store_rev.hash(&mut h);
+        store.is_some().hash(&mut h);
+        store_id.hash(&mut h);
+        store_db_rev.hash(&mut h);
+        h.finish()
+    };
+    let units_sig = hash_units(&state.units);
+
+    // 1. Cached Outdated Recipe Warning Banner (0 SQLite queries on unchanged frames)
+    if let Some(st) = store {
+        let out_key = hash_combine(doc_hash, store_sig, 0, 1);
+        if state.cached_outdated_key != out_key {
+            let mut outdated: Vec<(i32, u32, u32)> = Vec::new();
+            for (&idx, lp) in &doc.layers {
+                if let Some((old_v, new_v)) = is_layer_outdated(lp, st) {
+                    outdated.push((idx, old_v, new_v));
+                }
+            }
+            outdated.sort_by_key(|(idx, _, _)| *idx);
+            state.cached_outdated = outdated;
+            state.cached_outdated_key = out_key;
         }
-        outdated.sort_by_key(|(idx, _, _)| *idx);
+        let outdated = state.cached_outdated.clone();
         if !outdated.is_empty() {
             egui::Frame::new()
                 .fill(Color32::from_rgb(0x4A, 0x34, 0x05))
@@ -945,8 +1107,8 @@ fn show_process_drawing_tab(
                         });
                         let lp = doc.layers.get(&l);
                         let mut rlabel = layer_recipe_label(lp);
-                        if let (Some(st), Some(layer)) = (store, lp)
-                            && let Some((ov, nv)) = is_layer_outdated(layer, st)
+                        if let Some((_, ov, nv)) =
+                            state.cached_outdated.iter().find(|(li, _, _)| *li == l)
                         {
                             rlabel.push_str(&format!(" (outdated v{ov}->v{nv})"));
                         }
@@ -966,14 +1128,24 @@ fn show_process_drawing_tab(
         });
     ui.add_space(6.0);
 
-    // Sync TechForm with active layer / part / contour inheritance chain
+    // Sync TechForm with active layer / part / contour inheritance chain (cached, and only
+    // suppressed when one of TechForm's own input fields holds focus).
     let target_part = find_target_part_for_layer(doc, *active_layer);
     let target_contour = target_part.and_then(|pi| {
         let p = &doc.parts[pi];
         (state.override_scope == OverrideScope::Contour && !p.contours.is_empty()).then_some(0)
     });
-    let focus_in_ui = ui.ctx().memory(|m| m.focused().is_some());
-    if !focus_in_ui {
+    let sync_scope_sig = {
+        let mut h = DefaultHasher::new();
+        active_layer.hash(&mut h);
+        target_part.hash(&mut h);
+        target_contour.hash(&mut h);
+        (state.override_scope as u8).hash(&mut h);
+        h.finish()
+    };
+    let sync_key = hash_combine(doc_hash, store_sig, sync_scope_sig, units_sig);
+    let focus_in_tech = tech_form.has_focused_input(ui.ctx());
+    if !focus_in_tech && state.cached_tech_sync_key != sync_key {
         sync_tech_form_from_layer(
             tech_form,
             doc,
@@ -982,9 +1154,20 @@ fn show_process_drawing_tab(
             target_part,
             target_contour,
         );
+        state.cached_tech_sync_key = sync_key;
     }
 
-    let cost_summary = compute_document_cost_card(doc, store, &state.cost_rates);
+    let cost_key = hash_combine(
+        doc_hash,
+        store_sig,
+        hash_cost_rates(&state.cost_rates),
+        units_sig,
+    );
+    if state.cached_cost_key != cost_key || state.cached_cost_summary.is_none() {
+        state.cached_cost_summary = Some(compute_document_cost_card(doc, store, &state.cost_rates));
+        state.cached_cost_key = cost_key;
+    }
+    let cost_summary = state.cached_cost_summary.clone().unwrap();
     let wide = ui.available_width() >= 760.0;
 
     if wide {
@@ -1325,6 +1508,7 @@ fn show_process_library_tab(
     store: &mut TechnologyStore,
     actions: &mut Vec<ProcessUiAction>,
 ) {
+    state.library_form.set_units(state.units.clone());
     let active_recipes = store.list().unwrap_or_default();
     let deleted_recipes = store.list_deleted().unwrap_or_default();
 

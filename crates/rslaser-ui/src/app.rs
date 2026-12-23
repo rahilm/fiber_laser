@@ -9,11 +9,13 @@ use crate::design_ui::{
 };
 use crate::dialogs_wizards::{
     ActiveModal, BitmapDialogAction, DiagProgramKind, DialogState, ImportReviewAction,
-    WizardAction, WizardKind,
+    PracticeCoachAction, UnsavedDecision, WizardAction, WizardKind,
 };
+use crate::file_dialog::{FileDialogController, FileDialogMode, FileFilter};
+use crate::native_menu::{NativeMenuController, NativeMenuEvent, NativeMenuSyncState};
 use crate::nest_orders_report_ui::{
-    ApprovalUiState, NestOrdersReportAction, NestUiController, OrdersUiState, RemnantsUiState,
-    ReportUiState, now_unix_s, remnant_to_nest_sheet, show_nest_workspace_full,
+    ApprovalUiState, NestExtraAction, NestOrdersReportAction, NestUiController, OrdersUiState,
+    RemnantsUiState, ReportUiState, now_unix_s, remnant_to_nest_sheet, show_nest_workspace_full,
     show_report_workspace_full,
 };
 use crate::plugin_host_ui::{
@@ -27,7 +29,7 @@ use crate::process_ui::{
 };
 use crate::run_machine_ui::{
     COORD_SYSTEMS, MachineTabsState, MonitorTab, RunCockpitState, RunMachineAction,
-    show_machine_workspace_full, show_run_cockpit,
+    RunMachineExtraAction, show_machine_workspace_full, show_run_cockpit,
 };
 use crate::safety_chrome::{
     JogDirection, RunBar, RunBarAction, SafetyChromeEvent, SafetyChromeState, StateBanner,
@@ -41,20 +43,25 @@ use crate::widgets::{
 use crate::workspaces::{
     WorkspaceAction, WorkspaceId, WorkspacesState, show_design_workspace_full,
 };
-use egui::{Key, Margin, Panel};
+use egui::{Key, Margin, Panel, ViewportCommand};
 use rslaser_cam_nc::cam::array::ArrayParams;
 use rslaser_cam_nc::cam::cleanup::CleanupParams;
 use rslaser_cam_nc::cam::collision::{LeadCheckParams, check_collisions, fix as fix_collisions};
 use rslaser_cam_nc::cam::commonedge::CommonEdgeParams;
 use rslaser_cam_nc::cam::corners::{auto_cool_points, fillet, unload_loop};
 use rslaser_cam_nc::cam::leadplace::place_leads;
-use rslaser_cam_nc::cam::microjoint::auto_joints;
+use rslaser_cam_nc::cam::microjoint::{auto_joints, split_by_joints};
 use rslaser_cam_nc::cam::tipping::{SlatBed, TipStrategy, check_tipping_risks, fix_tipping_risks};
 use rslaser_canvas::{
-    CadCanvasState, CanvasContour, CanvasMode, CanvasPart, CanvasScene, CanvasSegment, CanvasTool,
-    CraftPickKind, DrawToolKind, EditPickKind, ThemeMode, ToolOutput,
+    CadCanvasState, CanvasContour, CanvasEdit, CanvasMode, CanvasPart, CanvasScene, CanvasSegment,
+    CanvasTool, CraftPickKind, DrawToolKind, EditPickKind, ThemeMode, ToolOutput, ToolpathMark,
+    ToolpathRole, ToolpathSegment,
 };
 use rslaser_controller::FscutDriver;
+use rslaser_diag_report::{
+    Ledger, NestSheetPdfRow, NestSummaryPdfInput, ProductionRecord, ProductionReportOptions,
+    RunSource, render_nest_summary_pdf,
+};
 use rslaser_formats_cad::cad::fonts::{
     BundledFont, TextOptions, bundled_font_bytes, text_to_contours,
 };
@@ -64,14 +71,14 @@ use rslaser_formats_cad::chf::{load_chf, save_chf};
 use rslaser_formats_cad::engrave::image_ops::load_image;
 use rslaser_formats_cad::labels::marking::{place_text, stroke_font_4x6};
 use rslaser_formats_cad::labels::qr::{LabelSpec, build_qr_label_pdf};
-use rslaser_formats_cad::params::{ParamRegistry, XmlParamFile};
+use rslaser_formats_cad::params::XmlParamFile;
 use rslaser_formats_cad::project::{Project, load_project, save_project, save_project_bytes};
 use rslaser_hal::{EndpointUri, MachineCapabilities, MachineDriver, MachineProfile};
 use rslaser_i18n::{Translator, is_rtl_language};
 use rslaser_io::dxf_import::{DxfImportOptions, import_dxf};
 use rslaser_io::gcode::{export_gcode, import_gcode};
 use rslaser_io::svg_import::{SvgImportOptions, import_svg};
-use rslaser_machine::{DemoController, MachineApi, SafetyState};
+use rslaser_machine::{DemoController, MachineApi, MachineEvent, SafetyState, SubscriptionId};
 use rslaser_model::{
     Arc as ModelArc, Contour, CoolPoint, Craft, Document, LayerParams, LeadParams, Line,
     MicroJoint, Part, Point, Segment,
@@ -101,11 +108,361 @@ use rslaser_services::undo::{ReplaceDocument, UndoCommand, UndoStack};
 use rslaser_services::usermodes::{UserMode, UserModeService};
 use rslaser_services::wasm_plugins::PluginHostEffect;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::f64::consts::PI;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+const APP_ICON_SVG: &[u8] = include_bytes!("../../../assets/ui/icons/app/rslaser.svg");
+
+/// Platform-standard persistent application data directory for `rslaser`.
+pub fn default_app_data_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("rslaser");
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            return PathBuf::from(appdata).join("rslaser");
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+            let p = PathBuf::from(xdg);
+            if !p.as_os_str().is_empty() {
+                return p.join("rslaser");
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("rslaser");
+        }
+    }
+    PathBuf::from(".rslaser")
+}
+
+/// Rasterize `assets/ui/icons/app/rslaser.svg` into an `egui::IconData` (`64×64` RGBA).
+pub fn load_app_window_icon() -> Option<egui::IconData> {
+    let svg_str = std::str::from_utf8(APP_ICON_SVG).ok()?;
+    let tree = usvg::Tree::from_str(
+        svg_str,
+        &usvg::Options::default(),
+        &usvg::Resolvers::default(),
+    )
+    .ok()?;
+    let px: u32 = 64;
+    let mut pixmap = tiny_skia::Pixmap::new(px, px)?;
+    let tw = tree.size().width().max(1.0);
+    let th = tree.size().height().max(1.0);
+    let scale = ((px as f32) / tw).min((px as f32) / th);
+    let ox = ((px as f32) - tw * scale) * 0.5;
+    let oy = ((px as f32) - th * scale) * 0.5;
+
+    fn build_shader<'a>(
+        paint: &usvg::Paint,
+        opacity: f32,
+        map_pt: &impl Fn(usvg::tiny_skia_path::Point) -> (f32, f32),
+        scale: f32,
+    ) -> Option<tiny_skia::Shader<'a>> {
+        let clamp_a = |op: f32| -> u8 {
+            (op.clamp(0.0, 1.0) * 255.0)
+                .round_ties_even()
+                .clamp(0.0, 255.0) as u8
+        };
+        match paint {
+            usvg::Paint::Color(c) => Some(tiny_skia::Shader::SolidColor(
+                tiny_skia::Color::from_rgba8(c.red, c.green, c.blue, clamp_a(opacity)),
+            )),
+            usvg::Paint::LinearGradient(lg) => {
+                let (x1, y1) = map_pt(usvg::tiny_skia_path::Point::from_xy(lg.x1(), lg.y1()));
+                let (x2, y2) = map_pt(usvg::tiny_skia_path::Point::from_xy(lg.x2(), lg.y2()));
+                let stops: Vec<tiny_skia::GradientStop> = lg
+                    .stops()
+                    .iter()
+                    .map(|s| {
+                        let c = s.color();
+                        let a = clamp_a(s.opacity().get() * opacity);
+                        tiny_skia::GradientStop::new(
+                            s.offset().get(),
+                            tiny_skia::Color::from_rgba8(c.red, c.green, c.blue, a),
+                        )
+                    })
+                    .collect();
+                tiny_skia::LinearGradient::new(
+                    tiny_skia::Point::from_xy(x1, y1),
+                    tiny_skia::Point::from_xy(x2, y2),
+                    stops,
+                    tiny_skia::SpreadMode::Pad,
+                    tiny_skia::Transform::identity(),
+                )
+            }
+            usvg::Paint::RadialGradient(rg) => {
+                let (cx, cy) = map_pt(usvg::tiny_skia_path::Point::from_xy(rg.cx(), rg.cy()));
+                let (fx, fy) = map_pt(usvg::tiny_skia_path::Point::from_xy(rg.fx(), rg.fy()));
+                let r = (rg.r().get() * scale).max(0.5);
+                let stops: Vec<tiny_skia::GradientStop> = rg
+                    .stops()
+                    .iter()
+                    .map(|s| {
+                        let c = s.color();
+                        let a = clamp_a(s.opacity().get() * opacity);
+                        tiny_skia::GradientStop::new(
+                            s.offset().get(),
+                            tiny_skia::Color::from_rgba8(c.red, c.green, c.blue, a),
+                        )
+                    })
+                    .collect();
+                tiny_skia::RadialGradient::new(
+                    tiny_skia::Point::from_xy(fx, fy),
+                    0.0,
+                    tiny_skia::Point::from_xy(cx, cy),
+                    r,
+                    stops,
+                    tiny_skia::SpreadMode::Pad,
+                    tiny_skia::Transform::identity(),
+                )
+            }
+            usvg::Paint::Pattern(_) => None,
+        }
+    }
+
+    fn paint_group(
+        group: &usvg::Group,
+        scale: f32,
+        ox: f32,
+        oy: f32,
+        pixmap: &mut tiny_skia::Pixmap,
+    ) {
+        for node in group.children() {
+            match node {
+                usvg::Node::Group(g) => paint_group(g, scale, ox, oy, pixmap),
+                usvg::Node::Path(p) => {
+                    if !p.is_visible() {
+                        continue;
+                    }
+                    let tf = p.abs_transform();
+                    let map_pt = |pt: usvg::tiny_skia_path::Point| {
+                        let x = (tf.sx * pt.x + tf.kx * pt.y) + tf.tx;
+                        let y = (tf.ky * pt.x + tf.sy * pt.y) + tf.ty;
+                        (x * scale + ox, y * scale + oy)
+                    };
+                    let mut pb = tiny_skia::PathBuilder::new();
+                    for seg in p.data().segments() {
+                        match seg {
+                            usvg::tiny_skia_path::PathSegment::MoveTo(a) => {
+                                let (x, y) = map_pt(a);
+                                pb.move_to(x, y);
+                            }
+                            usvg::tiny_skia_path::PathSegment::LineTo(a) => {
+                                let (x, y) = map_pt(a);
+                                pb.line_to(x, y);
+                            }
+                            usvg::tiny_skia_path::PathSegment::QuadTo(a, b) => {
+                                let (x1, y1) = map_pt(a);
+                                let (x2, y2) = map_pt(b);
+                                pb.quad_to(x1, y1, x2, y2);
+                            }
+                            usvg::tiny_skia_path::PathSegment::CubicTo(a, b, c) => {
+                                let (x1, y1) = map_pt(a);
+                                let (x2, y2) = map_pt(b);
+                                let (x3, y3) = map_pt(c);
+                                pb.cubic_to(x1, y1, x2, y2, x3, y3);
+                            }
+                            usvg::tiny_skia_path::PathSegment::Close => pb.close(),
+                        }
+                    }
+                    let Some(path) = pb.finish() else {
+                        continue;
+                    };
+                    let obj_tf = tiny_skia::Transform::from_row(
+                        tf.sx * scale,
+                        tf.ky * scale,
+                        tf.kx * scale,
+                        tf.sy * scale,
+                        tf.tx * scale + ox,
+                        tf.ty * scale + oy,
+                    );
+                    let map_grad_pt = |pt: usvg::tiny_skia_path::Point| {
+                        let x = (obj_tf.sx * pt.x + obj_tf.kx * pt.y) + obj_tf.tx;
+                        let y = (obj_tf.ky * pt.x + obj_tf.sy * pt.y) + obj_tf.ty;
+                        (x, y)
+                    };
+                    if let Some(fill) = p.fill()
+                        && let Some(shader) =
+                            build_shader(fill.paint(), fill.opacity().get(), &map_grad_pt, scale)
+                    {
+                        let mut paint = tiny_skia::Paint::default();
+                        paint.anti_alias = true;
+                        paint.shader = shader;
+                        let rule = match fill.rule() {
+                            usvg::FillRule::NonZero => tiny_skia::FillRule::Winding,
+                            usvg::FillRule::EvenOdd => tiny_skia::FillRule::EvenOdd,
+                        };
+                        pixmap.fill_path(
+                            &path,
+                            &paint,
+                            rule,
+                            tiny_skia::Transform::identity(),
+                            None,
+                        );
+                    }
+                    if let Some(st) = p.stroke()
+                        && let Some(shader) =
+                            build_shader(st.paint(), st.opacity().get(), &map_grad_pt, scale)
+                    {
+                        let mut paint = tiny_skia::Paint::default();
+                        paint.anti_alias = true;
+                        paint.shader = shader;
+                        let line_cap = match st.linecap() {
+                            usvg::LineCap::Butt => tiny_skia::LineCap::Butt,
+                            usvg::LineCap::Round => tiny_skia::LineCap::Round,
+                            usvg::LineCap::Square => tiny_skia::LineCap::Square,
+                        };
+                        let line_join = match st.linejoin() {
+                            usvg::LineJoin::Miter | usvg::LineJoin::MiterClip => {
+                                tiny_skia::LineJoin::Miter
+                            }
+                            usvg::LineJoin::Round => tiny_skia::LineJoin::Round,
+                            usvg::LineJoin::Bevel => tiny_skia::LineJoin::Bevel,
+                        };
+                        let stroke = tiny_skia::Stroke {
+                            width: (st.width().get() * scale).max(0.5),
+                            line_cap,
+                            line_join,
+                            miter_limit: st.miterlimit().get(),
+                            ..Default::default()
+                        };
+                        pixmap.stroke_path(
+                            &path,
+                            &paint,
+                            &stroke,
+                            tiny_skia::Transform::identity(),
+                            None,
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    paint_group(tree.root(), scale, ox, oy, &mut pixmap);
+    // Un-premultiply RGBA pixels for egui::IconData.
+    let raw = pixmap.data();
+    let mut rgba = Vec::with_capacity(raw.len());
+    for px4 in raw.chunks_exact(4) {
+        let a = px4[3];
+        if a == 0 {
+            rgba.extend_from_slice(&[0, 0, 0, 0]);
+        } else {
+            let af = a as f32 / 255.0;
+            rgba.push((px4[0] as f32 / af).round_ties_even().clamp(0.0, 255.0) as u8);
+            rgba.push((px4[1] as f32 / af).round_ties_even().clamp(0.0, 255.0) as u8);
+            rgba.push((px4[2] as f32 / af).round_ties_even().clamp(0.0, 255.0) as u8);
+            rgba.push(a);
+        }
+    }
+    Some(egui::IconData {
+        rgba,
+        width: px,
+        height: px,
+    })
+}
+
+fn format_eta_text(eta_s: f64) -> String {
+    if !eta_s.is_finite() || eta_s < 0.0 {
+        return String::new();
+    }
+    let total = eta_s.ceil() as u64;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("ETA {h:02}:{m:02}:{s:02}")
+    } else {
+        format!("ETA {m:02}:{s:02}")
+    }
+}
+
+/// Project a world point onto a contour and return `(arc_length_mm, normalized_frac)`.
+fn project_point_onto_contour_arc(contour: &Contour, pt: Point) -> (f64, f64) {
+    let total_len = contour.length();
+    if total_len <= 1e-9 || contour.segments.is_empty() {
+        return (0.0, 0.0);
+    }
+    let mut best_dist_sq = f64::INFINITY;
+    let mut best_s = 0.0;
+    let mut prefix = 0.0;
+    for seg in &contour.segments {
+        let seg_len = seg.length();
+        match seg {
+            Segment::Line(l) => {
+                let vx = l.end.x - l.start.x;
+                let vy = l.end.y - l.start.y;
+                let denom = vx * vx + vy * vy;
+                let t = if denom > 1e-12 {
+                    (((pt.x - l.start.x) * vx + (pt.y - l.start.y) * vy) / denom).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let px = l.start.x + t * vx;
+                let py = l.start.y + t * vy;
+                let dx = pt.x - px;
+                let dy = pt.y - py;
+                let dsq = dx * dx + dy * dy;
+                if dsq < best_dist_sq {
+                    best_dist_sq = dsq;
+                    best_s = prefix + t * seg_len;
+                }
+            }
+            Segment::Arc(a) => {
+                let steps = ((seg_len / 1.0).ceil() as usize).clamp(16, 256);
+                let mut best_u = 0.0;
+                let mut arc_best = f64::INFINITY;
+                let a0 = a.start_angle();
+                let sweep = a.sweep();
+                let r = a.radius();
+                for k in 0..=steps {
+                    let u = (k as f64) / (steps as f64);
+                    let ang = a0 + u * sweep;
+                    let px = a.center.x + r * ang.cos();
+                    let py = a.center.y + r * ang.sin();
+                    let dsq = (pt.x - px).powi(2) + (pt.y - py).powi(2);
+                    if dsq < arc_best {
+                        arc_best = dsq;
+                        best_u = u;
+                    }
+                }
+                if arc_best < best_dist_sq {
+                    best_dist_sq = arc_best;
+                    best_s = prefix + best_u * seg_len;
+                }
+            }
+        }
+        prefix += seg_len;
+    }
+    let s_mm = best_s.rem_euclid(total_len);
+    let frac = (s_mm / total_len).clamp(0.0, 1.0);
+    (s_mm, frac)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PendingUnsavedAction {
+    FileNew,
+    FileOpen,
+    OpenRecent(PathBuf),
+    AppExit,
+}
 
 #[derive(Clone)]
 pub struct AppConfig {
@@ -122,6 +479,7 @@ pub struct AppConfig {
     pub secret_store: Option<Arc<SecretStore>>,
     pub machine_controller: Option<Arc<dyn MachineApi>>,
     pub restore_enabled_plugins: bool,
+    pub enable_native_os_dialogs: bool,
 }
 
 impl fmt::Debug for AppConfig {
@@ -140,6 +498,7 @@ impl fmt::Debug for AppConfig {
             .field("has_secret_store", &self.secret_store.is_some())
             .field("has_machine_controller", &self.machine_controller.is_some())
             .field("restore_enabled_plugins", &self.restore_enabled_plugins)
+            .field("enable_native_os_dialogs", &self.enable_native_os_dialogs)
             .finish()
     }
 }
@@ -160,6 +519,7 @@ impl Default for AppConfig {
             secret_store: None,
             machine_controller: None,
             restore_enabled_plugins: false,
+            enable_native_os_dialogs: false,
         }
     }
 }
@@ -409,6 +769,29 @@ pub struct RslaserApp {
     progress: f32,
     laser_off: bool,
     file_dialog_queue: VecDeque<PathBuf>,
+    file_dialogs: FileDialogController,
+    native_menu: Option<NativeMenuController>,
+    pub native_menu_active: bool,
+    pending_unsaved_action: Option<PendingUnsavedAction>,
+    pending_raw_clipboard_events: Vec<egui::Event>,
+    pending_viewport_commands: Vec<ViewportCommand>,
+    last_window_title: String,
+    last_viewport_theme: Option<AppTheme>,
+    is_fullscreen: bool,
+    is_maximized: bool,
+    undo_labels: Vec<String>,
+    redo_labels: Vec<String>,
+    last_undo_merge_key: Option<String>,
+    machine_event_rx: crossbeam_channel::Receiver<MachineEvent>,
+    machine_event_sub_id: Option<SubscriptionId>,
+    active_job_is_cut: bool,
+    active_job_mode: String,
+    active_job_started_s: f64,
+    practice_framed: bool,
+    practice_dry_ran: bool,
+    practice_cut_completed: bool,
+    edge_seek_angle_deg: f64,
+    manual_sort_snapshot: Option<Vec<Part>>,
 }
 
 impl RslaserApp {
@@ -606,13 +989,18 @@ impl RslaserApp {
         let machine_controller: Arc<dyn MachineApi> = match config.machine_controller.clone() {
             Some(c) => c,
             None => {
-                let demo = Arc::new(DemoController::new(None, false));
+                let demo = Arc::new(DemoController::new(None, true));
                 if config.simulator_mode {
                     demo.connect(None, None);
                 }
                 demo
             }
         };
+        let (machine_event_tx, machine_event_rx) = crossbeam_channel::unbounded::<MachineEvent>();
+        let machine_event_sub_id =
+            Some(machine_controller.events().subscribe(Arc::new(move |env| {
+                let _ = machine_event_tx.send(env.event.clone());
+            })));
 
         let pendant_bridge = Arc::new(AppPendantBridge::default());
         let pendant_sink: Arc<dyn PendantHostSink> = Arc::new(AppPendantSink::new(
@@ -731,6 +1119,29 @@ impl RslaserApp {
             progress: 0.0,
             laser_off: false,
             file_dialog_queue: VecDeque::new(),
+            file_dialogs: FileDialogController::default(),
+            native_menu: None,
+            native_menu_active: false,
+            pending_unsaved_action: None,
+            pending_raw_clipboard_events: Vec::new(),
+            pending_viewport_commands: Vec::new(),
+            last_window_title: String::new(),
+            last_viewport_theme: None,
+            is_fullscreen: false,
+            is_maximized: false,
+            undo_labels: Vec::new(),
+            redo_labels: Vec::new(),
+            last_undo_merge_key: None,
+            machine_event_rx,
+            machine_event_sub_id,
+            active_job_is_cut: false,
+            active_job_mode: String::new(),
+            active_job_started_s: 0.0,
+            practice_framed: false,
+            practice_dry_ran: false,
+            practice_cut_completed: false,
+            edge_seek_angle_deg: 0.0,
+            manual_sort_snapshot: None,
         };
 
         // Ensure SheetView starts at 0.0 utilisation with zero fake boxes.
@@ -744,8 +1155,1066 @@ impl RslaserApp {
         } else {
             app.sync_document_preserving_view();
         }
+        app.apply_units_settings();
         app.refresh_tech_form(true);
+        app.sync_undo_redo_labels();
         app
+    }
+
+    /// Install the native macOS `NSMenu` bar (no-op on Linux/Windows or headless tests).
+    pub fn install_native_macos_menu(&mut self) {
+        self.native_menu = NativeMenuController::install();
+        self.native_menu_active = self.native_menu.as_ref().is_some_and(|m| m.is_active());
+    }
+
+    fn apply_units_settings(&mut self) {
+        let u = self.app_settings.units.clone();
+        self.shell.status_bar.set_units(&u.length, &u.speed);
+        self.tech_form.set_units(u.clone());
+        self.process_state.units = u.clone();
+        self.process_state.invalidate_caches();
+        self.design_inspector.units = u.clone();
+        self.nest_ctrl.units = u.clone();
+        self.run_cockpit.units = u.clone();
+        self.machine_tabs.units = u.clone();
+        self.canvas.scene.options.length_unit = if u.length.eq_ignore_ascii_case("in") {
+            rslaser_canvas::LengthUnit::Inch
+        } else {
+            rslaser_canvas::LengthUnit::Millimeter
+        };
+        self.canvas.scene.mark_static_dirty();
+    }
+
+    fn current_checked_commands(&self) -> BTreeSet<String> {
+        let mut set = BTreeSet::new();
+        let opts = &self.canvas.scene.options;
+        if opts.show_grid {
+            set.insert("show.grid".to_string());
+        }
+        if opts.show_leads {
+            set.insert("show.leads".to_string());
+        }
+        if opts.show_kerf {
+            set.insert("show.kerf".to_string());
+        }
+        if opts.show_microjoints {
+            set.insert("show.microjoints".to_string());
+        }
+        if opts.show_pierce_points {
+            set.insert("show.pierce".to_string());
+        }
+        if opts.show_move_path {
+            set.insert("show.move_path".to_string());
+        }
+        if opts.show_toolpath {
+            set.insert("show.toolpath".to_string());
+        }
+        if opts.show_index {
+            set.insert("show.index".to_string());
+        }
+        if opts.show_start {
+            set.insert("show.start".to_string());
+        }
+        if opts.show_direction {
+            set.insert("show.direction".to_string());
+        }
+        if opts.show_bbox {
+            set.insert("show.bbox".to_string());
+        }
+        if opts.unclosed_red {
+            set.insert("show.unclosed".to_string());
+        }
+        if self.shell.ribbon.visible {
+            set.insert("shell.classic_ribbon".to_string());
+        }
+        if self.api_enabled {
+            set.insert("api.toggle".to_string());
+        }
+        match self.shell.theme {
+            AppTheme::Light => {
+                set.insert("shell.theme_light".to_string());
+            }
+            AppTheme::Dark => {
+                set.insert("shell.theme_dark".to_string());
+            }
+            AppTheme::HighContrast => {
+                set.insert("shell.theme_hc".to_string());
+            }
+            AppTheme::System => {}
+        }
+        set
+    }
+
+    fn current_active_tool_cmd(&self) -> Option<String> {
+        let tool = self.canvas.tools.active.as_ref()?;
+        let cmd = match tool {
+            CanvasTool::Draw { kind, .. } => match kind {
+                DrawToolKind::Line => "draw.line",
+                DrawToolKind::Polyline => "draw.polyline",
+                DrawToolKind::SplineCurve => "draw.curve",
+                DrawToolKind::Rect => "draw.rect",
+                DrawToolKind::RoundRect => "draw.round_rect",
+                DrawToolKind::Circle => "draw.circle",
+                DrawToolKind::Circle3Pt => "draw.circle_3pt",
+                DrawToolKind::Arc3Pt => "draw.arc_3pt",
+                DrawToolKind::ScanArc => "draw.scan_arc",
+                DrawToolKind::Ellipse => "draw.ellipse",
+                DrawToolKind::Polygon => "draw.polygon",
+                DrawToolKind::Point => "draw.point",
+                DrawToolKind::Star => "draw.star",
+            },
+            CanvasTool::Place { .. } => "draw.text",
+            CanvasTool::Measure { .. } => "tool.measure",
+            CanvasTool::EditPick { kind, .. } => match kind {
+                EditPickKind::Trim => "geom.trim",
+                EditPickKind::Extend => "geom.extend",
+                EditPickKind::Split => "geom.split",
+            },
+            CanvasTool::CraftPick { kind, .. } => match kind {
+                CraftPickKind::StartPoint => "craft.start_point",
+                CraftPickKind::LeadManual => "craft.lead_manual",
+                CraftPickKind::Bridge => "tool.bridge",
+                CraftPickKind::MicroJointManual => "craft.mj_manual",
+                CraftPickKind::CoolPoint => "craft.cool_manual",
+                CraftPickKind::Segment => "craft.segment",
+                CraftPickKind::HomeRef => "craft.home_ref",
+            },
+            CanvasTool::ManualSort { .. } => "sort.manual",
+        };
+        Some(cmd.to_string())
+    }
+
+    fn sync_undo_redo_labels(&mut self) {
+        let undo_lbl = self
+            .undo_stack
+            .can_undo()
+            .then(|| self.undo_labels.last().cloned())
+            .flatten();
+        let redo_lbl = self
+            .undo_stack
+            .can_redo()
+            .then(|| self.redo_labels.last().cloned())
+            .flatten();
+        self.shell.menu_bar.undo_label = undo_lbl.clone();
+        self.shell.menu_bar.redo_label = redo_lbl.clone();
+        self.shell.toolbar.undo_label = undo_lbl.clone();
+        self.shell.toolbar.redo_label = redo_lbl.clone();
+        self.shell.ribbon.undo_label = undo_lbl;
+        self.shell.ribbon.redo_label = redo_lbl;
+    }
+
+    fn populate_scene_toolpath(&mut self) {
+        let overlay = &mut self.canvas.scene.toolpath;
+        overlay.segments.clear();
+        overlay.marks.clear();
+        overlay.max_kerf_mm = 0.0;
+        let mut prev_end: Option<[f64; 2]> = None;
+        let mut order = 0usize;
+        for (pi, part) in self.document.parts.iter().enumerate() {
+            let kerf = part.craft.kerf_width.max(0.0);
+            if kerf > overlay.max_kerf_mm {
+                overlay.max_kerf_mm = kerf;
+            }
+            for (ci, contour) in part.contours.iter().enumerate() {
+                if contour.segments.is_empty() {
+                    continue;
+                }
+                let start_pt = contour.segments[0].start();
+                let start_xy = [start_pt.x, start_pt.y];
+                let end_pt = contour.segments.last().unwrap().end();
+                let end_xy = [end_pt.x, end_pt.y];
+                if let Some(pe) = prev_end {
+                    let dx = start_xy[0] - pe[0];
+                    let dy = start_xy[1] - pe[1];
+                    if dx * dx + dy * dy > 1e-6 {
+                        overlay.segments.push(ToolpathSegment {
+                            role: ToolpathRole::Rapid,
+                            seg: CanvasSegment::line(pe, start_xy),
+                            kerf_mm: 0.0,
+                        });
+                    }
+                }
+                let (dir_x, dir_y) = match &contour.segments[0] {
+                    Segment::Line(l) => {
+                        let vx = l.end.x - l.start.x;
+                        let vy = l.end.y - l.start.y;
+                        let len = vx.hypot(vy).max(1e-9);
+                        (vx / len, vy / len)
+                    }
+                    Segment::Arc(a) => {
+                        let dx = a.start.x - a.center.x;
+                        let dy = a.start.y - a.center.y;
+                        let (tx, ty) = if a.ccw { (-dy, dx) } else { (dy, -dx) };
+                        let len = tx.hypot(ty).max(1e-9);
+                        (tx / len, ty / len)
+                    }
+                };
+                let pierce = if part.craft.lead_in.kind > 0 && part.craft.lead_in.length > 0.0 {
+                    let ang = part.craft.lead_in.angle_deg.to_radians();
+                    let px = start_xy[0]
+                        - part.craft.lead_in.length * (dir_x * ang.cos() - dir_y * ang.sin());
+                    let py = start_xy[1]
+                        - part.craft.lead_in.length * (dir_x * ang.sin() + dir_y * ang.cos());
+                    overlay.segments.push(ToolpathSegment {
+                        role: ToolpathRole::LeadIn,
+                        seg: CanvasSegment::line([px, py], start_xy),
+                        kerf_mm: kerf,
+                    });
+                    [px, py]
+                } else {
+                    start_xy
+                };
+                for seg in &contour.segments {
+                    let cs = match seg {
+                        Segment::Line(l) => {
+                            CanvasSegment::line([l.start.x, l.start.y], [l.end.x, l.end.y])
+                        }
+                        Segment::Arc(a) => CanvasSegment::arc(
+                            [a.start.x, a.start.y],
+                            [a.end.x, a.end.y],
+                            [a.center.x, a.center.y],
+                            a.ccw,
+                        ),
+                    };
+                    overlay.segments.push(ToolpathSegment {
+                        role: ToolpathRole::Cut,
+                        seg: cs,
+                        kerf_mm: kerf,
+                    });
+                }
+                if part.craft.lead_out.kind > 0 && part.craft.lead_out.length > 0.0 {
+                    let ex = end_xy[0] + dir_x * part.craft.lead_out.length;
+                    let ey = end_xy[1] + dir_y * part.craft.lead_out.length;
+                    overlay.segments.push(ToolpathSegment {
+                        role: ToolpathRole::LeadOut,
+                        seg: CanvasSegment::line(end_xy, [ex, ey]),
+                        kerf_mm: kerf,
+                    });
+                }
+                overlay.marks.push(ToolpathMark {
+                    part_index: pi,
+                    contour_index: ci,
+                    pierce,
+                    start: start_xy,
+                    direction: [dir_x, dir_y],
+                    lead_length_mm: part.craft.lead_in.length.max(0.0),
+                    lead_direction: (part.craft.lead_in.kind > 0
+                        && part.craft.lead_in.length > 0.0)
+                        .then_some([start_xy[0] - pierce[0], start_xy[1] - pierce[1]]),
+                    cut_order: order,
+                });
+                prev_end = Some(end_xy);
+                order += 1;
+            }
+        }
+    }
+
+    fn resolve_file_dialog(
+        &mut self,
+        title: &str,
+        mode: FileDialogMode,
+        filters: &[FileFilter],
+        tag: &str,
+    ) -> Option<Vec<PathBuf>> {
+        self.file_dialogs.resolve_or_open(
+            &mut self.file_dialog_queue,
+            self.config.enable_native_os_dialogs,
+            self.config.enable_native_os_dialogs,
+            title,
+            mode,
+            filters,
+            tag,
+        )
+    }
+
+    fn resolve_single_file_dialog(
+        &mut self,
+        title: &str,
+        mode: FileDialogMode,
+        filters: &[FileFilter],
+        tag: &str,
+    ) -> Option<PathBuf> {
+        self.resolve_file_dialog(title, mode, filters, tag)
+            .and_then(|mut v| {
+                if v.is_empty() {
+                    None
+                } else {
+                    Some(v.remove(0))
+                }
+            })
+    }
+
+    fn prompt_unsaved_changes(&mut self, action: PendingUnsavedAction) {
+        let doc_name = self
+            .current_file
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("Untitled")
+            .to_string();
+        self.dialogs.unsaved_changes.document_name = doc_name;
+        self.dialogs.unsaved_changes.open = true;
+        self.pending_unsaved_action = Some(action);
+        self.open_modal(ActiveModal::UnsavedChanges);
+    }
+
+    fn perform_file_new_unlocked(&mut self) {
+        let before = self.document.clone();
+        self.document = Document::default();
+        self.current_file = None;
+        self.push_undo_snapshot("New document", before);
+        self.undo_stack.mark_saved();
+        self.dirty = false;
+        self.sync_document_to_scene();
+        self.push_log("New document initialized.");
+    }
+
+    fn open_document_path_now(&mut self, path: &Path) -> bool {
+        match self.load_document_from_path(path) {
+            Ok(doc) => {
+                let before = self.document.clone();
+                self.document = doc;
+                self.current_file = Some(path.to_path_buf());
+                self.push_undo_snapshot("Open file", before);
+                self.undo_stack.mark_saved();
+                self.dirty = false;
+                self.sync_document_to_scene();
+                self.record_recent_file(path);
+                self.push_log(format!(
+                    "Opened {} ({} part(s)).",
+                    path.display(),
+                    self.document.parts.len()
+                ));
+                true
+            }
+            Err(e) => {
+                self.push_log(format!("Failed opening {}: {e}", path.display()));
+                false
+            }
+        }
+    }
+
+    fn execute_pending_unsaved_action(&mut self, action: PendingUnsavedAction) {
+        match action {
+            PendingUnsavedAction::FileNew => self.perform_file_new_unlocked(),
+            PendingUnsavedAction::FileOpen => {
+                if let Some(path) = self.resolve_single_file_dialog(
+                    "Open Drawing or Project",
+                    FileDialogMode::OpenSingle,
+                    &[
+                        FileFilter::new(
+                            "rslaser projects & CAD",
+                            &["rsz", "chf", "dxf", "svg", "nc", "gcode"],
+                        ),
+                        FileFilter::new("All files", &["*"]),
+                    ],
+                    "file.open",
+                ) {
+                    self.open_document_path_now(&path);
+                }
+            }
+            PendingUnsavedAction::OpenRecent(path) => {
+                self.open_document_path_now(&path);
+            }
+            PendingUnsavedAction::AppExit => {
+                self.pending_viewport_commands.push(ViewportCommand::Close);
+            }
+        }
+    }
+
+    fn request_open_recent(&mut self, path: PathBuf) {
+        if self.dirty {
+            self.prompt_unsaved_changes(PendingUnsavedAction::OpenRecent(path));
+        } else {
+            self.open_document_path_now(&path);
+        }
+    }
+
+    fn record_completed_production_job(&mut self, duration_s: f64, ok: bool, reason: &str) {
+        let mut cut_mm = 0.0;
+        let mut move_mm = 0.0;
+        let mut pierces = 0u32;
+        let mut prev_end: Option<Point> = None;
+        for part in &self.document.parts {
+            for c in &part.contours {
+                if c.segments.is_empty() {
+                    continue;
+                }
+                let st = c.segments[0].start();
+                if let Some(pe) = prev_end {
+                    move_mm += pe.dist_to(st);
+                }
+                cut_mm += c.length();
+                pierces = pierces.saturating_add(1);
+                prev_end = Some(c.segments.last().unwrap().end());
+            }
+        }
+        let bb = self.document.bbox();
+        let mat = self
+            .document
+            .extra
+            .get("loaded_material")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let thk = self
+            .document
+            .extra
+            .get("loaded_thickness_mm")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let name = if let Some(ref p) = self.current_file
+            && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+            && !stem.is_empty()
+        {
+            stem.to_string()
+        } else if self.document.parts.len() == 1 && !self.document.parts[0].name.is_empty() {
+            self.document.parts[0].name.clone()
+        } else if let Some(first) = self.document.parts.first()
+            && !first.name.is_empty()
+        {
+            format!("{} ({} parts)", first.name, self.document.parts.len())
+        } else {
+            "Untitled Job".to_string()
+        };
+        let end_s = now_unix_s();
+        let start_s = if self.active_job_started_s > 0.0 {
+            self.active_job_started_s
+        } else {
+            (end_s - duration_s.max(0.0)).max(0.0)
+        };
+        let rec = ProductionRecord {
+            start: start_s,
+            end: end_s,
+            name,
+            path: self
+                .current_file
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            mode: if self.active_job_mode.is_empty() {
+                "process".to_string()
+            } else {
+                self.active_job_mode.clone()
+            },
+            ok,
+            reason: reason.to_string(),
+            duration_s: duration_s.max(0.0),
+            est_s: duration_s.max(0.0),
+            cut_m: cut_mm / 1000.0,
+            move_m: move_mm / 1000.0,
+            pierces,
+            width_mm: if bb.width().is_finite() {
+                bb.width().max(0.0)
+            } else {
+                0.0
+            },
+            height_mm: if bb.height().is_finite() {
+                bb.height().max(0.0)
+            } else {
+                0.0
+            },
+            material: mat,
+            thickness_mm: thk,
+            utilisation: self.sheet_view.utilisation as f64,
+            queue_id: String::new(),
+            sheet_no: 0,
+            remnant_id: String::new(),
+            alarms: 0,
+            cost: None,
+            orders: Vec::new(),
+            source: RunSource::Real,
+        };
+        if let Some(ref dir) = self.config.data_dir {
+            if let Ok(root_ledger) = Ledger::open(dir) {
+                let _ = root_ledger.append_job(&rec);
+            }
+            if let Some(ref report_ledger) = self.report_ui.ledger {
+                let _ = report_ledger.append_job(&rec);
+            } else if let Ok(rl) = Ledger::open(dir.join("Report")) {
+                let _ = rl.append_job(&rec);
+                self.report_ui.ledger = Some(rl);
+            }
+            self.report_ui.recompute(
+                self.workspaces.report.real_sources_only,
+                self.workspaces.report.period_days,
+                &mut self.day_chart,
+            );
+        }
+    }
+
+    fn handle_job_finished(&mut self, mode: &str, ok: bool, reason: &str, duration_s: f64) {
+        let was_running = matches!(
+            self.safety.safety_state,
+            SafetyState::Running { .. } | SafetyState::Paused { .. }
+        );
+        if !matches!(
+            self.safety.safety_state,
+            SafetyState::Fault(_) | SafetyState::Offline { .. }
+        ) {
+            self.safety.safety_state = SafetyState::Disarmed;
+        }
+        self.safety.hold_to_fire.armed = false;
+        self.run_canvas.laser_firing = false;
+        self.run_cockpit.laser_firing = false;
+        self.progress = if ok { 1.0 } else { self.progress };
+        self.run_cockpit.job_progress = self.progress as f64;
+        let is_frame = mode.eq_ignore_ascii_case("frame");
+        let is_dry = mode.eq_ignore_ascii_case("dry") || mode.eq_ignore_ascii_case("dry_run");
+        if is_frame {
+            self.practice_framed = true;
+        } else if is_dry {
+            self.practice_dry_ran = true;
+        }
+        if self.active_job_is_cut && !is_frame && !is_dry {
+            self.practice_cut_completed = true;
+            self.active_job_is_cut = false;
+            self.record_completed_production_job(duration_s, ok, reason);
+            if ok && !self.job_queue.entries().is_empty() {
+                let _ = self.job_queue.confirm_next_sheet();
+                let _ = self.job_queue.save();
+            }
+        }
+        if was_running || !reason.is_empty() {
+            self.push_log(format!("Job finished ({mode}, ok={ok}): {reason}"));
+        }
+    }
+
+    fn drain_machine_events(&mut self, m_state: &rslaser_machine::MachineState) {
+        let mut drained = Vec::new();
+        while let Ok(ev) = self.machine_event_rx.try_recv() {
+            drained.push(ev);
+        }
+        let mut saw_finish = false;
+        for ev in drained {
+            match ev {
+                MachineEvent::JobFinished {
+                    mode,
+                    ok,
+                    reason,
+                    duration_s,
+                    ..
+                } => {
+                    saw_finish = true;
+                    self.handle_job_finished(&mode, ok, &reason, duration_s);
+                }
+                MachineEvent::AlarmRaised { alarms, .. } => {
+                    if let Some(first) = alarms.first() {
+                        self.push_log(format!("Alarm raised: {first}"));
+                    }
+                }
+                MachineEvent::LinkLost { reason, .. } => {
+                    self.safety.safety_state = SafetyState::Offline {
+                        latched_fault: None,
+                    };
+                    self.push_log(format!("Link lost: {reason}"));
+                }
+                MachineEvent::HomingDone { ok } => {
+                    self.push_log(if ok {
+                        "Homing completed."
+                    } else {
+                        "Homing failed."
+                    });
+                }
+                _ => {}
+            }
+        }
+        // Fallback transition if controller completed synchronously between polls.
+        if !saw_finish
+            && matches!(self.safety.safety_state, SafetyState::Running { .. })
+            && !self.machine_controller.job_active()
+            && m_state.progress >= 1.0
+        {
+            let mode = if self.active_job_mode.is_empty() {
+                "process".to_string()
+            } else {
+                self.active_job_mode.clone()
+            };
+            self.handle_job_finished(&mode, true, "done", m_state.elapsed_s);
+        }
+    }
+
+    fn drain_canvas_edits(&mut self) {
+        let edits = self.canvas.take_pending_edits();
+        if !edits.is_empty() {
+            for edit in edits {
+                match edit {
+                    CanvasEdit::Translate {
+                        part_ids,
+                        dx_mm,
+                        dy_mm,
+                        coalesced_key,
+                    } => {
+                        if dx_mm.abs() <= 1e-12 && dy_mm.abs() <= 1e-12 {
+                            continue;
+                        }
+                        let before = self.document.clone();
+                        let idxs: Vec<usize> = self
+                            .document
+                            .parts
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(idx, part)| {
+                                let id = if part.uid == 0 {
+                                    (idx + 1) as u64
+                                } else {
+                                    part.uid
+                                };
+                                part_ids.contains(&id).then_some(idx)
+                            })
+                            .collect();
+                        if !idxs.is_empty() {
+                            rslaser_ops::document::translate(
+                                &mut self.document,
+                                &idxs,
+                                dx_mm,
+                                dy_mm,
+                            );
+                            let label = if coalesced_key == Some("nudge") {
+                                "Nudge Parts"
+                            } else {
+                                "Move Parts"
+                            };
+                            if let Some(mk) = coalesced_key {
+                                self.push_coalesced_undo_snapshot(label, before, mk);
+                            } else {
+                                self.push_undo_snapshot(label, before);
+                            }
+                            self.sync_document_preserving_view();
+                        }
+                    }
+                    CanvasEdit::Scale {
+                        part_ids,
+                        anchor_mm,
+                        sx,
+                        sy,
+                    } => {
+                        let before = self.document.clone();
+                        let idxs: Vec<usize> = self
+                            .document
+                            .parts
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, p)| {
+                                let id = if p.uid == 0 { (i + 1) as u64 } else { p.uid };
+                                part_ids.contains(&id).then_some(i)
+                            })
+                            .collect();
+                        if !idxs.is_empty() {
+                            scale(
+                                &mut self.document,
+                                &idxs,
+                                sx,
+                                sy,
+                                Point::new(anchor_mm[0], anchor_mm[1]),
+                            );
+                            self.push_undo_snapshot("Resize Parts", before);
+                            self.sync_document_preserving_view();
+                        }
+                    }
+                    CanvasEdit::Rotate {
+                        part_ids,
+                        center_mm,
+                        angle_rad,
+                    } => {
+                        let before = self.document.clone();
+                        let idxs: Vec<usize> = self
+                            .document
+                            .parts
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, p)| {
+                                let id = if p.uid == 0 { (i + 1) as u64 } else { p.uid };
+                                part_ids.contains(&id).then_some(i)
+                            })
+                            .collect();
+                        if !idxs.is_empty() {
+                            rotate(
+                                &mut self.document,
+                                &idxs,
+                                angle_rad.to_degrees(),
+                                Point::new(center_mm[0], center_mm[1]),
+                            );
+                            self.push_undo_snapshot("Rotate Parts", before);
+                            self.sync_document_preserving_view();
+                        }
+                    }
+                    CanvasEdit::MoveVertex {
+                        part_id,
+                        contour_index,
+                        segment_index,
+                        is_arc_mid,
+                        new_pos_mm,
+                    } => {
+                        let before = self.document.clone();
+                        let mut changed = false;
+                        if let Some((pi, _)) =
+                            self.document.parts.iter().enumerate().find(|(i, p)| {
+                                (if p.uid == 0 { (*i + 1) as u64 } else { p.uid }) == part_id
+                            })
+                            && let Some(contour) =
+                                self.document.parts[pi].contours.get_mut(contour_index)
+                            && segment_index < contour.segments.len()
+                        {
+                            let np = Point::new(new_pos_mm[0], new_pos_mm[1]);
+                            let nseg = contour.segments.len();
+                            if is_arc_mid {
+                                if let Segment::Arc(ref mut a) = contour.segments[segment_index] {
+                                    let p0 = a.start;
+                                    let p2 = a.end;
+                                    let ax = 2.0
+                                        * (p0.x * (np.y - p2.y)
+                                            + np.x * (p2.y - p0.y)
+                                            + p2.x * (p0.y - np.y));
+                                    if ax.abs() > 1e-6 {
+                                        let p0_sq = p0.x * p0.x + p0.y * p0.y;
+                                        let p1_sq = np.x * np.x + np.y * np.y;
+                                        let p2_sq = p2.x * p2.x + p2.y * p2.y;
+                                        let cx = (p0_sq * (np.y - p2.y)
+                                            + p1_sq * (p2.y - p0.y)
+                                            + p2_sq * (p0.y - np.y))
+                                            / ax;
+                                        let cy = (p0_sq * (p2.x - np.x)
+                                            + p1_sq * (p0.x - p2.x)
+                                            + p2_sq * (np.x - p0.x))
+                                            / ax;
+                                        a.center = Point::new(cx, cy);
+                                        changed = true;
+                                    }
+                                }
+                            } else {
+                                match &mut contour.segments[segment_index] {
+                                    Segment::Line(l) => l.start = np,
+                                    Segment::Arc(a) => a.start = np,
+                                }
+                                let prev_i = if segment_index == 0 && contour.closed {
+                                    Some(nseg - 1)
+                                } else {
+                                    segment_index.checked_sub(1)
+                                };
+                                if let Some(pi_s) = prev_i {
+                                    match &mut contour.segments[pi_s] {
+                                        Segment::Line(l) => l.end = np,
+                                        Segment::Arc(a) => a.end = np,
+                                    }
+                                }
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            self.push_undo_snapshot("Move Node", before);
+                            self.sync_document_preserving_view();
+                        }
+                    }
+                    CanvasEdit::DeleteVertex {
+                        part_id,
+                        contour_index,
+                        segment_index,
+                    } => {
+                        let before = self.document.clone();
+                        let mut changed = false;
+                        if let Some((pi, _)) =
+                            self.document.parts.iter().enumerate().find(|(i, p)| {
+                                (if p.uid == 0 { (*i + 1) as u64 } else { p.uid }) == part_id
+                            })
+                            && let Some(contour) =
+                                self.document.parts[pi].contours.get_mut(contour_index)
+                            && contour.segments.len() > 2
+                            && segment_index < contour.segments.len()
+                        {
+                            let end_pt = contour.segments[segment_index].end();
+                            let nseg = contour.segments.len();
+                            let prev_i = if segment_index == 0 && contour.closed {
+                                Some(nseg - 1)
+                            } else {
+                                segment_index.checked_sub(1)
+                            };
+                            if let Some(prev_idx) = prev_i {
+                                let start_pt = contour.segments[prev_idx].start();
+                                contour.segments[prev_idx] =
+                                    Segment::Line(Line::new(start_pt, end_pt));
+                            }
+                            contour.segments.remove(segment_index);
+                            changed = true;
+                        }
+                        if changed {
+                            self.push_undo_snapshot("Delete Node", before);
+                            self.sync_document_preserving_view();
+                        }
+                    }
+                    CanvasEdit::InsertVertex {
+                        part_id,
+                        contour_index,
+                        segment_index,
+                        pos_mm,
+                    } => {
+                        let before = self.document.clone();
+                        let mut changed = false;
+                        if let Some((pi, _)) =
+                            self.document.parts.iter().enumerate().find(|(i, p)| {
+                                (if p.uid == 0 { (*i + 1) as u64 } else { p.uid }) == part_id
+                            })
+                            && let Some(contour) =
+                                self.document.parts[pi].contours.get_mut(contour_index)
+                            && segment_index < contour.segments.len()
+                        {
+                            let p_mid = Point::new(pos_mm[0], pos_mm[1]);
+                            let p0 = contour.segments[segment_index].start();
+                            let p1 = contour.segments[segment_index].end();
+                            contour.segments[segment_index] = Segment::Line(Line::new(p0, p_mid));
+                            contour
+                                .segments
+                                .insert(segment_index + 1, Segment::Line(Line::new(p_mid, p1)));
+                            changed = true;
+                        }
+                        if changed {
+                            self.push_undo_snapshot("Insert Node", before);
+                            self.sync_document_preserving_view();
+                        }
+                    }
+                }
+            }
+        }
+        let ctx_cmds = self.canvas.take_pending_context_commands();
+        for cmd in ctx_cmds {
+            match cmd.as_str() {
+                "edit.duplicate" => {
+                    let before = self.document.clone();
+                    let start_idx = self.document.parts.len();
+                    let dupes: Vec<Part> = self
+                        .document
+                        .parts
+                        .iter()
+                        .filter(|p| p.selected)
+                        .map(|p| {
+                            let mut np = p.clone();
+                            np.uid = 0;
+                            np.selected = true;
+                            np
+                        })
+                        .collect();
+                    if !dupes.is_empty() {
+                        for p in &mut self.document.parts {
+                            p.selected = false;
+                        }
+                        self.document.parts.extend(dupes);
+                        let new_idxs: Vec<usize> = (start_idx..self.document.parts.len()).collect();
+                        rslaser_ops::document::translate(&mut self.document, &new_idxs, 10.0, 10.0);
+                        self.push_undo_snapshot("Duplicate Parts", before);
+                        self.sync_document_preserving_view();
+                        self.push_log("Duplicated selected part(s).");
+                    }
+                }
+                "view.zoom_selection" => {
+                    let mut min_x = f64::INFINITY;
+                    let mut min_y = f64::INFINITY;
+                    let mut max_x = f64::NEG_INFINITY;
+                    let mut max_y = f64::NEG_INFINITY;
+                    for p in self.document.parts.iter().filter(|p| p.selected) {
+                        let bb = p.bbox();
+                        if bb.min.x.is_finite() {
+                            min_x = min_x.min(bb.min.x);
+                            min_y = min_y.min(bb.min.y);
+                            max_x = max_x.max(bb.max.x);
+                            max_y = max_y.max(bb.max.y);
+                        }
+                    }
+                    if min_x.is_finite() && max_x >= min_x {
+                        self.canvas.camera.center_mm =
+                            [0.5 * (min_x + max_x), 0.5 * (min_y + max_y)];
+                        let vw = self.canvas.camera.viewport_logical[0].max(1.0);
+                        let vh = self.canvas.camera.viewport_logical[1].max(1.0);
+                        let w = (max_x - min_x).max(1.0);
+                        let h = (max_y - min_y).max(1.0);
+                        self.canvas.camera.scale = ((vw * 0.8) / w).min((vh * 0.8) / h).max(0.01);
+                        self.canvas.camera.fit_mode = None;
+                    } else {
+                        self.canvas.fit_drawing(28.0);
+                    }
+                    self.push_log("Zoomed to selection.");
+                }
+                other => {
+                    self.dispatch_command(other);
+                }
+            }
+        }
+    }
+
+    fn handle_file_modal_result(&mut self, tag: &str, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        self.file_dialog_queue.extend(paths);
+        match tag {
+            "report.export_csv" => {
+                self.apply_nest_orders_report_action(NestOrdersReportAction::ExportReportCsv);
+            }
+            "report.export_days_csv" => {
+                self.apply_nest_orders_report_action(NestOrdersReportAction::ExportReportDaysCsv);
+            }
+            "report.export_alarms_csv" => {
+                self.apply_nest_orders_report_action(NestOrdersReportAction::ExportReportAlarmsCsv);
+            }
+            "report.export_pdf" => {
+                self.apply_nest_orders_report_action(NestOrdersReportAction::ExportReportPdf);
+            }
+            "orders.export_csv" => {
+                self.apply_nest_orders_report_action(NestOrdersReportAction::ExportOrdersCsv);
+            }
+            "bitmap.open" => {
+                if let Some(path) = self.pop_file_dialog_path() {
+                    if let Err(e) = self.dialogs.bitmap.load_image_from_path(&path) {
+                        let _ = load_image(&path);
+                        self.push_log(format!("Failed loading bitmap: {e}"));
+                    } else {
+                        self.push_log(format!("Loaded bitmap {}.", path.display()));
+                    }
+                }
+            }
+            "wizard.browse_xml" => {
+                if let Some(xml_path) = self.pop_file_dialog_path() {
+                    let _ = self.dialogs.settings_import.load_xml(&xml_path);
+                    for wiz in &mut self.dialogs.wizards {
+                        if wiz.kind == WizardKind::SettingsImport {
+                            let _ = wiz.load_xml_file(&xml_path);
+                        }
+                    }
+                    self.push_log(format!("Loaded XML from {}.", xml_path.display()));
+                }
+            }
+            "param.restore_file" => {
+                if let Some(xml_path) = self.pop_file_dialog_path()
+                    && let Ok(bytes) = std::fs::read(&xml_path)
+                    && let Ok(xf) = XmlParamFile::from_bytes(&bytes)
+                {
+                    let n = self.machine_tabs.params.import_xml_file(&xf);
+                    self.push_log(format!(
+                        "Imported {n} parameter(s) from {}.",
+                        xml_path.display()
+                    ));
+                }
+            }
+            "file.open_direct" => {
+                if let Some(path) = self.pop_file_dialog_path() {
+                    self.open_document_path_now(&path);
+                }
+            }
+            cmd_tag => {
+                self.dispatch_command(cmd_tag);
+            }
+        }
+    }
+
+    fn export_nest_summary_pdf_to_path(&self, path: &Path) -> Result<(), String> {
+        let mut sheet_rows = Vec::new();
+        let mut total_placed = 0usize;
+        let mut total_util = 0.0;
+        let mut cut_length_mm = 0.0;
+        let mut pierces = 0usize;
+        for (i, layout) in self.nest_job.result.layouts.iter().enumerate() {
+            let sh = self
+                .nest_job
+                .sheets
+                .iter()
+                .find(|s| s.id == layout.sheet_id)
+                .or_else(|| self.nest_job.sheets.first());
+            let (sname, w, h) = sh
+                .map(|s| (s.name.clone(), s.width, s.height))
+                .unwrap_or_else(|| {
+                    (
+                        format!("Sheet {}", i + 1),
+                        self.workspaces.nest.sheet_width_mm,
+                        self.workspaces.nest.sheet_height_mm,
+                    )
+                });
+            let util = layout.utilization;
+            total_placed += layout.placements.len();
+            total_util += util;
+            for pl in &layout.placements {
+                if let Some(np) = self.nest_job.parts.iter().find(|p| p.id == pl.part_id) {
+                    for mp in &np.parts {
+                        for c in &mp.contours {
+                            cut_length_mm += c.length();
+                            pierces += 1;
+                        }
+                    }
+                }
+            }
+            sheet_rows.push(NestSheetPdfRow {
+                sheet_name: sname,
+                width_mm: w,
+                height_mm: h,
+                placed_parts: layout.placements.len(),
+                utilisation: util,
+            });
+        }
+        if sheet_rows.is_empty() {
+            for sh in &self.nest_job.sheets {
+                sheet_rows.push(NestSheetPdfRow {
+                    sheet_name: sh.name.clone(),
+                    width_mm: sh.width,
+                    height_mm: sh.height,
+                    placed_parts: 0,
+                    utilisation: 0.0,
+                });
+            }
+        }
+        let avg_util = if !self.nest_job.result.layouts.is_empty() {
+            total_util / (self.nest_job.result.layouts.len() as f64)
+        } else {
+            self.sheet_view.utilisation as f64
+        };
+        let total_requested: usize = self.nest_job.parts.iter().map(|p| p.quantity).sum();
+        let total_placed_map: usize = self.nest_job.result.placed.values().sum();
+        let total_unplaced = total_requested.saturating_sub(total_placed_map.max(total_placed));
+        let input = NestSummaryPdfInput {
+            job_name: self
+                .last_nest_path
+                .as_ref()
+                .and_then(|p| p.file_stem())
+                .and_then(|s| s.to_str())
+                .unwrap_or("Nest Job")
+                .to_string(),
+            material: self.nest_ctrl.material.clone(),
+            thickness_mm: self.nest_ctrl.thickness_mm,
+            engine: format!("{:?}", self.nest_ctrl.exec_config.engine),
+            total_placed,
+            total_unplaced,
+            avg_utilisation: avg_util,
+            cut_length_mm,
+            pierces,
+            elapsed_s: self
+                .nest_ctrl
+                .last_report
+                .as_ref()
+                .map(|r| r.elapsed_s)
+                .unwrap_or(0.0),
+            sheets: sheet_rows,
+        };
+        let options = ProductionReportOptions {
+            title: "rslaser Nest Summary".to_string(),
+            author: "rslaser".to_string(),
+            ..ProductionReportOptions::default()
+        };
+        let bytes = render_nest_summary_pdf(&input, &options).map_err(|e| e.to_string())?;
+        std::fs::write(path, bytes).map_err(|e| e.to_string())
+    }
+
+    fn export_all_nest_sheets(&self, dir: &Path) -> Result<usize, String> {
+        let mut count = 0usize;
+        for idx in 0..self.nest_job.result.layouts.len() {
+            let doc = apply_nest_sheet(
+                &self.nest_job,
+                &self.nest_job.result,
+                Some(idx),
+                false,
+                None,
+            );
+            let out = dir.join(format!("sheet_{:02}.rsz", idx + 1));
+            save_project(&out, &Project::new(doc)).map_err(|e| e.to_string())?;
+            count += 1;
+        }
+        Ok(count)
     }
 
     pub fn from_creation_context(cc: &mut eframe::CreationContext<'_>, config: AppConfig) -> Self {
@@ -888,6 +2357,7 @@ impl RslaserApp {
             cp.selected = dp.selected;
         }
         self.canvas.scene.mark_static_dirty();
+        self.populate_scene_toolpath();
         self.sync_part_list_from_document();
         self.run_canvas_data.sync_from_document(&self.document);
         self.refresh_tech_form(false);
@@ -901,6 +2371,7 @@ impl RslaserApp {
         scene.parts = self.doc_to_canvas_parts();
         scene.mark_static_dirty();
         self.canvas.set_scene(scene);
+        self.populate_scene_toolpath();
         self.sync_part_list_from_document();
         self.run_canvas_data.sync_from_document(&self.document);
         self.refresh_tech_form(false);
@@ -916,18 +2387,59 @@ impl RslaserApp {
     }
 
     fn push_undo_snapshot(&mut self, label: impl Into<String>, before: Document) {
+        let label_s = label.into();
         let after = self.document.clone();
         let cost = Self::doc_edit_cost(&before) + Self::doc_edit_cost(&after);
         self.undo_stack
             .push(UndoCommand::ReplaceDocument(ReplaceDocument {
-                label: label.into(),
+                label: label_s.clone(),
                 before: Arc::new(before),
                 after: Arc::new(after),
                 cost_bytes: cost,
             }));
+        self.undo_labels.push(label_s);
+        let max_steps = self.undo_stack.max_steps();
+        while self.undo_labels.len() > max_steps {
+            self.undo_labels.remove(0);
+        }
+        self.redo_labels.clear();
+        self.last_undo_merge_key = None;
         self.dirty = true;
-        self.shell.menu_bar.undo_label =
-            self.undo_stack.can_undo().then(|| "Last edit".to_string());
+        self.sync_undo_redo_labels();
+    }
+
+    fn push_coalesced_undo_snapshot(
+        &mut self,
+        label: impl Into<String>,
+        before: Document,
+        merge_key: &str,
+    ) {
+        let label_s = label.into();
+        if self.last_undo_merge_key.as_deref() == Some(merge_key) && self.undo_stack.can_undo() {
+            if let Some(UndoCommand::ReplaceDocument(prev)) = self.undo_stack.pop_undo() {
+                let after = self.document.clone();
+                let cost = Self::doc_edit_cost(&prev.before) + Self::doc_edit_cost(&after);
+                self.undo_stack
+                    .push(UndoCommand::ReplaceDocument(ReplaceDocument {
+                        label: label_s.clone(),
+                        before: prev.before,
+                        after: Arc::new(after),
+                        cost_bytes: cost,
+                    }));
+                if let Some(last_lbl) = self.undo_labels.last_mut() {
+                    *last_lbl = label_s;
+                } else {
+                    self.undo_labels.push(label_s);
+                }
+                self.redo_labels.clear();
+                self.last_undo_merge_key = Some(merge_key.to_string());
+                self.dirty = true;
+                self.sync_undo_redo_labels();
+                return;
+            }
+        }
+        self.push_undo_snapshot(label_s, before);
+        self.last_undo_merge_key = Some(merge_key.to_string());
     }
 
     fn undo_edit(&mut self) {
@@ -935,6 +2447,12 @@ impl RslaserApp {
             self.push_log("Nothing to undo.");
             return;
         };
+        let popped_lbl = self
+            .undo_labels
+            .pop()
+            .unwrap_or_else(|| cmd.label().to_string());
+        self.redo_labels.push(popped_lbl);
+        self.last_undo_merge_key = None;
         match cmd {
             UndoCommand::ReplaceDocument(rep) => {
                 self.document = (*rep.before).clone();
@@ -946,6 +2464,7 @@ impl RslaserApp {
                 self.push_log(format!("Undid: {}", cmd.label()));
             }
         }
+        self.sync_undo_redo_labels();
     }
 
     fn redo_edit(&mut self) {
@@ -953,6 +2472,12 @@ impl RslaserApp {
             self.push_log("Nothing to redo.");
             return;
         };
+        let popped_lbl = self
+            .redo_labels
+            .pop()
+            .unwrap_or_else(|| cmd.label().to_string());
+        self.undo_labels.push(popped_lbl);
+        self.last_undo_merge_key = None;
         match cmd {
             UndoCommand::ReplaceDocument(rep) => {
                 self.document = (*rep.after).clone();
@@ -964,6 +2489,7 @@ impl RslaserApp {
                 self.push_log(format!("Redid: {}", cmd.label()));
             }
         }
+        self.sync_undo_redo_labels();
     }
 
     fn refresh_tech_form(&mut self, force: bool) {
@@ -1129,35 +2655,115 @@ impl RslaserApp {
                     self.push_log("Committed drawn contour(s) to document.");
                 }
                 ToolOutput::CraftPick { kind, point, hit } => {
-                    if let Some(hit) = hit
+                    let resolved_hit = hit.or_else(|| {
+                        let click_pt = Point::new(point[0], point[1]);
+                        let mut best: Option<(usize, usize, f64)> = None;
+                        for (pi, p) in self.document.parts.iter().enumerate() {
+                            for (ci, c) in p.contours.iter().enumerate() {
+                                for seg in &c.segments {
+                                    let d = match seg {
+                                        Segment::Line(l) => {
+                                            let vx = l.end.x - l.start.x;
+                                            let vy = l.end.y - l.start.y;
+                                            let denom = (vx * vx + vy * vy).max(1e-12);
+                                            let t = (((click_pt.x - l.start.x) * vx
+                                                + (click_pt.y - l.start.y) * vy)
+                                                / denom)
+                                                .clamp(0.0, 1.0);
+                                            let px = l.start.x + t * vx;
+                                            let py = l.start.y + t * vy;
+                                            (click_pt.x - px).hypot(click_pt.y - py)
+                                        }
+                                        Segment::Arc(a) => {
+                                            (click_pt.dist_to(a.center) - a.radius()).abs()
+                                        }
+                                    };
+                                    if best.is_none_or(|(_, _, bd)| d < bd) {
+                                        best = Some((pi, ci, d));
+                                    }
+                                }
+                            }
+                        }
+                        best.filter(|(_, _, d)| *d <= 15.0).map(|(pi, ci, _)| {
+                            rslaser_canvas::PickHit {
+                                part_index: pi,
+                                contour_index: ci,
+                                segment_index: 0,
+                                distance_mm: 0.0,
+                            }
+                        })
+                    });
+                    if let Some(hit) = resolved_hit
                         && hit.part_index < self.document.parts.len()
                     {
                         let before = self.document.clone();
+                        let click_pt = Point::new(point[0], point[1]);
                         let part = &mut self.document.parts[hit.part_index];
+                        let (arc_mm, frac) = part
+                            .contours
+                            .get(hit.contour_index)
+                            .map(|c| project_point_onto_contour_arc(c, click_pt))
+                            .unwrap_or((0.0, 0.0));
                         match kind {
                             CraftPickKind::StartPoint => {
-                                part.craft.start_param = Some(0.25);
-                                self.push_undo_snapshot("Set start point", before);
+                                part.craft.start_param = Some(frac);
+                                self.push_undo_snapshot("Set Start Point", before);
+                                self.push_log(format!(
+                                    "Set start point at {arc_mm:.2} mm ({:.1}%).",
+                                    frac * 100.0
+                                ));
                             }
                             CraftPickKind::MicroJointManual => {
-                                part.craft.micro_joints.push(MicroJoint::new(0.5, 0.5));
-                                self.push_undo_snapshot("Add micro-joint", before);
+                                part.craft.micro_joints.push(MicroJoint::new(arc_mm, 0.5));
+                                self.push_undo_snapshot("Add Micro-Joint", before);
+                                self.push_log(format!(
+                                    "Added micro-joint at arc-length {arc_mm:.2} mm."
+                                ));
                             }
                             CraftPickKind::CoolPoint => {
-                                part.craft
-                                    .cool_points
-                                    .push(CoolPoint::Point(Point::new(point[0], point[1])));
-                                self.push_undo_snapshot("Add cool point", before);
+                                part.craft.cool_points.push(CoolPoint::Point(click_pt));
+                                self.push_undo_snapshot("Add Cool Point", before);
+                                self.push_log(format!(
+                                    "Added cool point at ({:.1}, {:.1}).",
+                                    point[0], point[1]
+                                ));
                             }
                             CraftPickKind::LeadManual => {
+                                part.craft.start_param = Some(frac);
                                 part.craft.lead_in.kind = 1;
                                 part.craft.lead_in.length = 3.0;
-                                self.push_undo_snapshot("Manual lead", before);
-                            }
-                            _ => {
+                                self.push_undo_snapshot("Manual Lead", before);
                                 self.push_log(format!(
-                                    "Craft pick {:?} at ({:.1}, {:.1})",
-                                    kind, point[0], point[1]
+                                    "Placed manual lead-in at {arc_mm:.2} mm ({:.1}%).",
+                                    frac * 100.0
+                                ));
+                            }
+                            CraftPickKind::Bridge => {
+                                part.craft.extra.insert(
+                                    "bridge_point".to_string(),
+                                    json!([point[0], point[1], arc_mm]),
+                                );
+                                self.push_undo_snapshot("Add Bridge", before);
+                                self.push_log(format!(
+                                    "Placed bridge reference at ({:.1}, {:.1}).",
+                                    point[0], point[1]
+                                ));
+                            }
+                            CraftPickKind::Segment => {
+                                part.craft
+                                    .extra
+                                    .insert("segment_mark_mm".to_string(), json!(arc_mm));
+                                self.push_undo_snapshot("Segment Mark", before);
+                                self.push_log(format!("Marked contour segment at {arc_mm:.2} mm."));
+                            }
+                            CraftPickKind::HomeRef => {
+                                part.craft
+                                    .extra
+                                    .insert("home_ref".to_string(), json!([point[0], point[1]]));
+                                self.push_undo_snapshot("Set Home Reference", before);
+                                self.push_log(format!(
+                                    "Set home reference at ({:.1}, {:.1}).",
+                                    point[0], point[1]
                                 ));
                             }
                         }
@@ -1168,13 +2774,130 @@ impl RslaserApp {
                     self.push_log(format!("Measured distance: {:.3} mm", m.length));
                 }
                 ToolOutput::ManualSortAssign { order } => {
-                    self.push_log(format!("Manual sort recorded {} contour(s).", order.len()));
+                    if self.canvas.tools.active.is_none() && !order.is_empty() {
+                        let before = self.document.clone();
+                        let mut seen = BTreeSet::new();
+                        let mut ordered_part_idxs = Vec::new();
+                        for &(pi, _) in &order {
+                            if pi < self.document.parts.len() && seen.insert(pi) {
+                                ordered_part_idxs.push(pi);
+                            }
+                        }
+                        for pi in 0..self.document.parts.len() {
+                            if seen.insert(pi) {
+                                ordered_part_idxs.push(pi);
+                            }
+                        }
+                        let new_parts: Vec<Part> = ordered_part_idxs
+                            .iter()
+                            .map(|&pi| self.document.parts[pi].clone())
+                            .collect();
+                        self.document.parts = new_parts;
+                        let mut order_json = Vec::new();
+                        for (new_pi, p) in self.document.parts.iter().enumerate() {
+                            for ci in 0..p.contours.len() {
+                                order_json.push(json!([new_pi, ci]));
+                            }
+                        }
+                        self.document
+                            .extra
+                            .insert("order".to_string(), Value::Array(order_json));
+                        self.manual_sort_snapshot = None;
+                        self.push_undo_snapshot("Manual Sort", before);
+                        self.sync_document_preserving_view();
+                        self.push_log(format!("Applied manual sort ({} contour(s)).", order.len()));
+                    } else {
+                        self.push_log(format!("Manual sort queued {} contour(s).", order.len()));
+                    }
                 }
-                ToolOutput::EditPick { kind, point, .. } => {
-                    self.push_log(format!(
-                        "Edit pick {:?} at ({:.1}, {:.1})",
-                        kind, point[0], point[1]
-                    ));
+                ToolOutput::EditPick { kind, point, hit } => {
+                    if let Some(hit) = hit
+                        && hit.part_index < self.document.parts.len()
+                        && let Some(contour) = self.document.parts[hit.part_index]
+                            .contours
+                            .get(hit.contour_index)
+                            .cloned()
+                    {
+                        let before = self.document.clone();
+                        let click_pt = Point::new(point[0], point[1]);
+                        let mut modified = false;
+                        match kind {
+                            EditPickKind::Trim => {
+                                if contour.segments.len() > 1 {
+                                    let seg_i = hit.segment_index.min(contour.segments.len() - 1);
+                                    let mut next = contour;
+                                    next.segments.remove(seg_i);
+                                    next.closed = false;
+                                    self.document.parts[hit.part_index].contours
+                                        [hit.contour_index] = next;
+                                    self.push_undo_snapshot("Trim Segment", before);
+                                    modified = true;
+                                }
+                            }
+                            EditPickKind::Extend => {
+                                if !contour.segments.is_empty() {
+                                    let mut next = contour;
+                                    let seg_i = hit.segment_index.min(next.segments.len() - 1);
+                                    if let Segment::Line(ref mut l) = next.segments[seg_i] {
+                                        let vx = l.end.x - l.start.x;
+                                        let vy = l.end.y - l.start.y;
+                                        let len = vx.hypot(vy).max(1e-9);
+                                        let ext = 10.0;
+                                        if click_pt.dist_to(l.start) < click_pt.dist_to(l.end) {
+                                            l.start = Point::new(
+                                                l.start.x - (vx / len) * ext,
+                                                l.start.y - (vy / len) * ext,
+                                            );
+                                        } else {
+                                            l.end = Point::new(
+                                                l.end.x + (vx / len) * ext,
+                                                l.end.y + (vy / len) * ext,
+                                            );
+                                        }
+                                        next.closed = false;
+                                        self.document.parts[hit.part_index].contours
+                                            [hit.contour_index] = next;
+                                        self.push_undo_snapshot("Extend Segment", before);
+                                        modified = true;
+                                    }
+                                }
+                            }
+                            EditPickKind::Split => {
+                                if !contour.segments.is_empty() {
+                                    let mut next = contour;
+                                    let seg_i = hit.segment_index.min(next.segments.len() - 1);
+                                    if let Segment::Line(l) = next.segments[seg_i] {
+                                        let vx = l.end.x - l.start.x;
+                                        let vy = l.end.y - l.start.y;
+                                        let denom = (vx * vx + vy * vy).max(1e-12);
+                                        let t = (((click_pt.x - l.start.x) * vx
+                                            + (click_pt.y - l.start.y) * vy)
+                                            / denom)
+                                            .clamp(0.1, 0.9);
+                                        let mid =
+                                            Point::new(l.start.x + t * vx, l.start.y + t * vy);
+                                        next.segments[seg_i] =
+                                            Segment::Line(Line::new(l.start, mid));
+                                        next.segments.insert(
+                                            seg_i + 1,
+                                            Segment::Line(Line::new(mid, l.end)),
+                                        );
+                                        self.document.parts[hit.part_index].contours
+                                            [hit.contour_index] = next;
+                                        self.push_undo_snapshot("Split Segment", before);
+                                        modified = true;
+                                    }
+                                }
+                            }
+                        }
+                        if modified {
+                            self.sync_document_preserving_view();
+                        }
+                        self.push_log(format!(
+                            "Edit pick {:?} at ({:.1}, {:.1})",
+                            kind, point[0], point[1]
+                        ));
+                    }
                 }
                 _ => {}
             }
@@ -1354,25 +3077,20 @@ impl RslaserApp {
     }
 
     fn sync_nest_sheets_with_remnants(&mut self) {
-        if let Some(sheet) = self.nest_job.sheets.first_mut()
-            && !self
-                .nest_ctrl
-                .include_remnant_ids
-                .iter()
-                .any(|rid| sheet.name.contains(rid))
-        {
-            sheet.width = self.workspaces.nest.sheet_width_mm;
-            sheet.height = self.workspaces.nest.sheet_height_mm;
-        } else if self.nest_job.sheets.is_empty() {
+        if self.nest_job.sheets.is_empty() {
             self.nest_job.sheets.push(NestSheet {
                 id: 1,
                 name: "Sheet 1".to_string(),
                 width: self.workspaces.nest.sheet_width_mm,
                 height: self.workspaces.nest.sheet_height_mm,
-                quantity: 1,
+                quantity: self.nest_ctrl.new_sheet_qty.max(1) as usize,
                 boundary: None,
                 holes: Vec::new(),
             });
+        }
+        if let Some(first) = self.nest_job.sheets.first() {
+            self.workspaces.nest.sheet_width_mm = first.width;
+            self.workspaces.nest.sheet_height_mm = first.height;
         }
     }
 
@@ -1381,8 +3099,13 @@ impl RslaserApp {
         self.sync_nest_sheets_with_remnants();
 
         if self.nest_job.parts.is_empty() {
-            self.sheet_view.width_mm = self.workspaces.nest.sheet_width_mm;
-            self.sheet_view.height_mm = self.workspaces.nest.sheet_height_mm;
+            if let Some(first) = self.nest_job.sheets.first() {
+                self.sheet_view.width_mm = first.width;
+                self.sheet_view.height_mm = first.height;
+            } else {
+                self.sheet_view.width_mm = self.workspaces.nest.sheet_width_mm;
+                self.sheet_view.height_mm = self.workspaces.nest.sheet_height_mm;
+            }
             self.sheet_view.utilisation = 0.0;
             self.sheet_view.placed_contours.clear();
             self.nest_ctrl.status_message = "No parts queued for nesting.".to_string();
@@ -1393,14 +3116,6 @@ impl RslaserApp {
         let mut cfg = self.nest_ctrl.exec_config.clone();
         if self.nest_job.parts.iter().any(|p| p.allow_in_hole) {
             cfg.options.allow_part_in_part = true;
-        }
-        // Only override sheet dimensions if user hasn't replaced sheets with remnants/custom multi-sheets.
-        if self.nest_job.sheets.len() == 1
-            && self.nest_job.sheets[0].boundary.is_none()
-            && self.nest_job.sheets[0].holes.is_empty()
-        {
-            self.nest_job.sheets[0].width = self.workspaces.nest.sheet_width_mm;
-            self.nest_job.sheets[0].height = self.workspaces.nest.sheet_height_mm;
         }
 
         match nest_with_control(
@@ -1483,9 +3198,32 @@ impl RslaserApp {
             part_ids.sort();
             let part_sig = format!("sheet:{}:parts:{:?}", layout.sheet_id, part_ids);
             let _ = sig;
+            let rsz_path = if let Some(ref dir) = self.config.data_dir {
+                let qdir = dir.join("queue_sheets");
+                let _ = std::fs::create_dir_all(&qdir);
+                let doc = apply_nest_sheet(
+                    &self.nest_job,
+                    &self.nest_job.result,
+                    Some(idx),
+                    false,
+                    None,
+                );
+                let p = qdir.join(format!(
+                    "nested_sheet_{}_{}.rsz",
+                    idx + 1,
+                    now_unix_s() as u64
+                ));
+                if save_project(&p, &Project::new(doc)).is_ok() {
+                    p.to_string_lossy().to_string()
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
             let entry = QueueEntry::new_pending(
                 format!("Nested Sheet {}", idx + 1),
-                "",
+                rsz_path,
                 self.nest_ctrl.material.clone(),
                 self.nest_ctrl.thickness_mm,
                 1,
@@ -1652,28 +3390,30 @@ impl RslaserApp {
                         self.nest_ctrl.include_remnant_ids.push(remnant_id.clone());
                     }
                     if let Some(rem) = self.remnants_ui.library.get(&remnant_id) {
-                        let next_sid =
-                            self.nest_job.sheets.iter().map(|s| s.id).max().unwrap_or(0) + 1;
-                        let ns = remnant_to_nest_sheet(rem, next_sid);
-                        let (w, h) = rem.size_mm();
-                        self.workspaces.nest.sheet_width_mm = w;
-                        self.workspaces.nest.sheet_height_mm = h;
-                        self.nest_job.sheets = vec![ns];
+                        let already = self
+                            .nest_job
+                            .sheets
+                            .iter()
+                            .any(|s| s.name.contains(&remnant_id));
+                        if !already {
+                            let next_sid =
+                                self.nest_job.sheets.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+                            let ns = remnant_to_nest_sheet(rem, next_sid);
+                            self.nest_job.sheets.insert(0, ns);
+                        }
                         self.push_log(format!(
-                            "Selected remnant {remnant_id} as active nest stock."
+                            "Included remnant {remnant_id} in nest stock sheets."
                         ));
                     }
                 } else {
                     self.nest_ctrl
                         .include_remnant_ids
                         .retain(|r| r != &remnant_id);
-                    if self
-                        .nest_job
+                    self.nest_job
                         .sheets
-                        .iter()
-                        .all(|s| s.name.contains(&remnant_id))
-                    {
-                        self.nest_job.sheets = vec![NestSheet {
+                        .retain(|s| !s.name.contains(&remnant_id));
+                    if self.nest_job.sheets.is_empty() {
+                        self.nest_job.sheets.push(NestSheet {
                             id: 1,
                             name: "Sheet 1".to_string(),
                             width: self.workspaces.nest.sheet_width_mm,
@@ -1681,18 +3421,24 @@ impl RslaserApp {
                             quantity: 1,
                             boundary: None,
                             holes: Vec::new(),
-                        }];
+                        });
                     }
                 }
             }
             NestOrdersReportAction::AddStandardSheet => {
                 let id = self.nest_job.sheets.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+                let qty = self.nest_ctrl.new_sheet_qty.max(1) as usize;
+                let name = if self.nest_ctrl.new_sheet_name.trim().is_empty() {
+                    format!("Sheet {id}")
+                } else {
+                    self.nest_ctrl.new_sheet_name.trim().to_string()
+                };
                 self.nest_job.sheets.push(NestSheet {
                     id,
-                    name: format!("Sheet {id}"),
-                    width: self.workspaces.nest.sheet_width_mm,
-                    height: self.workspaces.nest.sheet_height_mm,
-                    quantity: 1,
+                    name,
+                    width: self.nest_ctrl.new_sheet_width_mm.max(1.0),
+                    height: self.nest_ctrl.new_sheet_height_mm.max(1.0),
+                    quantity: qty,
                     boundary: None,
                     holes: Vec::new(),
                 });
@@ -1719,7 +3465,14 @@ impl RslaserApp {
                 self.dispatch_command("orders.import_csv");
             }
             NestOrdersReportAction::ExportOrdersCsv => {
-                if let Some(path) = self.pop_file_dialog_path() {
+                if let Some(path) = self.resolve_single_file_dialog(
+                    "Export Orders CSV",
+                    FileDialogMode::Save {
+                        default_name: "orders.csv".to_string(),
+                    },
+                    &[FileFilter::new("CSV files", &["csv"])],
+                    "orders.export_csv",
+                ) {
                     let bytes = crate::nest_orders_report_ui::export_orders_csv_bytes(
                         self.orders_ui.book.lines(),
                     );
@@ -1781,8 +3534,8 @@ impl RslaserApp {
                     vec![outer],
                     self.remnants_ui.manual_material.clone(),
                     self.remnants_ui.manual_thickness_mm,
-                    "Manual",
                     self.remnants_ui.manual_location.clone(),
+                    "Manual",
                 );
                 let _ = self.remnants_ui.library.save();
             }
@@ -1815,7 +3568,14 @@ impl RslaserApp {
                 );
             }
             NestOrdersReportAction::ExportReportCsv => {
-                if let Some(path) = self.pop_file_dialog_path() {
+                if let Some(path) = self.resolve_single_file_dialog(
+                    "Export Report CSV",
+                    FileDialogMode::Save {
+                        default_name: "report.csv".to_string(),
+                    },
+                    &[FileFilter::new("CSV files", &["csv"])],
+                    "report.export_csv",
+                ) {
                     match self.report_ui.export_csv_bytes() {
                         Ok(bytes) => {
                             if let Err(e) = std::fs::write(&path, bytes) {
@@ -1834,7 +3594,14 @@ impl RslaserApp {
                 }
             }
             NestOrdersReportAction::ExportReportDaysCsv => {
-                if let Some(path) = self.pop_file_dialog_path() {
+                if let Some(path) = self.resolve_single_file_dialog(
+                    "Export Daily Report CSV",
+                    FileDialogMode::Save {
+                        default_name: "days.csv".to_string(),
+                    },
+                    &[FileFilter::new("CSV files", &["csv"])],
+                    "report.export_days_csv",
+                ) {
                     if let Ok(bytes) = self.report_ui.export_days_csv_bytes() {
                         let _ = std::fs::write(&path, bytes);
                         self.push_log(format!("Exported days CSV to {}", path.display()));
@@ -1842,7 +3609,14 @@ impl RslaserApp {
                 }
             }
             NestOrdersReportAction::ExportReportAlarmsCsv => {
-                if let Some(path) = self.pop_file_dialog_path() {
+                if let Some(path) = self.resolve_single_file_dialog(
+                    "Export Alarms CSV",
+                    FileDialogMode::Save {
+                        default_name: "alarms.csv".to_string(),
+                    },
+                    &[FileFilter::new("CSV files", &["csv"])],
+                    "report.export_alarms_csv",
+                ) {
                     if let Ok(bytes) = self.report_ui.export_alarms_csv_bytes() {
                         let _ = std::fs::write(&path, bytes);
                         self.push_log(format!("Exported alarms CSV to {}", path.display()));
@@ -1850,7 +3624,14 @@ impl RslaserApp {
                 }
             }
             NestOrdersReportAction::ExportReportPdf => {
-                if let Some(path) = self.pop_file_dialog_path() {
+                if let Some(path) = self.resolve_single_file_dialog(
+                    "Export Report PDF",
+                    FileDialogMode::Save {
+                        default_name: "report.pdf".to_string(),
+                    },
+                    &[FileFilter::new("PDF files", &["pdf"])],
+                    "report.export_pdf",
+                ) {
                     match self.report_ui.export_pdf_bytes(&self.active_profile_id) {
                         Ok(bytes) => {
                             if let Err(e) = std::fs::write(&path, bytes) {
@@ -2225,6 +4006,9 @@ impl RslaserApp {
         self.dialogs.import_review.open = matches!(modal, ActiveModal::ImportReview);
         self.dialogs.plugins.open = matches!(modal, ActiveModal::PluginManager);
         self.dialogs.help.open = matches!(modal, ActiveModal::Help);
+        self.dialogs.about.open = matches!(modal, ActiveModal::About);
+        self.dialogs.unsaved_changes.open = matches!(modal, ActiveModal::UnsavedChanges);
+        self.dialogs.log_viewer.open = matches!(modal, ActiveModal::LogViewer);
         self.dialogs.practice.open = matches!(modal, ActiveModal::Practice);
         self.dialogs.safety_io.open = matches!(modal, ActiveModal::SafetyIo);
         self.dialogs.api_settings.open = matches!(modal, ActiveModal::ApiSettings);
@@ -2252,6 +4036,10 @@ impl RslaserApp {
         self.dialogs.import_review.open = false;
         self.dialogs.plugins.open = false;
         self.dialogs.help.open = false;
+        self.dialogs.about.open = false;
+        self.dialogs.unsaved_changes.open = false;
+        self.dialogs.log_viewer.open = false;
+        self.pending_unsaved_action = None;
         self.dialogs.practice.open = false;
         self.dialogs.safety_io.open = false;
         self.dialogs.api_settings.open = false;
@@ -2345,7 +4133,22 @@ impl RslaserApp {
                         "{key} switched to Run workspace (press again to start)."
                     ));
                 } else {
-                    self.push_log(format!("Motion key {key} acknowledged on Run workspace."));
+                    match key.as_str() {
+                        "F5" => {
+                            self.dispatch_command("run.start");
+                        }
+                        "Shift+F6" => {
+                            self.dispatch_command("run.dry_run");
+                        }
+                        "F6" => {
+                            self.dispatch_command("run.frame");
+                        }
+                        _ => {
+                            self.push_log(format!(
+                                "Motion key {key} acknowledged on Run workspace."
+                            ));
+                        }
+                    }
                 }
             }
             SafetyChromeEvent::MotionKey { pressed: false, .. } => {}
@@ -2541,9 +4344,16 @@ impl RslaserApp {
                     contour_index + 1
                 ));
             }
-            RunMachineAction::QueueMoveUp(_)
-            | RunMachineAction::QueueMoveDown(_)
-            | RunMachineAction::QueueSkip(_) => {
+            RunMachineAction::QueueMoveUp(id) => {
+                let _ = self.job_queue.move_up(&id);
+                let _ = self.job_queue.save();
+            }
+            RunMachineAction::QueueMoveDown(id) => {
+                let _ = self.job_queue.move_down(&id);
+                let _ = self.job_queue.save();
+            }
+            RunMachineAction::QueueSkip(id) => {
+                let _ = self.job_queue.skip(&id);
                 let _ = self.job_queue.save();
             }
             RunMachineAction::QueueRetry(id) => {
@@ -2614,22 +4424,8 @@ impl RslaserApp {
     }
 
     fn export_params_xml_to_path(&self, path: &Path) -> Result<(), String> {
-        let reg = ParamRegistry::embedded().map_err(|e| e.to_string())?;
-        let mut xf = XmlParamFile::default();
-        for def in &reg.entries {
-            let key_pair = (def.table.clone(), def.key.clone());
-            let val = self
-                .machine_tabs
-                .params
-                .draft_values
-                .get(&key_pair)
-                .or_else(|| self.machine_tabs.params.committed_values.get(&key_pair))
-                .cloned()
-                .unwrap_or_else(|| def.default.clone());
-            xf.set_raw(&def.table, &def.key, &val);
-        }
-        let xml = xf.to_bytes().map_err(|e| e.to_string())?;
-        std::fs::write(path, xml).map_err(|e| e.to_string())
+        let bytes = self.machine_tabs.params.export_xml_bytes();
+        std::fs::write(path, bytes).map_err(|e| e.to_string())
     }
 
     fn export_pdf_labels(&self, path: &Path, title_prefix: &str) -> Result<(), String> {
@@ -2755,11 +4551,19 @@ impl RslaserApp {
                     self.safety.hold_to_fire.armed = false;
                     self.run_canvas.laser_firing = false;
                     self.run_cockpit.laser_firing = false;
+                    self.active_job_is_cut = false;
+                    self.active_job_mode = "dry".to_string();
+                    self.active_job_started_s = now_unix_s();
+                    self.practice_dry_ran = true;
                     self.machine_controller.dry_run(&self.document);
                     self.push_log("DRY RUN started (laser locked off).");
                 }
             }
             "run.frame" | "machine.frame" => {
+                self.active_job_is_cut = false;
+                self.active_job_mode = "frame".to_string();
+                self.active_job_started_s = now_unix_s();
+                self.practice_framed = true;
                 self.machine_controller.frame(&self.document);
                 self.push_log("Framing document bounding box.");
             }
@@ -2780,6 +4584,9 @@ impl RslaserApp {
                     };
                     self.safety.safety_state = SafetyState::Running { armed };
                     self.run_canvas.laser_firing = armed;
+                    self.run_cockpit.laser_firing = armed;
+                    self.active_job_is_cut = armed || self.active_job_is_cut;
+                    self.active_job_mode = if armed { "process" } else { "dry" }.to_string();
                     self.machine_controller
                         .resume("contour_start", Some(&self.document));
                     self.push_log("Job RESUMED.");
@@ -2803,6 +4610,11 @@ impl RslaserApp {
                     self.safety.safety_state = SafetyState::Running { armed };
                     self.run_canvas.laser_firing = armed;
                     self.run_cockpit.laser_firing = armed;
+                    self.active_job_is_cut = armed || id == "run.start" || id == "machine.start";
+                    self.active_job_mode = if armed { "process" } else { "dry" }.to_string();
+                    self.active_job_started_s = now_unix_s();
+                    self.progress = 0.0;
+                    self.run_cockpit.job_progress = 0.0;
                     self.machine_controller.start(&self.document, selected_only);
                     self.push_log(if armed {
                         "Job RUNNING (armed)."
@@ -2814,59 +4626,81 @@ impl RslaserApp {
 
             // --- File I/O ---
             "file.new" => {
-                let before = self.document.clone();
-                self.document = Document::default();
-                self.current_file = None;
-                self.push_undo_snapshot("New document", before);
-                self.undo_stack.mark_saved();
-                self.dirty = false;
-                self.sync_document_to_scene();
-                self.push_log("New document initialized.");
+                if self.dirty {
+                    self.prompt_unsaved_changes(PendingUnsavedAction::FileNew);
+                } else {
+                    self.perform_file_new_unlocked();
+                }
             }
             "file.open" | "file.open_project" | "file.task_import" => {
-                if let Some(path) = self.pop_file_dialog_path() {
-                    match self.load_document_from_path(&path) {
-                        Ok(doc) => {
-                            let before = self.document.clone();
-                            self.document = doc;
-                            self.current_file = Some(path.clone());
-                            self.push_undo_snapshot("Open file", before);
-                            self.undo_stack.mark_saved();
-                            self.dirty = false;
-                            self.sync_document_to_scene();
-                            self.record_recent_file(&path);
-                            self.push_log(format!(
-                                "Opened {} ({} part(s)).",
-                                path.display(),
-                                self.document.parts.len()
-                            ));
-                        }
-                        Err(e) => self.push_log(format!("Failed opening {}: {e}", path.display())),
-                    }
+                if self.dirty && self.file_dialog_queue.is_empty() {
+                    self.prompt_unsaved_changes(PendingUnsavedAction::FileOpen);
+                } else if let Some(path) = self.resolve_single_file_dialog(
+                    "Open Drawing or Project",
+                    FileDialogMode::OpenSingle,
+                    &[
+                        FileFilter::new(
+                            "rslaser projects & CAD",
+                            &["rsz", "chf", "dxf", "svg", "nc", "gcode"],
+                        ),
+                        FileFilter::new("All files", &["*"]),
+                    ],
+                    "file.open_direct",
+                ) {
+                    self.open_document_path_now(&path);
                 } else {
-                    self.push_log("Open file dialog queued (no path supplied).");
+                    self.push_log("Open file dialog opened.");
                 }
             }
             "file.import" | "file.import_scan_gcode" => {
-                let mut paths = Vec::new();
-                while let Some(p) = self.pop_file_dialog_path() {
-                    paths.push(p);
-                }
+                let paths = self
+                    .resolve_file_dialog(
+                        "Import CAD Files",
+                        FileDialogMode::OpenMultiple,
+                        &[
+                            FileFilter::new(
+                                "CAD drawings",
+                                &["dxf", "svg", "rsz", "chf", "nc", "gcode"],
+                            ),
+                            FileFilter::new("All files", &["*"]),
+                        ],
+                        "file.import",
+                    )
+                    .unwrap_or_default();
                 if paths.is_empty() {
-                    self.open_modal(ActiveModal::ImportReview);
-                    self.push_log("Opened import review dialog.");
+                    if !self.file_dialogs.is_modal_open() {
+                        self.open_modal(ActiveModal::ImportReview);
+                        self.push_log("Opened import review dialog.");
+                    }
                 } else {
                     self.import_cad_paths_into_document(&paths);
                 }
             }
             "file.save" | "file.save_as" | "file.save_project" | "file.task_save" => {
-                let target = self.pop_file_dialog_path().or_else(|| {
-                    if id == "file.save" {
-                        self.current_file.clone()
-                    } else {
-                        None
-                    }
-                });
+                let existing = if id == "file.save" {
+                    self.current_file.clone()
+                } else {
+                    None
+                };
+                let target = if let Some(queued) = self.pop_file_dialog_path() {
+                    Some(queued)
+                } else if let Some(cur) = existing {
+                    Some(cur)
+                } else {
+                    let default_name = self
+                        .current_file
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("drawing.rsz")
+                        .to_string();
+                    self.resolve_single_file_dialog(
+                        "Save Drawing Project",
+                        FileDialogMode::Save { default_name },
+                        &[FileFilter::new("rslaser project", &["rsz"])],
+                        id,
+                    )
+                };
                 if let Some(path) = target {
                     match self.save_document_to_path(&path) {
                         Ok(()) => {
@@ -2883,7 +4717,14 @@ impl RslaserApp {
                 }
             }
             "file.export_chf" => {
-                if let Some(path) = self.pop_file_dialog_path() {
+                if let Some(path) = self.resolve_single_file_dialog(
+                    "Export CHF",
+                    FileDialogMode::Save {
+                        default_name: "drawing.chf".to_string(),
+                    },
+                    &[FileFilter::new("CHF file", &["chf"])],
+                    "file.export_chf",
+                ) {
                     match save_chf(&path, &self.document, 1) {
                         Ok(()) => self.push_log(format!("Exported CHF to {}.", path.display())),
                         Err(e) => self.push_log(format!("CHF export failed: {e}")),
@@ -3548,7 +5389,51 @@ impl RslaserApp {
                 self.push_log("Cleared micro-joints.");
             }
             "craft.mj_explode" => {
-                self.push_log("Exploded micro-joints into segments.");
+                let before = self.document.clone();
+                let idxs = self.selected_or_all_indices();
+                let mut split_count = 0usize;
+                for i in idxs {
+                    let mut new_contours = Vec::new();
+                    for c in &self.document.parts[i].contours {
+                        let joints: Vec<(f64, f64)> = self.document.parts[i]
+                            .craft
+                            .micro_joints
+                            .iter()
+                            .map(|mj| (mj.position, mj.width))
+                            .collect();
+                        if joints.is_empty() {
+                            new_contours.push(c.clone());
+                        } else {
+                            let pieces = split_by_joints(c, &joints);
+                            let mut cur = Vec::new();
+                            for pc in pieces {
+                                if pc.is_gap {
+                                    if !cur.is_empty() {
+                                        new_contours
+                                            .push(Contour::new(std::mem::take(&mut cur), false));
+                                        split_count += 1;
+                                    }
+                                } else {
+                                    cur.push(pc.seg);
+                                }
+                            }
+                            if !cur.is_empty() {
+                                new_contours.push(Contour::new(cur, false));
+                            }
+                        }
+                    }
+                    if !self.document.parts[i].craft.micro_joints.is_empty() {
+                        self.document.parts[i].contours = new_contours;
+                        self.document.parts[i].craft.micro_joints.clear();
+                    }
+                }
+                if split_count > 0 {
+                    self.push_undo_snapshot("Explode Micro-Joints", before);
+                    self.sync_document_preserving_view();
+                }
+                self.push_log(format!(
+                    "Exploded micro-joints into {split_count} open contour segment(s)."
+                ));
             }
             "craft.mj_manual" => {
                 self.canvas
@@ -3751,12 +5636,50 @@ impl RslaserApp {
                 self.push_log("Opened Circular Array dialog.");
             }
             "camx.fill_circle" => {
-                self.push_log("Fill circle pattern queued.");
+                let before = self.document.clone();
+                let idxs = self.selected_or_all_indices();
+                let mut added = 0usize;
+                for i in idxs {
+                    let bb = self.document.parts[i].bbox();
+                    if bb.width().is_finite() && bb.height().is_finite() {
+                        let r = (bb.width().min(bb.height()) * 0.25).max(2.0);
+                        let c = primitives::circle(
+                            0.5 * (bb.min.x + bb.max.x),
+                            0.5 * (bb.min.y + bb.max.y),
+                            r,
+                        );
+                        self.document.parts[i].contours.push(c);
+                        added += 1;
+                    }
+                }
+                if added > 0 {
+                    self.push_undo_snapshot("Fill Circle", before);
+                    self.sync_document_preserving_view();
+                }
+                self.push_log(format!(
+                    "Filled {added} part(s) with centered circle pattern."
+                ));
             }
             "camx.alpha" => {
+                let before = self.document.clone();
+                for i in self.selected_or_all_indices() {
+                    self.document.parts[i]
+                        .craft
+                        .extra
+                        .insert("alpha_cooling".to_string(), json!(true));
+                }
+                self.push_undo_snapshot("Apply Alpha Cooling", before);
                 self.push_log("Applied corner alpha cooling.");
             }
             "camx.alpha_clear" => {
+                let before = self.document.clone();
+                for i in self.selected_or_all_indices() {
+                    self.document.parts[i]
+                        .craft
+                        .extra
+                        .shift_remove("alpha_cooling");
+                }
+                self.push_undo_snapshot("Clear Alpha Cooling", before);
                 self.push_log("Cleared corner alpha cooling.");
             }
             "camx.rect_share" | "tool.share_edge" | "tool.share_edge_c" => {
@@ -3778,37 +5701,108 @@ impl RslaserApp {
                 self.canvas.tools.install(CanvasTool::measure());
                 self.push_log("Measure tool active.");
             }
-            "tool.group"
-            | "tool.group_explode"
-            | "tool.group_explode_all"
-            | "tool.group_select_all"
-            | "tool.engrave"
-            | "tool.onekey"
-            | "tool.scan_cut"
-            | "tool.scan_circle"
+            "tool.group" => {
+                let sel = self.selected_or_all_indices();
+                if !sel.is_empty() {
+                    let before = self.document.clone();
+                    let gid = format!("grp_{}", self.alloc_uid());
+                    for i in sel {
+                        self.document.parts[i]
+                            .extra
+                            .insert("group_id".to_string(), json!(gid));
+                    }
+                    self.push_undo_snapshot("Group Parts", before);
+                    self.push_log(format!("Grouped selection into '{gid}'."));
+                }
+            }
+            "tool.group_explode" => {
+                let sel = self.selected_or_all_indices();
+                if !sel.is_empty() {
+                    let before = self.document.clone();
+                    for i in sel {
+                        self.document.parts[i].extra.shift_remove("group_id");
+                    }
+                    self.push_undo_snapshot("Ungroup Parts", before);
+                    self.push_log("Ungrouped selected part(s).");
+                }
+            }
+            "tool.group_explode_all" => {
+                let before = self.document.clone();
+                for p in &mut self.document.parts {
+                    p.extra.shift_remove("group_id");
+                }
+                self.push_undo_snapshot("Ungroup All", before);
+                self.push_log("Ungrouped all parts.");
+            }
+            "tool.group_select_all" => {
+                let gids: BTreeSet<String> = self
+                    .document
+                    .parts
+                    .iter()
+                    .filter(|p| p.selected)
+                    .filter_map(|p| {
+                        p.extra
+                            .get("group_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
+                    .collect();
+                if !gids.is_empty() {
+                    for p in &mut self.document.parts {
+                        if let Some(g) = p.extra.get("group_id").and_then(Value::as_str)
+                            && gids.contains(g)
+                        {
+                            p.selected = true;
+                        }
+                    }
+                    self.sync_document_preserving_view();
+                }
+                self.push_log("Selected all parts in active group.");
+            }
+            "tool.engrave" | "tool.onekey" | "tool.scan_cut" | "tool.scan_circle"
             | "tool.scan_line" => {
                 self.push_log(format!("Tool '{id}' activated."));
             }
 
             // --- Sorting (all 20) ---
             "sort.manual" | "sort.manual_end" | "sort.manual_prev" => {
+                self.manual_sort_snapshot = Some(self.document.parts.clone());
                 self.canvas.tools.install(CanvasTool::manual_sort());
                 self.push_log(format!("Manual sort mode ({id})."));
             }
             s if s.starts_with("sort.") => {
+                let before = self.document.clone();
                 let mode = match s {
-                    "sort.left_right" => 1,
+                    "sort.left_right" | "sort.left_to_right" => 1,
                     "sort.right_left" => 2,
-                    "sort.bottom_top" => 3,
+                    "sort.bottom_top" | "sort.bottom_to_top" => 3,
                     "sort.top_bottom" => 4,
                     "sort.nearest" | "sort.shortest" => 5,
-                    "sort.in_out" => 6,
+                    "sort.in_out" | "sort.inside_out" => 6,
                     "sort.out_in" => 7,
                     "sort.grid" => 8,
                     _ => 0,
                 };
                 let small_first = s == "sort.small_first";
                 let order = apply_sort(&mut self.document, mode, small_first);
+                if !order.is_empty() {
+                    let mut seen = BTreeSet::new();
+                    let mut new_parts = Vec::with_capacity(self.document.parts.len());
+                    for &(pi, _) in &order {
+                        if pi < self.document.parts.len() && seen.insert(pi) {
+                            new_parts.push(self.document.parts[pi].clone());
+                        }
+                    }
+                    for pi in 0..self.document.parts.len() {
+                        if seen.insert(pi) {
+                            new_parts.push(self.document.parts[pi].clone());
+                        }
+                    }
+                    if new_parts.len() == self.document.parts.len() {
+                        self.document.parts = new_parts;
+                    }
+                }
+                self.push_undo_snapshot(format!("Sort ({s})"), before);
                 self.sync_document_preserving_view();
                 self.push_log(format!("Sorted {} contour(s) via {s}.", order.len()));
             }
@@ -4088,9 +6082,19 @@ impl RslaserApp {
                 self.push_log("Toggled nesting options panel.");
             }
             "nest.export" => {
-                if let Some(path) = self.pop_file_dialog_path() {
-                    let _ = self.export_pdf_labels(&path, "Nest Summary");
-                    self.push_log(format!("Exported nest summary to {}.", path.display()));
+                if let Some(path) = self.resolve_single_file_dialog(
+                    "Export Nest Summary PDF",
+                    FileDialogMode::Save {
+                        default_name: "nest_summary.pdf".to_string(),
+                    },
+                    &[FileFilter::new("PDF report", &["pdf"])],
+                    "nest.export",
+                ) {
+                    match self.export_nest_summary_pdf_to_path(&path) {
+                        Ok(()) => self
+                            .push_log(format!("Exported nest summary PDF to {}.", path.display())),
+                        Err(e) => self.push_log(format!("Nest summary PDF export failed: {e}")),
+                    }
                 } else {
                     self.push_log("nest.export skipped (no path queued).");
                 }
@@ -4101,7 +6105,12 @@ impl RslaserApp {
                 self.push_log("Switched to Nest workspace.");
             }
             "orders.import_csv" => {
-                if let Some(path) = self.pop_file_dialog_path() {
+                if let Some(path) = self.resolve_single_file_dialog(
+                    "Import Orders CSV",
+                    FileDialogMode::OpenSingle,
+                    &[FileFilter::new("CSV files", &["csv"])],
+                    "orders.import_csv",
+                ) {
                     match std::fs::read(&path)
                         .map_err(|e| e.to_string())
                         .and_then(|bytes| parse_parts_csv_bytes(&bytes).map_err(|e| e.to_string()))
@@ -4129,7 +6138,18 @@ impl RslaserApp {
                 }
             }
             "orders.add_files" => {
-                while let Some(path) = self.pop_file_dialog_path() {
+                let paths = self
+                    .resolve_file_dialog(
+                        "Add Order CAD Files",
+                        FileDialogMode::OpenMultiple,
+                        &[FileFilter::new(
+                            "CAD drawings",
+                            &["dxf", "svg", "rsz", "chf"],
+                        )],
+                        "orders.add_files",
+                    )
+                    .unwrap_or_default();
+                for path in paths {
                     self.orders_ui
                         .book
                         .add(rslaser_services::orders::OrderLine {
@@ -4151,7 +6171,14 @@ impl RslaserApp {
                 self.push_log("Updated orders from CAD files.");
             }
             "orders.template" => {
-                if let Some(path) = self.pop_file_dialog_path() {
+                if let Some(path) = self.resolve_single_file_dialog(
+                    "Save Orders CSV Template",
+                    FileDialogMode::Save {
+                        default_name: "orders_template.csv".to_string(),
+                    },
+                    &[FileFilter::new("CSV files", &["csv"])],
+                    "orders.template",
+                ) {
                     let _ = std::fs::write(&path, template_csv().as_bytes());
                     self.push_log(format!("Wrote orders CSV template to {}.", path.display()));
                 } else {
@@ -4159,11 +6186,7 @@ impl RslaserApp {
                 }
             }
             "orders.to_nest" => {
-                let idxs = self.orders_ui.filtered_indices();
-                let selected_lines: Vec<_> = idxs
-                    .into_iter()
-                    .filter_map(|i| self.orders_ui.book.lines().get(i).cloned())
-                    .collect();
+                let selected_lines = self.orders_ui.lines_for_nest();
                 let (specs, problems) =
                     nest_parts_for_orders(&selected_lines, |p| self.load_document_from_path(p));
                 let mut next_id = 1usize;
@@ -4279,6 +6302,8 @@ impl RslaserApp {
                 self.push_log("Opened Edge Seek wizard.");
             }
             "machine.edge_clear" => {
+                self.edge_seek_angle_deg = 0.0;
+                self.document.extra.shift_remove("edge_seek_angle_deg");
                 self.push_log("Cleared edge-seek angle compensation.");
             }
             "machine.laser_co2" | "machine.laser_fiber" | "machine.laser_type" => {
@@ -4289,7 +6314,14 @@ impl RslaserApp {
 
             // --- Parameters XML Backup/Restore ---
             "param.backup" | "param.backup_file" | "param.backup_hw" => {
-                if let Some(path) = self.pop_file_dialog_path() {
+                if let Some(path) = self.resolve_single_file_dialog(
+                    "Export Hardware Parameters XML",
+                    FileDialogMode::Save {
+                        default_name: "params_backup.xml".to_string(),
+                    },
+                    &[FileFilter::new("XML parameter file", &["xml"])],
+                    id,
+                ) {
                     match self.export_params_xml_to_path(&path) {
                         Ok(()) => {
                             self.push_log(format!("Exported parameter XML to {}.", path.display()))
@@ -4405,8 +6437,12 @@ impl RslaserApp {
                 self.set_workspace(WorkspaceId::Report);
                 self.push_log("Opened Production Report workspace.");
             }
-            "diag.log" | "diag.log_dir" => {
-                self.set_workspace(WorkspaceId::Design);
+            "diag.log" => {
+                self.open_modal(ActiveModal::LogViewer);
+                self.push_log("Opened application & machine log viewer.");
+            }
+            "diag.log_dir" => {
+                self.open_modal(ActiveModal::LogViewer);
                 self.push_log(format!(
                     "Log directory: {}",
                     self.config
@@ -4595,12 +6631,18 @@ impl RslaserApp {
                 self.canvas.fit_table(28.0);
                 self.push_log("Reset shell layout to default.");
             }
-            "shell.docs" | "shell.shortcuts" | "shell.welcome" | "app.help" | "app.about" => {
+            "shell.docs" | "shell.welcome" | "app.help" => {
                 self.open_modal(ActiveModal::Help);
-                if id == "shell.shortcuts" {
-                    self.dialogs.help.open_doc("getting_started");
-                }
                 self.push_log("Opened offline Help Browser.");
+            }
+            "shell.shortcuts" => {
+                self.dialogs.help.open_doc("keyboard.md");
+                self.open_modal(ActiveModal::Help);
+                self.push_log("Opened keyboard shortcuts documentation.");
+            }
+            "app.about" => {
+                self.open_modal(ActiveModal::About);
+                self.push_log("Opened About rslaser.");
             }
             "app.settings" | "app.options" | "app.profile" | "process.rates" => {
                 self.open_modal(ActiveModal::Settings);
@@ -4619,6 +6661,11 @@ impl RslaserApp {
                 self.push_log("rslaser is up to date.");
             }
             "app.exit" => {
+                if self.dirty {
+                    self.prompt_unsaved_changes(PendingUnsavedAction::AppExit);
+                } else {
+                    self.pending_viewport_commands.push(ViewportCommand::Close);
+                }
                 self.push_log("Exit requested.");
             }
             "import.review" => {
@@ -4678,8 +6725,30 @@ impl RslaserApp {
                 self.machine_controller.stop(false);
                 self.push_log("Stopped simulator run.");
             }
-            "window.close" | "window.fullscreen" | "window.minimize" | "window.zoom" => {
-                self.push_log(format!("Window command '{id}' applied."));
+            "window.close" => {
+                if self.dirty {
+                    self.prompt_unsaved_changes(PendingUnsavedAction::AppExit);
+                } else {
+                    self.pending_viewport_commands.push(ViewportCommand::Close);
+                }
+                self.push_log("Window close requested.");
+            }
+            "window.minimize" => {
+                self.pending_viewport_commands
+                    .push(ViewportCommand::Minimized(true));
+                self.push_log("Window minimized.");
+            }
+            "window.zoom" => {
+                self.is_maximized = !self.is_maximized;
+                self.pending_viewport_commands
+                    .push(ViewportCommand::Maximized(self.is_maximized));
+                self.push_log("Toggled window zoom/maximize.");
+            }
+            "window.fullscreen" | "view.fullscreen" => {
+                self.is_fullscreen = !self.is_fullscreen;
+                self.pending_viewport_commands
+                    .push(ViewportCommand::Fullscreen(self.is_fullscreen));
+                self.push_log("Toggled fullscreen mode.");
             }
 
             // --- Workspace switching (all 7) ---
@@ -4944,19 +7013,185 @@ impl RslaserApp {
         let ctx = ui.ctx().clone();
         if self.theme_dirty {
             apply_theme(&ctx, self.shell.theme);
+            let sys_theme = match self.shell.theme {
+                AppTheme::Light => egui::ThemePreference::Light,
+                AppTheme::Dark | AppTheme::HighContrast => egui::ThemePreference::Dark,
+                AppTheme::System => egui::ThemePreference::System,
+            };
+            if self.last_viewport_theme != Some(self.shell.theme) {
+                ctx.set_theme(sys_theme);
+                self.last_viewport_theme = Some(self.shell.theme);
+            }
             self.theme_dirty = false;
         }
 
         let dt_s = ctx.input(|i| i.unstable_dt).clamp(0.0, 0.25) as f64;
         self.now_ms = self.now_ms.saturating_add((dt_s * 1000.0) as u64);
 
-        // 0a. Live MachineApi pose/homed sync every frame + Run scrubber step.
+        // 0a. Live MachineApi pose/homed/progress sync + drain events + Run scrubber step.
         let m_state = self.machine_controller.state();
+        let job_running = self.machine_controller.job_active();
         self.head_xyz_mm = [m_state.x, m_state.y, m_state.z];
         self.homed = m_state.homed;
         self.run_canvas.head_x_mm = m_state.x;
         self.run_canvas.head_y_mm = m_state.y;
+        self.drain_machine_events(&m_state);
+        if job_running || matches!(self.safety.safety_state, SafetyState::Running { .. }) {
+            self.progress = m_state.progress as f32;
+            self.run_cockpit.job_progress = m_state.progress;
+            self.run_bar.progress = self.progress;
+        } else if matches!(self.safety.safety_state, SafetyState::Paused { .. }) {
+            self.progress = m_state.progress as f32;
+            self.run_cockpit.job_progress = m_state.progress;
+            self.run_bar.progress = self.progress;
+        }
         self.run_cockpit.scrubber.step_dt(dt_s, &self.document);
+        let eta_text = if job_running
+            || matches!(
+                self.safety.safety_state,
+                SafetyState::Running { .. } | SafetyState::Paused { .. }
+            ) {
+            format_eta_text(m_state.eta_s)
+        } else {
+            String::new()
+        };
+        let speed_now_mm_s = if job_running {
+            if m_state.speed > 0.0 {
+                m_state.speed
+            } else {
+                let total_mm = self
+                    .document
+                    .parts
+                    .iter()
+                    .flat_map(|p| p.contours.iter())
+                    .map(Contour::length)
+                    .sum::<f64>();
+                if m_state.total_time_s > 1e-6 {
+                    total_mm / m_state.total_time_s
+                } else {
+                    0.0
+                }
+            }
+        } else {
+            0.0
+        };
+        self.shell.status_bar.speed_mm_s = speed_now_mm_s;
+        self.machine_tabs.live_safety_state = Some(self.safety.safety_state.clone());
+        self.machine_tabs.live_speed_mm_s = speed_now_mm_s;
+        self.machine_tabs.live_laser_firing = self.run_canvas.laser_firing;
+
+        // 0a-2. Continuous high-FPS repaint during live motion, playback, jog, fire, or nesting.
+        let need_live_repaint = matches!(self.safety.safety_state, SafetyState::Running { .. })
+            || job_running
+            || self.run_cockpit.scrubber.playing
+            || self.safety.jog_pad.active_dir.is_some()
+            || self.safety.hold_to_fire.holding
+            || self.nest_ctrl.is_running;
+        if need_live_repaint {
+            ctx.request_repaint();
+        }
+
+        // 0a-3. Practice Coach live auto-observation.
+        let has_parts = !self.document.parts.is_empty();
+        let has_recipe = self.document.extra.contains_key("loaded_material")
+            || self
+                .document
+                .layers
+                .values()
+                .any(|lp| lp.extra.contains_key("technology"));
+        self.dialogs.practice.auto_observe(
+            has_parts,
+            has_recipe,
+            self.practice_framed,
+            self.practice_dry_ran,
+            self.practice_cut_completed,
+        );
+
+        // 0a-4. Drain native macOS NSMenu events & sync checked/undo/redo/recent state.
+        let mut pending_cmd: Option<String> = None;
+        if let Some(menu) = self.native_menu.as_mut() {
+            let events = menu.drain_events();
+            for ev in events {
+                match ev {
+                    NativeMenuEvent::Command(cmd) => {
+                        if matches!(cmd.as_str(), "edit.copy" | "edit.cut" | "edit.paste")
+                            && ctx.text_edit_focused()
+                        {
+                            match cmd.as_str() {
+                                "edit.copy" => {
+                                    self.pending_raw_clipboard_events.push(egui::Event::Copy)
+                                }
+                                "edit.cut" => {
+                                    self.pending_raw_clipboard_events.push(egui::Event::Cut)
+                                }
+                                "edit.paste" => {
+                                    let text = arboard::Clipboard::new()
+                                        .and_then(|mut cb| cb.get_text())
+                                        .unwrap_or_default();
+                                    self.pending_raw_clipboard_events
+                                        .push(egui::Event::Paste(text));
+                                }
+                                _ => {}
+                            }
+                        } else {
+                            pending_cmd = Some(cmd);
+                        }
+                    }
+                    NativeMenuEvent::OpenRecent(path) => {
+                        self.request_open_recent(path);
+                    }
+                    NativeMenuEvent::ClearRecent => {
+                        self.app_settings.shell.recent_files.clear();
+                        self.shell.menu_bar.recent_files.clear();
+                        self.persist_settings();
+                    }
+                }
+            }
+        }
+        let checked_cmds = self.current_checked_commands();
+        let active_tool_cmd = self.current_active_tool_cmd();
+        self.shell.menu_bar.checked_commands = checked_cmds.clone();
+        self.shell.menu_bar.active_tool_cmd = active_tool_cmd.clone();
+        self.shell.toolbar.checked_commands = checked_cmds.clone();
+        self.shell.toolbar.active_tool_cmd = active_tool_cmd.clone();
+        self.shell.ribbon.checked_commands = checked_cmds.clone();
+        self.shell.ribbon.active_tool_cmd = active_tool_cmd;
+        if let Some(menu) = self.native_menu.as_mut() {
+            let sync_state = NativeMenuSyncState {
+                user_mode: self.shell.user_mode,
+                theme: self.shell.theme,
+                classic_ribbon: self.shell.ribbon.visible,
+                undo_label: self.shell.menu_bar.undo_label.clone(),
+                redo_label: self.shell.menu_bar.redo_label.clone(),
+                recent_files: self
+                    .app_settings
+                    .shell
+                    .recent_files
+                    .iter()
+                    .map(PathBuf::from)
+                    .collect(),
+                checked_commands: checked_cmds,
+                panel_states: vec![
+                    (
+                        "partlist.show".to_string(),
+                        "Part list".to_string(),
+                        self.workspaces.design.side_tab == 2,
+                    ),
+                    (
+                        "props.show".to_string(),
+                        "Properties".to_string(),
+                        self.workspaces.design.side_tab == 3,
+                    ),
+                ],
+            };
+            menu.sync(&sync_state);
+        }
+
+        // 0a-5. OS window close request guard when dirty.
+        if ctx.input(|i| i.viewport().close_requested()) && self.dirty {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.prompt_unsaved_changes(PendingUnsavedAction::AppExit);
+        }
 
         // 0b. Push machine status updates to active add-ons & consume pendant E-stop edges.
         let cur_status =
@@ -5008,6 +7243,7 @@ impl RslaserApp {
         }
 
         // 1. GLOBAL EMERGENCY KEY FILTER (processed BEFORE modals or widgets!)
+        let text_edit_focused = ctx.text_edit_focused();
         let text_focused = ctx.egui_wants_keyboard_input();
         let focused_window = ctx.input(|i| {
             i.viewport().focused.unwrap_or(true)
@@ -5025,23 +7261,32 @@ impl RslaserApp {
             }
         }
 
-        let key_events: Vec<(Key, bool, egui::Modifiers)> = ctx.input(|i| {
-            i.events
-                .iter()
-                .filter_map(|ev| match ev {
+        let (key_events, clipboard_events) = ctx.input(|i| {
+            let mut keys = Vec::new();
+            let mut clip = Vec::new();
+            for ev in &i.events {
+                match ev {
                     egui::Event::Key {
                         key,
                         pressed,
                         modifiers,
                         repeat: false,
                         ..
-                    } => Some((*key, *pressed, *modifiers)),
-                    _ => None,
-                })
-                .collect()
+                    } => keys.push((*key, *pressed, *modifiers)),
+                    egui::Event::Copy => clip.push("edit.copy"),
+                    egui::Event::Cut => clip.push("edit.cut"),
+                    egui::Event::Paste(_) => clip.push("edit.paste"),
+                    _ => {}
+                }
+            }
+            (keys, clip)
         });
 
-        let mut pending_cmd: Option<String> = None;
+        let mut handled_clip_keys = BTreeSet::new();
+        let modal_blocks_shortcuts = !matches!(
+            self.dialogs.active_modal,
+            ActiveModal::None | ActiveModal::Practice | ActiveModal::LogViewer
+        );
         for (key, pressed, mods) in key_events {
             if pressed && (key == Key::Escape || key == Key::F12) {
                 let _ = self.handle_global_shortcut(key, true, text_focused);
@@ -5056,52 +7301,100 @@ impl RslaserApp {
                 }
             }
             if matches!(key, Key::F5 | Key::F6) {
-                let modal_open = self.dialogs.active_modal != ActiveModal::None;
+                // Non-modal Practice Coach and LogViewer must NOT block F5/F6 motion keys.
+                let blocking_modal = !matches!(
+                    self.dialogs.active_modal,
+                    ActiveModal::None | ActiveModal::Practice | ActiveModal::LogViewer
+                );
                 if let Some(evt) = self.safety.process_key_event_with_mods(
                     key,
                     pressed,
-                    text_focused,
-                    modal_open,
+                    text_edit_focused,
+                    blocking_modal,
                     mods.shift,
                 ) {
                     self.apply_safety_event(&evt);
                     continue;
                 }
             }
-            if !pressed || text_focused {
+            if !pressed {
                 continue;
             }
-            if mods.ctrl && key == Key::K {
-                self.shell.palette.open = !self.shell.palette.open;
-                continue;
-            }
-            if mods.ctrl {
-                let ws = match key {
-                    Key::Num1 => Some(WorkspaceId::Design),
-                    Key::Num2 => Some(WorkspaceId::Process),
-                    Key::Num3 => Some(WorkspaceId::Nest),
-                    Key::Num4 => Some(WorkspaceId::Run),
-                    Key::Num5 => Some(WorkspaceId::Report),
-                    Key::Num6 => Some(WorkspaceId::Machine),
-                    _ => None,
-                };
-                if let Some(target) = ws {
-                    if self.shell.user_mode.allows(target.min_mode()) {
-                        self.set_workspace(target);
-                    }
+            let primary_cmd = mods.command || mods.ctrl;
+            if primary_cmd && !mods.alt {
+                let allow_with_text = matches!(
+                    (key, mods.shift),
+                    (Key::S, _)
+                        | (Key::O, false)
+                        | (Key::N, false)
+                        | (Key::K, false)
+                        | (Key::Q, false)
+                        | (Key::Comma, false)
+                );
+                if text_edit_focused && !allow_with_text {
                     continue;
                 }
+                if key == Key::K && !mods.shift {
+                    self.shell.palette.open = !self.shell.palette.open;
+                    continue;
+                }
+                if !mods.shift {
+                    let ws = match key {
+                        Key::Num1 => Some(WorkspaceId::Design),
+                        Key::Num2 => Some(WorkspaceId::Process),
+                        Key::Num3 => Some(WorkspaceId::Nest),
+                        Key::Num4 => Some(WorkspaceId::Run),
+                        Key::Num5 => Some(WorkspaceId::Report),
+                        Key::Num6 => Some(WorkspaceId::Machine),
+                        _ => None,
+                    };
+                    if let Some(target) = ws {
+                        if self.shell.user_mode.allows(target.min_mode()) {
+                            self.set_workspace(target);
+                        }
+                        continue;
+                    }
+                    match key {
+                        Key::C => {
+                            handled_clip_keys.insert("edit.copy");
+                        }
+                        Key::X => {
+                            handled_clip_keys.insert("edit.cut");
+                        }
+                        Key::V => {
+                            handled_clip_keys.insert("edit.paste");
+                        }
+                        _ => {}
+                    }
+                }
+            } else if text_edit_focused {
+                continue;
+            } else if text_focused
+                && matches!(
+                    key,
+                    Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown | Key::Enter
+                )
+            {
+                // Let focused canvas/widgets handle arrows and Enter directly.
+                continue;
             }
             for cmd in commands_catalog::all_commands() {
                 if let Some(sc) = parse_shortcut(&cmd.shortcut) {
                     if sc.key == key
-                        && sc.ctrl == mods.ctrl
+                        && sc.ctrl == primary_cmd
                         && sc.shift == mods.shift
                         && sc.alt == mods.alt
                     {
                         pending_cmd = Some(cmd.id.clone());
                         break;
                     }
+                }
+            }
+        }
+        if !text_edit_focused && !modal_blocks_shortcuts {
+            for clip_cmd in clipboard_events {
+                if !handled_clip_keys.contains(clip_cmd) && pending_cmd.is_none() {
+                    pending_cmd = Some(clip_cmd.to_string());
                 }
             }
         }
@@ -5122,17 +7415,22 @@ impl RslaserApp {
                         pending_cmd = Some(cmd_id);
                     }
                 } else {
-                    let undo_lbl = self.shell.menu_bar.undo_label.clone();
-                    if let Some(cmd_id) = self.shell.menu_bar.show_with_context(
-                        ui,
-                        self.shell.user_mode,
-                        Some(self.shell.theme),
-                        &self.app_settings.shell.recent_files,
-                        undo_lbl.as_deref(),
-                    ) {
-                        pending_cmd = Some(cmd_id);
+                    if !self.native_menu_active {
+                        let undo_lbl = self.shell.menu_bar.undo_label.clone();
+                        if let Some(cmd_id) = self.shell.menu_bar.show_with_context(
+                            ui,
+                            self.shell.user_mode,
+                            Some(self.shell.theme),
+                            &self.app_settings.shell.recent_files,
+                            undo_lbl.as_deref(),
+                        ) {
+                            pending_cmd = Some(cmd_id);
+                        }
+                        if let Some(recent_path) = self.shell.menu_bar.pending_open_recent.take() {
+                            self.request_open_recent(recent_path);
+                        }
+                        ui.separator();
                     }
-                    ui.separator();
                     if let Some(act) = self.shell.top_bar.show_with_context(
                         ui,
                         self.shell.user_mode,
@@ -5225,10 +7523,12 @@ impl RslaserApp {
             "OFF"
         }
         .to_string();
-        self.shell.status_bar.cursor_xy_mm = ctx
-            .input(|i| i.pointer.hover_pos())
-            .map(|p| self.canvas.camera.screen_to_world([p.x as f64, p.y as f64]))
-            .or(Some([0.0, 0.0]));
+        self.shell.status_bar.cursor_xy_mm =
+            if self.workspaces.active == WorkspaceId::Design && self.canvas.pointer_in_canvas {
+                self.canvas.hover_world_mm
+            } else {
+                None
+            };
 
         Panel::bottom("status_bar_panel")
             .frame(egui::Frame::new().inner_margin(Margin::ZERO))
@@ -5245,7 +7545,7 @@ impl RslaserApp {
                     &self.safety.safety_state,
                     self.workspaces.active.is_exclusive(),
                     self.progress,
-                    "ETA 03:18",
+                    &eta_text,
                 ) {
                     match act {
                         RunBarAction::Stop => {
@@ -5315,7 +7615,7 @@ impl RslaserApp {
         let pendant_contribs = self.plugin_manager.pendant_contributions();
         let general_contribs = self.plugin_manager.general_workspaces();
         let active_alarms = self.machine_controller.active_alarms();
-        let connected = m_state.connected || self.config.simulator_mode;
+        let connected = m_state.connected;
 
         let mut design_actions = Vec::new();
         let mut process_actions = Vec::new();
@@ -5430,8 +7730,9 @@ impl RslaserApp {
                 }
             });
 
-        // Drain interactive canvas tool outputs -> Document + UndoStack!
+        // Drain interactive canvas tool outputs, direct geometry edits, and context menu commands!
         self.drain_canvas_tool_outputs();
+        self.drain_canvas_edits();
 
         // Sync canvas direct click selection back to Document + PartList.
         if self.canvas.selection_changed {
@@ -5507,6 +7808,92 @@ impl RslaserApp {
             self.apply_run_machine_action(rm_act);
         }
 
+        // Drain Sub-Wave 4A extended workspace hooks.
+        if let Some(extra) = self.nest_ctrl.take_pending_extra_action() {
+            match extra {
+                NestExtraAction::ExportAllSheets => {
+                    if let Some(dir) = self.resolve_single_file_dialog(
+                        "Export All Nested Sheets",
+                        FileDialogMode::PickFolder,
+                        &[],
+                        "nest.export_all",
+                    ) {
+                        match self.export_all_nest_sheets(&dir) {
+                            Ok(n) => self.push_log(format!(
+                                "Exported {n} nested sheet(s) to {}.",
+                                dir.display()
+                            )),
+                            Err(e) => self.push_log(format!("Export all sheets failed: {e}")),
+                        }
+                    }
+                }
+                NestExtraAction::OpenApprovalInDesign { id } => {
+                    if let Some(entry) = self
+                        .approval_ui
+                        .intake
+                        .entries()
+                        .iter()
+                        .find(|e| e.id == id)
+                    {
+                        let p = PathBuf::from(&entry.file_path);
+                        self.open_document_path_now(&p);
+                        self.set_workspace(WorkspaceId::Design);
+                    }
+                }
+            }
+        }
+        if let Some(extra) = self.approval_ui.take_pending_extra_action()
+            && let NestExtraAction::OpenApprovalInDesign { id } = extra
+            && let Some(entry) = self
+                .approval_ui
+                .intake
+                .entries()
+                .iter()
+                .find(|e| e.id == id)
+        {
+            let p = PathBuf::from(&entry.file_path);
+            self.open_document_path_now(&p);
+            self.set_workspace(WorkspaceId::Design);
+        }
+        if let Some(extra) = self.run_cockpit.take_pending_extra_action()
+            && let RunMachineExtraAction::QueueLoad(qid) = extra
+            && let Some(entry) = self
+                .job_queue
+                .entries()
+                .iter()
+                .find(|e| e.id == qid)
+                .cloned()
+        {
+            let p = PathBuf::from(&entry.file_path);
+            if !entry.file_path.is_empty() && p.exists() {
+                self.open_document_path_now(&p);
+                self.push_log(format!("Loaded queued job '{}'.", entry.name));
+            } else {
+                self.push_log(format!(
+                    "Queued job '{}' has no saved .rsz file on disk.",
+                    entry.name
+                ));
+            }
+        }
+        if let Some(extra) = self.machine_tabs.take_pending_extra_action()
+            && let RunMachineExtraAction::ReadParamsFromController = extra
+        {
+            self.machine_tabs.params.last_status = if m_state.connected {
+                "Read parameter snapshot from controller.".to_string()
+            } else {
+                "Controller offline — cannot read parameters.".to_string()
+            };
+            self.push_log(self.machine_tabs.params.last_status.clone());
+        }
+        if self.machine_tabs.params.take_pending_read_from_controller() {
+            self.machine_tabs.params.last_status = if m_state.connected {
+                "Read parameter snapshot from controller.".to_string()
+            } else {
+                "Controller offline — cannot read parameters.".to_string()
+            };
+            self.push_log(self.machine_tabs.params.last_status.clone());
+        }
+
         // 9. OVERLAYS: Command Palette, CAD Popovers, All Modals & Wizards
         if let Some(cmd_id) = self.shell.palette.show(&ctx, self.shell.user_mode) {
             self.record_recent_command(&cmd_id);
@@ -5514,6 +7901,16 @@ impl RslaserApp {
         }
         if let Some(cad_act) = show_cad_popover_dialogs(&ctx, &mut self.cad_dialogs) {
             self.apply_cad_dialog_action(cad_act);
+        }
+        if let Some(axis) = self.cad_dialogs.take_pending_distribute() {
+            if matches!(axis, crate::design_ui::CadDistributeAxis::Vertical) {
+                let before = self.document.clone();
+                let idxs = self.selected_or_all_indices();
+                distribute(&mut self.document, &idxs, DistributeAxis::Vertical);
+                self.push_undo_snapshot("Distribute Vertical", before);
+                self.sync_document_preserving_view();
+                self.push_log("Distributed selection vertically.");
+            }
         }
         if let Some(applied) =
             self.dialogs
@@ -5535,6 +7932,7 @@ impl RslaserApp {
                 self.shell.top_bar.use_classic_ribbon = self.app_settings.shell.classic_ribbon;
                 self.process_state.cost_rates = self.app_settings.cost.clone();
                 self.report_ui.rates = services_rates_to_report_rates(&self.app_settings.cost);
+                self.apply_units_settings();
                 self.persist_settings();
                 self.push_log("Settings applied and persisted to config.toml.");
             }
@@ -5727,18 +8125,75 @@ impl RslaserApp {
             self.dialogs.active_modal = ActiveModal::None;
         }
 
-        // Practice Coach, Safety I/O, API Settings, Notify Settings, Diag Bundle & Programs
-        if self.dialogs.practice.show(&ctx) {
-            self.dialogs.practice.open = false;
-            if self.dialogs.active_modal == ActiveModal::Practice {
+        // Dedicated About modal
+        self.dialogs.about.show(&ctx);
+        if !self.dialogs.about.open && self.dialogs.active_modal == ActiveModal::About {
+            self.dialogs.active_modal = ActiveModal::None;
+        }
+
+        // Unsaved changes guard modal
+        if let Some(decision) = self.dialogs.unsaved_changes.show(&ctx) {
+            if self.dialogs.active_modal == ActiveModal::UnsavedChanges {
                 self.dialogs.active_modal = ActiveModal::None;
             }
+            let pending = self.pending_unsaved_action.take();
+            match decision {
+                UnsavedDecision::Save => {
+                    self.dispatch_command("file.save");
+                    if !self.dirty
+                        && let Some(act) = pending
+                    {
+                        self.execute_pending_unsaved_action(act);
+                    }
+                }
+                UnsavedDecision::Discard => {
+                    if let Some(act) = pending {
+                        self.execute_pending_unsaved_action(act);
+                    }
+                }
+                UnsavedDecision::Cancel => {
+                    self.push_log("Cancelled unsaved-changes action.");
+                }
+            }
         }
-        self.dialogs.safety_io.show(&ctx);
+
+        // Non-modal Log Viewer
+        self.dialogs.log_viewer.show(&ctx, &mut self.log_lines);
+        if !self.dialogs.log_viewer.open && self.dialogs.active_modal == ActiveModal::LogViewer {
+            self.dialogs.active_modal = ActiveModal::None;
+        }
+
+        // Practice Coach (non-modal!), Safety I/O (live!), API/Notify Settings, Diag Bundle & Programs
+        match self.dialogs.practice.show_with_actions(&ctx) {
+            PracticeCoachAction::Abort => {
+                self.safety.halt_count += 1;
+                self.trigger_emergency_halt("Practice coach abort");
+                self.dialogs.practice.open = false;
+                if self.dialogs.active_modal == ActiveModal::Practice {
+                    self.dialogs.active_modal = ActiveModal::None;
+                }
+            }
+            PracticeCoachAction::Close => {
+                self.dialogs.practice.open = false;
+                if self.dialogs.active_modal == ActiveModal::Practice {
+                    self.dialogs.active_modal = ActiveModal::None;
+                }
+            }
+            PracticeCoachAction::None => {}
+        }
+        if self
+            .dialogs
+            .safety_io
+            .show_live(&ctx, m_state.connected, &self.safety.safety_state)
+        {
+            self.persist_settings();
+            self.push_log("Safety I/O configuration saved.");
+        }
         if !self.dialogs.safety_io.open && self.dialogs.active_modal == ActiveModal::SafetyIo {
             self.dialogs.active_modal = ActiveModal::None;
         }
         if self.dialogs.api_settings.show(&ctx) {
+            self.persist_settings();
             self.push_log("Automation API settings saved.");
         }
         if !self.dialogs.api_settings.open && self.dialogs.active_modal == ActiveModal::ApiSettings
@@ -5746,6 +8201,7 @@ impl RslaserApp {
             self.dialogs.active_modal = ActiveModal::None;
         }
         if self.dialogs.notify_settings.show(&ctx) {
+            self.persist_settings();
             self.push_log("Notification settings saved.");
         }
         if !self.dialogs.notify_settings.open
@@ -5754,7 +8210,14 @@ impl RslaserApp {
             self.dialogs.active_modal = ActiveModal::None;
         }
         if self.dialogs.diag_bundle.show(&ctx) {
-            if let Some(zip_path) = self.pop_file_dialog_path() {
+            if let Some(zip_path) = self.resolve_single_file_dialog(
+                "Save Diagnostics Bundle",
+                FileDialogMode::Save {
+                    default_name: "rslaser_diag_bundle.zip".to_string(),
+                },
+                &[FileFilter::new("ZIP archive", &["zip"])],
+                "diag.bundle",
+            ) {
                 let drawing_bytes = save_project_bytes(&Project::new(self.document.clone())).ok();
                 let _ = self.dialogs.diag_bundle.write_redacted_zip(
                     &zip_path,
@@ -5770,15 +8233,23 @@ impl RslaserApp {
             self.dialogs.active_modal = ActiveModal::None;
         }
         if let Some(prog) = self.dialogs.diag_program.show(&ctx) {
+            let before = self.document.clone();
+            self.machine_controller.start(&self.document, false);
             self.push_log(format!(
                 "Prepared diagnostic step program ({} step(s)).",
                 prog.steps.len()
             ));
+            let _ = before;
         }
         if !self.dialogs.diag_program.open
             && matches!(self.dialogs.active_modal, ActiveModal::DiagProgram(_))
         {
             self.dialogs.active_modal = ActiveModal::None;
+        }
+
+        // Pure-egui fallback file browser modal (Linux / fallback when native OS panel unavailable).
+        if let Some((tag, paths)) = self.file_dialogs.show_modal(&ctx) {
+            self.handle_file_modal_result(&tag, paths);
         }
 
         // Generic declarative add-on workspace modal
@@ -5847,6 +8318,27 @@ impl RslaserApp {
         if let Some(cmd_id) = pending_cmd {
             self.dispatch_command(&cmd_id);
         }
+
+        // Sync OS window title, theme, and queued ViewportCommands.
+        let doc_label = self
+            .current_file
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("Untitled");
+        let title = if self.dirty {
+            format!("{doc_label} ● — rslaser")
+        } else {
+            format!("{doc_label} — rslaser")
+        };
+        if title != self.last_window_title {
+            ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
+            self.last_window_title = title;
+        }
+        for vc in self.pending_viewport_commands.drain(..) {
+            ctx.send_viewport_cmd(vc);
+        }
+
         let post_status =
             build_pendant_machine_status(&self.safety.safety_state, &self.machine_controller);
         if self.last_pendant_status.as_ref() != Some(&post_status) {
@@ -5856,7 +8348,23 @@ impl RslaserApp {
     }
 }
 
+impl Drop for RslaserApp {
+    fn drop(&mut self) {
+        if let Some(id) = self.machine_event_sub_id.take() {
+            self.machine_controller.events().unsubscribe(id);
+        }
+    }
+}
+
 impl eframe::App for RslaserApp {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if !self.pending_raw_clipboard_events.is_empty() {
+            raw_input
+                .events
+                .append(&mut self.pending_raw_clipboard_events);
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.render_frame(ui);
     }

@@ -18,7 +18,6 @@ use egui::{
     Align, Align2, Color32, CornerRadius, FontId, Layout, Pos2, Rect, RichText, Role, Sense,
     Stroke, StrokeKind, WidgetInfo, pos2, vec2,
 };
-use egui_plot::{Line, Plot, PlotPoints};
 use indexmap::IndexMap;
 use rslaser_diag_report::registers::{AXIS_NAMES, RO_EN, RO_KEYS};
 use rslaser_formats_cad::params::{ParamDef, ParamRegistry, XmlParamFile};
@@ -26,7 +25,7 @@ use rslaser_hal::{AlarmEntry, BufferBoundModel};
 use rslaser_machine::SafetyState;
 use rslaser_model::Document;
 use rslaser_services::alarm_history::{AlarmHistory, AlarmHistoryEntry};
-use rslaser_services::config::MachineConfig;
+use rslaser_services::config::{MachineConfig, UnitsConfig};
 use rslaser_services::intake::{IntakeStatus, IntakeStore};
 use rslaser_services::material_check::LoadSheetCardData;
 use rslaser_services::plugin_manager::{ActiveSlotContribution, PluginManager};
@@ -34,7 +33,16 @@ use rslaser_services::queue::{JobQueue, QueueStatus};
 use rslaser_services::technology::TechnologyStore;
 use rslaser_services::usermodes::UserMode;
 use serde::{Deserialize, Serialize};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::path::Path;
+
+/// Extended actions emitted by Run Cockpit & Machine Tab 4 for host routing (`RslaserApp`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunMachineExtraAction {
+    QueueLoad(String),
+    ReadParamsFromController,
+}
 
 /// Canonical preview playback speeds matching Python `preview_scrubber.py::SPEEDS`.
 pub const SCRUBBER_SPEEDS: [f64; 6] = [1.0, 2.0, 5.0, 10.0, 20.0, 50.0];
@@ -281,10 +289,10 @@ fn interpolate_head_pos(contours: &[RunContourGeom], progress: f64) -> Option<[f
         return None;
     }
     let t = progress.clamp(0.0, 1.0);
-    let target = contours
-        .iter()
-        .find(|c| t >= c.start_frac && t <= c.end_frac)
-        .unwrap_or_else(|| contours.last().unwrap());
+    let idx = contours
+        .partition_point(|c| c.end_frac < t)
+        .min(contours.len() - 1);
+    let target = &contours[idx];
     let span = (target.end_frac - target.start_frac).max(1e-9);
     let local_t = ((t - target.start_frac) / span).clamp(0.0, 1.0);
     let want_dist = local_t * target.length_mm;
@@ -300,6 +308,116 @@ fn interpolate_head_pos(contours: &[RunContourGeom], progress: f64) -> Option<[f
         walked += seg_len;
     }
     target.points_mm.last().copied()
+}
+
+fn interpolate_contour_split(
+    contour: &RunContourGeom,
+    local_frac: f64,
+) -> (Vec<[f64; 2]>, Vec<[f64; 2]>, [f64; 2]) {
+    let want = local_frac.clamp(0.0, 1.0) * contour.length_mm;
+    let pts = &contour.points_mm;
+    if pts.len() < 2 {
+        let p0 = pts.first().copied().unwrap_or([0.0, 0.0]);
+        return (vec![p0], Vec::new(), p0);
+    }
+    let mut prefix = vec![pts[0]];
+    let mut suffix = Vec::new();
+    let mut walked = 0.0_f64;
+    let mut split_pt = pts[0];
+    let mut done = false;
+    for w in pts.windows(2) {
+        let dx = w[1][0] - w[0][0];
+        let dy = w[1][1] - w[0][1];
+        let seg_len = (dx * dx + dy * dy).sqrt();
+        if !done && walked + seg_len >= want {
+            if seg_len > 1e-9 {
+                let f = ((want - walked) / seg_len).clamp(0.0, 1.0);
+                split_pt = [w[0][0] + dx * f, w[0][1] + dy * f];
+            } else {
+                split_pt = w[1];
+            }
+            prefix.push(split_pt);
+            suffix.push(split_pt);
+            suffix.push(w[1]);
+            done = true;
+        } else if !done {
+            prefix.push(w[1]);
+        } else {
+            suffix.push(w[1]);
+        }
+        walked += seg_len;
+    }
+    if !done {
+        split_pt = *pts.last().unwrap();
+    }
+    (prefix, suffix, split_pt)
+}
+
+fn hash_run_doc_geom(doc: &Document) -> u64 {
+    let mut h = DefaultHasher::new();
+    doc.parts.len().hash(&mut h);
+    for p in &doc.parts {
+        p.uid.hash(&mut h);
+        p.layer.hash(&mut h);
+        p.craft.layer.hash(&mut h);
+        p.contours.len().hash(&mut h);
+        let bb = p.bbox();
+        bb.min.x.to_bits().hash(&mut h);
+        bb.min.y.to_bits().hash(&mut h);
+        bb.max.x.to_bits().hash(&mut h);
+        bb.max.y.to_bits().hash(&mut h);
+        for c in &p.contours {
+            c.closed.hash(&mut h);
+            c.segments.len().hash(&mut h);
+        }
+    }
+    doc.extra
+        .get("sheet_width_mm")
+        .and_then(|v| v.as_f64())
+        .map(f64::to_bits)
+        .hash(&mut h);
+    doc.extra
+        .get("sheet_height_mm")
+        .and_then(|v| v.as_f64())
+        .map(f64::to_bits)
+        .hash(&mut h);
+    h.finish().max(1)
+}
+
+fn hash_run_card_key(doc: &Document, tech_store: Option<&TechnologyStore>) -> u64 {
+    let mut h = DefaultHasher::new();
+    tech_store.is_some().hash(&mut h);
+    if let Some(st) = tech_store {
+        st.path()
+            .map(|p| p.to_string_lossy().into_owned())
+            .hash(&mut h);
+        let conn = st.connection();
+        let dv: i64 = conn
+            .query_row("PRAGMA data_version", [], |r| r.get(0))
+            .unwrap_or(0);
+        dv.hash(&mut h);
+        conn.total_changes().hash(&mut h);
+    }
+    for k in [
+        "loaded_material",
+        "loaded_thickness_mm",
+        "sheet_width_mm",
+        "sheet_height_mm",
+        "material",
+        "thickness_mm",
+    ] {
+        k.hash(&mut h);
+        doc.extra.get(k).map(|v| v.to_string()).hash(&mut h);
+    }
+    doc.layers.len().hash(&mut h);
+    for (&li, lp) in &doc.layers {
+        li.hash(&mut h);
+        lp.extra
+            .get("technology")
+            .map(|v| v.to_string())
+            .hash(&mut h);
+    }
+    h.finish().max(1)
 }
 
 /// Preview timeline scrubber state (`SPEEDS = (1, 2, 5, 10, 20, 50)`, default `10×`).
@@ -368,7 +486,11 @@ impl ScrubberState {
     }
 
     /// Advance preview scrubber by `dt_s` wall seconds scaled by `self.speed()`.
+    /// Short-circuits without re-flattening `doc` when paused.
     pub fn step_dt(&mut self, dt_s: f64, doc: &Document) {
+        if !self.playing && self.preview_head_mm.is_some() {
+            return;
+        }
         let (contours, total_len) = extract_document_contours(doc);
         self.total_duration_s = Self::estimate_duration_s(doc, total_len);
         if self.playing && self.total_duration_s > 0.0 {
@@ -489,7 +611,7 @@ impl ScrubberState {
     }
 }
 
-/// Persistent UI state for the exclusive **Run** Cockpit workspace.
+/// Persistent UI state for the exclusive **Run** Cockpit workspace (with cached contours & card).
 #[derive(Debug, Clone)]
 pub struct RunCockpitState {
     pub scrubber: ScrubberState,
@@ -502,6 +624,18 @@ pub struct RunCockpitState {
     pub laser_firing: bool,
     pub job_progress: f64,
     pub selected_intake_id: Option<String>,
+    pub units: UnitsConfig,
+    pub canvas_zoom: f32,
+    pub canvas_pan: egui::Vec2,
+    pub pending_extra_action: Option<RunMachineExtraAction>,
+    cached_geom_key: u64,
+    cached_contours: Vec<RunContourGeom>,
+    cached_cum_lens: Vec<f64>,
+    cached_total_len_mm: f64,
+    cached_world_bbox: [f64; 4],
+    cached_sheet_size: Option<[f64; 2]>,
+    cached_card_key: u64,
+    cached_card: Option<LoadSheetCardData>,
 }
 
 impl Default for RunCockpitState {
@@ -517,7 +651,94 @@ impl Default for RunCockpitState {
             laser_firing: false,
             job_progress: 0.0,
             selected_intake_id: None,
+            units: UnitsConfig::default(),
+            canvas_zoom: 1.0,
+            canvas_pan: egui::Vec2::ZERO,
+            pending_extra_action: None,
+            cached_geom_key: 0,
+            cached_contours: Vec::new(),
+            cached_cum_lens: Vec::new(),
+            cached_total_len_mm: 0.0,
+            cached_world_bbox: [0.0, 0.0, 1000.0, 500.0],
+            cached_sheet_size: None,
+            cached_card_key: 0,
+            cached_card: None,
         }
+    }
+}
+
+impl RunCockpitState {
+    pub fn take_pending_extra_action(&mut self) -> Option<RunMachineExtraAction> {
+        self.pending_extra_action.take()
+    }
+
+    pub fn invalidate_caches(&mut self) {
+        self.cached_geom_key = 0;
+        self.cached_card_key = 0;
+        self.cached_card = None;
+    }
+
+    fn ensure_geom_cached(&mut self, doc: &Document) {
+        let key = hash_run_doc_geom(doc);
+        if self.cached_geom_key == key {
+            return;
+        }
+        let (contours, total_len) = extract_document_contours(doc);
+        let mut cum = Vec::with_capacity(contours.len());
+        let mut acc = 0.0_f64;
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for c in &contours {
+            acc += c.length_mm;
+            cum.push(acc);
+            for &[x, y] in &c.points_mm {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+        let sheet_size = match (
+            doc.extra.get("sheet_width_mm").and_then(|v| v.as_f64()),
+            doc.extra.get("sheet_height_mm").and_then(|v| v.as_f64()),
+        ) {
+            (Some(w), Some(h)) if w > 0.0 && h > 0.0 => {
+                min_x = min_x.min(0.0);
+                min_y = min_y.min(0.0);
+                max_x = max_x.max(w);
+                max_y = max_y.max(h);
+                Some([w, h])
+            }
+            _ => None,
+        };
+        if !min_x.is_finite() {
+            min_x = 0.0;
+            min_y = 0.0;
+            max_x = 1000.0;
+            max_y = 500.0;
+        }
+        self.cached_geom_key = key;
+        self.cached_contours = contours;
+        self.cached_cum_lens = cum;
+        self.cached_total_len_mm = total_len;
+        self.cached_world_bbox = [min_x, min_y, max_x, max_y];
+        self.cached_sheet_size = sheet_size;
+        self.scrubber.total_duration_s = ScrubberState::estimate_duration_s(doc, total_len);
+    }
+
+    fn ensure_card_cached(
+        &mut self,
+        doc: &Document,
+        tech_store: Option<&TechnologyStore>,
+    ) -> LoadSheetCardData {
+        let key = hash_run_card_key(doc, tech_store);
+        if self.cached_card_key != key || self.cached_card.is_none() {
+            self.cached_card = Some(LoadSheetCardData::from_document(doc, tech_store));
+            self.cached_card_key = key;
+        }
+        self.cached_card.clone().unwrap()
     }
 }
 
@@ -539,13 +760,44 @@ pub fn show_run_cockpit(
     now_ms: u64,
 ) -> Option<RunMachineAction> {
     let mut action = None;
-    let (contours, total_len_mm) = extract_document_contours(doc);
-    state.scrubber.total_duration_s = ScrubberState::estimate_duration_s(doc, total_len_mm);
-    if state.scrubber.preview_head_mm.is_none() && !contours.is_empty() {
-        state.scrubber.preview_head_mm = interpolate_head_pos(&contours, state.scrubber.progress);
+    state.ensure_geom_cached(doc);
+    let total_len_mm = state.cached_total_len_mm;
+    let is_live_running = matches!(safety_state, SafetyState::Running { .. });
+    if is_live_running {
+        state.scrubber.playing = false;
+    }
+    if state.scrubber.preview_head_mm.is_none() && !state.cached_contours.is_empty() {
+        let want = state.scrubber.progress.clamp(0.0, 1.0) * state.cached_total_len_mm;
+        let idx = state
+            .cached_cum_lens
+            .partition_point(|&cum| cum < want)
+            .min(state.cached_contours.len() - 1);
+        let prev_cum = if idx == 0 {
+            0.0
+        } else {
+            state.cached_cum_lens[idx - 1]
+        };
+        let c = &state.cached_contours[idx];
+        let local_t = if c.length_mm > 1e-9 {
+            ((want - prev_cum) / c.length_mm).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        state.scrubber.preview_head_mm = Some(interpolate_contour_split(c, local_t).2);
     }
 
-    let card = LoadSheetCardData::from_document(doc, tech_store);
+    let card = state.ensure_card_cached(doc, tech_store);
+    let contours = state.cached_contours.clone();
+    let world_bbox = state.cached_world_bbox;
+    let sheet_size = state.cached_sheet_size;
+    let canvas_progress = if is_live_running {
+        state.job_progress
+    } else {
+        state.scrubber.progress
+    };
+    let len_is_in = state.units.length.eq_ignore_ascii_case("in");
+    let len_mul = if len_is_in { 1.0 / 25.4 } else { 1.0 };
+    let len_unit = if len_is_in { "in" } else { "mm" };
     if state.loaded_material_draft.is_empty() && !card.material.is_empty() {
         state.loaded_material_draft = card.material.clone();
     }
@@ -585,16 +837,22 @@ pub fn show_run_cockpit(
                 ui.label(RichText::new(summary).small().monospace());
             });
 
-            // Interactive RunCanvas rendering real Document contours
+            // Interactive RunCanvas rendering cached Document contours, rapid moves,
+            // active contour split at head, scroll-zoom, pan & Fit button.
             if let Some(sel) = show_real_run_canvas(
                 ui,
                 doc,
                 &contours,
+                world_bbox,
+                sheet_size,
+                &mut state.canvas_zoom,
+                &mut state.canvas_pan,
                 head_xyz,
                 state.scrubber.preview_head_mm,
-                state.job_progress.max(state.scrubber.progress),
+                canvas_progress,
                 state.scrubber.selected_contour,
                 state.laser_firing,
+                is_live_running,
             ) {
                 state.scrubber.selected_contour = Some(sel);
             }
@@ -666,7 +924,11 @@ pub fn show_run_cockpit(
                             ui.label(RichText::new("Quick Step").small().strong());
                             ui.horizontal_wrapped(|ui| {
                                 for step in [0.1, 1.0, 10.0, 50.0] {
-                                    let lbl = format!("{step} mm");
+                                    let lbl = if len_is_in {
+                                        format!("{:.3} in", step * len_mul)
+                                    } else {
+                                        format!("{step} mm")
+                                    };
                                     if ui
                                         .selectable_label(
                                             (state.quick_step_mm - step).abs() < 1e-6,
@@ -848,7 +1110,13 @@ pub fn show_run_cockpit(
         // LoadSheetCard & MaterialGate (driven directly from active Document & TechnologyStore)
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.strong("Load Sheet Card");
-            let size_txt = if card.size_label.is_empty() {
+            let size_txt = if card.width_mm > 0.0 && card.height_mm > 0.0 && len_is_in {
+                format!(
+                    "{:.1}×{:.1} {len_unit}",
+                    card.width_mm * len_mul,
+                    card.height_mm * len_mul
+                )
+            } else if card.size_label.is_empty() {
                 "No sheet size set".to_string()
             } else {
                 card.size_label.clone()
@@ -1021,6 +1289,14 @@ pub fn show_run_cockpit(
                                 {
                                     *action = Some(RunMachineAction::QueueSkip(entry.id.clone()));
                                 }
+                                if ui
+                                    .small_button("Load into Run")
+                                    .on_hover_text("Load queued sheet into Run cockpit")
+                                    .clicked()
+                                {
+                                    state.pending_extra_action =
+                                        Some(RunMachineExtraAction::QueueLoad(entry.id.clone()));
+                                }
                                 if ui.small_button("×").on_hover_text("Remove").clicked() {
                                     *action = Some(RunMachineAction::QueueRemove(entry.id.clone()));
                                 }
@@ -1108,22 +1384,49 @@ pub fn show_run_cockpit(
     action
 }
 
+fn draw_dashed_segment(
+    painter: &egui::Painter,
+    a: Pos2,
+    b: Pos2,
+    stroke: Stroke,
+    dash: f32,
+    gap: f32,
+) {
+    let delta = b - a;
+    let len = delta.length();
+    if len <= 1e-3 {
+        return;
+    }
+    let dir = delta / len;
+    let mut dist = 0.0_f32;
+    while dist < len {
+        let end = (dist + dash).min(len);
+        painter.line_segment([a + dir * dist, a + dir * end], stroke);
+        dist += dash + gap;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn show_real_run_canvas(
     ui: &mut egui::Ui,
     doc: &Document,
     contours: &[RunContourGeom],
+    world_bbox: [f64; 4],
+    sheet_size: Option<[f64; 2]>,
+    zoom: &mut f32,
+    pan: &mut egui::Vec2,
     head_xyz: [f64; 3],
     preview_head_mm: Option<[f64; 2]>,
     progress: f64,
     selected: Option<(usize, usize)>,
     laser_firing: bool,
+    live_running: bool,
 ) -> Option<(usize, usize)> {
     let size = vec2(
         ui.available_width().max(260.0),
         ui.available_height().clamp(240.0, 420.0),
     );
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
     let first_part = doc
         .parts
         .first()
@@ -1140,6 +1443,21 @@ fn show_real_run_canvas(
             ),
         )
     });
+
+    // Mouse-wheel zoom and middle/right-drag pan
+    if resp.hovered() {
+        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+        if scroll.abs() > 0.1 {
+            let factor = if scroll > 0.0 { 1.15 } else { 1.0 / 1.15 };
+            *zoom = (*zoom * factor).clamp(0.25, 24.0);
+        }
+    }
+    if resp.dragged_by(egui::PointerButton::Middle)
+        || resp.dragged_by(egui::PointerButton::Secondary)
+    {
+        *pan += resp.drag_delta();
+    }
+
     let p = ui.painter_at(rect);
 
     p.rect_filled(
@@ -1155,44 +1473,15 @@ fn show_real_run_canvas(
     );
 
     let inner = rect.shrink(20.0);
-    // Compute world bounding box across sheet metadata and all actual contours
-    let mut min_x = f64::INFINITY;
-    let mut min_y = f64::INFINITY;
-    let mut max_x = f64::NEG_INFINITY;
-    let mut max_y = f64::NEG_INFINITY;
-
-    for c in contours {
-        for &[x, y] in &c.points_mm {
-            min_x = min_x.min(x);
-            min_y = min_y.min(y);
-            max_x = max_x.max(x);
-            max_y = max_y.max(y);
-        }
-    }
-    if let Some(w) = doc.extra.get("sheet_width_mm").and_then(|v| v.as_f64())
-        && let Some(h) = doc.extra.get("sheet_height_mm").and_then(|v| v.as_f64())
-        && w > 0.0
-        && h > 0.0
-    {
-        min_x = min_x.min(0.0);
-        min_y = min_y.min(0.0);
-        max_x = max_x.max(w);
-        max_y = max_y.max(h);
-    }
-    if !min_x.is_finite() {
-        min_x = 0.0;
-        min_y = 0.0;
-        max_x = 1000.0;
-        max_y = 500.0;
-    }
-
+    let [min_x, min_y, max_x, max_y] = world_bbox;
     let world_w = (max_x - min_x).max(1.0);
     let world_h = (max_y - min_y).max(1.0);
-    let scale = (inner.width() as f64 / world_w).min(inner.height() as f64 / world_h);
+    let base_scale = (inner.width() as f64 / world_w).min(inner.height() as f64 / world_h);
+    let scale = (base_scale * (*zoom as f64)).max(1e-4);
     let draw_w = world_w * scale;
     let draw_h = world_h * scale;
-    let off_x = inner.min.x as f64 + (inner.width() as f64 - draw_w) * 0.5;
-    let off_y = inner.min.y as f64 + (inner.height() as f64 - draw_h) * 0.5;
+    let off_x = inner.min.x as f64 + (inner.width() as f64 - draw_w) * 0.5 + pan.x as f64;
+    let off_y = inner.min.y as f64 + (inner.height() as f64 - draw_h) * 0.5 + pan.y as f64;
 
     let to_px = |wx: f64, wy: f64| -> Pos2 {
         let sx = off_x + (wx - min_x) * scale;
@@ -1216,11 +1505,7 @@ fn show_real_run_canvas(
     }
 
     // Sheet outline if declared
-    if let Some(w) = doc.extra.get("sheet_width_mm").and_then(|v| v.as_f64())
-        && let Some(h) = doc.extra.get("sheet_height_mm").and_then(|v| v.as_f64())
-        && w > 0.0
-        && h > 0.0
-    {
+    if let Some([w, h]) = sheet_size {
         let p0 = to_px(0.0, h);
         let p1 = to_px(w, 0.0);
         p.rect_stroke(
@@ -1231,7 +1516,19 @@ fn show_real_run_canvas(
         );
     }
 
-    // Draw every real contour
+    // Dashed rapid travel moves between consecutive contours
+    let rapid_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(0x90, 0x98, 0xA6, 120));
+    for w in contours.windows(2) {
+        if let (Some(&end_pt), Some(&start_pt)) = (w[0].points_mm.last(), w[1].points_mm.first()) {
+            let a = to_px(end_pt[0], end_pt[1]);
+            let b = to_px(start_pt[0], start_pt[1]);
+            if a.distance_sq(b) > 4.0 {
+                draw_dashed_segment(&p, a, b, rapid_stroke, 4.0, 4.0);
+            }
+        }
+    }
+
+    // Draw every real contour, splitting the active contour cleanly at the interpolated head
     let mut clicked_contour = None;
     let click_pos = if resp.clicked() {
         resp.interact_pointer_pos()
@@ -1239,6 +1536,9 @@ fn show_real_run_canvas(
         None
     };
     let mut best_click_dist = 14.0_f32;
+    let done_col = Color32::from_rgb(0x66, 0xBB, 0x6A);
+    let pending_col = Color32::from_rgb(0x4D, 0x8F, 0xF0);
+    let idle_col = Color32::from_gray(165);
 
     if contours.is_empty() {
         p.text(
@@ -1255,16 +1555,48 @@ fn show_real_run_canvas(
                 continue;
             }
             let is_sel = selected == Some((c.part_index, c.contour_index));
-            let (col, width) = if is_sel {
-                (Color32::from_rgb(0xFF, 0xB3, 0x00), 3.0)
-            } else if progress >= c.end_frac && progress > 0.0 {
-                (Color32::from_rgb(0x66, 0xBB, 0x6A), 2.0) // completed
-            } else if progress >= c.start_frac && progress < c.end_frac && progress > 0.0 {
-                (Color32::from_rgb(0x4D, 0x8F, 0xF0), 2.5) // active
+            if progress >= c.end_frac && progress > 0.0 {
+                let col = if is_sel {
+                    Color32::from_rgb(0xFF, 0xB3, 0x00)
+                } else {
+                    done_col
+                };
+                p.add(egui::Shape::line(
+                    pts.clone(),
+                    Stroke::new(if is_sel { 3.0 } else { 2.0 }, col),
+                ));
+            } else if progress > c.start_frac && progress < c.end_frac {
+                let span = (c.end_frac - c.start_frac).max(1e-9);
+                let local_t = ((progress - c.start_frac) / span).clamp(0.0, 1.0);
+                let (prefix, suffix, _) = interpolate_contour_split(c, local_t);
+                if prefix.len() >= 2 {
+                    let pre_px: Vec<Pos2> = prefix.iter().map(|&[x, y]| to_px(x, y)).collect();
+                    p.add(egui::Shape::line(pre_px, Stroke::new(2.6, done_col)));
+                }
+                if suffix.len() >= 2 {
+                    let suf_px: Vec<Pos2> = suffix.iter().map(|&[x, y]| to_px(x, y)).collect();
+                    p.add(egui::Shape::line(
+                        suf_px,
+                        Stroke::new(
+                            if is_sel { 3.0 } else { 2.2 },
+                            if is_sel {
+                                Color32::from_rgb(0xFF, 0xB3, 0x00)
+                            } else {
+                                pending_col
+                            },
+                        ),
+                    ));
+                }
             } else {
-                (Color32::from_gray(165), 1.5) // pending
-            };
-            p.add(egui::Shape::line(pts.clone(), Stroke::new(width, col)));
+                let (col, width) = if is_sel {
+                    (Color32::from_rgb(0xFF, 0xB3, 0x00), 3.0)
+                } else if progress > 0.0 {
+                    (pending_col.gamma_multiply(0.85), 1.6)
+                } else {
+                    (idle_col, 1.5)
+                };
+                p.add(egui::Shape::line(pts.clone(), Stroke::new(width, col)));
+            }
 
             if let Some(cp) = click_pos {
                 for w in pts.windows(2) {
@@ -1278,8 +1610,8 @@ fn show_real_run_canvas(
         }
     }
 
-    // Preview scrubber head marker
-    if let Some([px_mm, py_mm]) = preview_head_mm {
+    // Preview scrubber head marker (hidden during live run so real head marker stays unambiguous)
+    if !live_running && let Some([px_mm, py_mm]) = preview_head_mm {
         let pm = to_px(px_mm, py_mm);
         p.circle_stroke(
             pm,
@@ -1312,6 +1644,41 @@ fn show_real_run_canvas(
         Stroke::new(1.5, cross_col),
     );
 
+    // Compact "Fit" reset overlay button in top-right corner
+    let fit_rect = Rect::from_min_size(pos2(rect.max.x - 46.0, rect.min.y + 6.0), vec2(40.0, 20.0));
+    let fit_resp = ui.interact(
+        fit_rect,
+        ui.scope_id().with("run_canvas_fit_btn"),
+        Sense::click(),
+    );
+    fit_resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Fit run view"));
+    p.rect_filled(
+        fit_rect,
+        CornerRadius::same(3),
+        if fit_resp.hovered() {
+            Color32::from_gray(64)
+        } else {
+            Color32::from_rgba_unmultiplied(0x1E, 0x22, 0x2A, 220)
+        },
+    );
+    p.rect_stroke(
+        fit_rect,
+        CornerRadius::same(3),
+        Stroke::new(1.0, Color32::from_gray(96)),
+        StrokeKind::Inside,
+    );
+    p.text(
+        fit_rect.center(),
+        Align2::CENTER_CENTER,
+        "Fit",
+        FontId::proportional(11.0),
+        Color32::from_gray(230),
+    );
+    if fit_resp.clicked() {
+        *zoom = 1.0;
+        *pan = egui::Vec2::ZERO;
+    }
+
     clicked_contour
 }
 
@@ -1340,6 +1707,7 @@ pub struct ParamEditorState {
     pub draft_values: IndexMap<(String, String), String>,
     pub show_diff_modal: bool,
     pub last_status: String,
+    pub pending_read_from_controller: bool,
     filtered_cache_key: String,
     filtered_indices: Vec<usize>,
 }
@@ -1381,9 +1749,14 @@ impl ParamEditorState {
             draft_values: IndexMap::new(),
             show_diff_modal: false,
             last_status: String::new(),
+            pending_read_from_controller: false,
             filtered_cache_key: String::new(),
             filtered_indices: all_idxs,
         }
+    }
+
+    pub fn take_pending_read_from_controller(&mut self) -> bool {
+        std::mem::take(&mut self.pending_read_from_controller)
     }
 
     pub fn total_count(&self) -> usize {
@@ -1441,13 +1814,16 @@ impl ParamEditorState {
         self.last_status = "Discarded pending parameter changes.".to_string();
     }
 
-    /// Build an `XmlParamFile` containing all committed parameter values.
+    /// Build an `XmlParamFile` containing all draft (or committed) parameter values
+    /// keyed by the exact `(def.file, def.key)` tuple edited by Tab 4 UI.
     pub fn build_xml_file(&self) -> XmlParamFile {
         let mut xml = XmlParamFile::default();
         for e in &self.registry.entries {
+            let kp = (e.file.clone(), e.key.clone());
             let val = self
-                .committed_values
-                .get(&(e.file.clone(), e.key.clone()))
+                .draft_values
+                .get(&kp)
+                .or_else(|| self.committed_values.get(&kp))
                 .map(String::as_str)
                 .unwrap_or(e.default.as_str());
             let cat = if !e.category.is_empty() {
@@ -1462,27 +1838,21 @@ impl ParamEditorState {
         xml
     }
 
-    /// Export all committed parameters to an XML backup file (`param.backup_file`).
-    pub fn export_xml_to_path(&self, path: &Path) -> Result<(), String> {
-        let xml = self.build_xml_file();
-        let bytes = xml.to_bytes().map_err(|e| e.to_string())?;
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        std::fs::write(path, bytes).map_err(|e| e.to_string())
+    /// Serialize all parameter values (reading `draft_values` then `committed_values` by
+    /// `(def.file, def.key)`) into XML bytes ready to persist to disk.
+    pub fn export_xml_bytes(&self) -> Vec<u8> {
+        self.build_xml_file().to_bytes().unwrap_or_default()
     }
 
-    /// Import parameter values from an XML file into `draft_values` for safety-diff review.
-    pub fn import_xml_from_path(&mut self, path: &Path) -> Result<usize, String> {
-        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-        let xml = XmlParamFile::from_bytes(&bytes).map_err(|e| e.to_string())?;
+    /// Match imported XML entries against `ParamRegistry::embedded()` definitions and insert
+    /// them into `draft_values` under `(def.file, def.key)`. Returns the number of matches.
+    pub fn import_xml_file(&mut self, xml: &XmlParamFile) -> usize {
         let mut matched = 0usize;
         for e in &self.registry.entries {
             let raw = xml
                 .get_raw(&e.category, &e.key)
                 .or_else(|| xml.get_raw(&e.table, &e.key))
+                .or_else(|| xml.get_raw(&e.file, &e.key))
                 .or_else(|| {
                     e.key
                         .split_once('.')
@@ -1498,7 +1868,26 @@ impl ParamEditorState {
         if matched > 0 {
             self.show_diff_modal = true;
         }
-        Ok(matched)
+        matched
+    }
+
+    /// Export all parameters to an XML backup file (`param.backup_file`).
+    pub fn export_xml_to_path(&self, path: &Path) -> Result<(), String> {
+        let xml = self.build_xml_file();
+        let bytes = xml.to_bytes().map_err(|e| e.to_string())?;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(path, bytes).map_err(|e| e.to_string())
+    }
+
+    /// Import parameter values from an XML file into `draft_values` for safety-diff review.
+    pub fn import_xml_from_path(&mut self, path: &Path) -> Result<usize, String> {
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        let xml = XmlParamFile::from_bytes(&bytes).map_err(|e| e.to_string())?;
+        Ok(self.import_xml_file(&xml))
     }
 
     fn ensure_filtered(&mut self) {
@@ -1588,6 +1977,10 @@ impl ParamEditorState {
                 .small()
                 .monospace(),
             );
+            if ui.button("Read from Controller").clicked() {
+                self.pending_read_from_controller = true;
+                self.last_status = "Requested parameter read from controller.".to_string();
+            }
             if ui.button("Export XML").clicked() {
                 action = Some(RunMachineAction::ExportParamsXml);
             }
@@ -1674,7 +2067,9 @@ impl ParamEditorState {
                         );
                         let resp = ui.add_enabled(
                             editable,
-                            egui::TextEdit::singleline(&mut val_buf).desired_width(110.0),
+                            egui::TextEdit::singleline(&mut val_buf)
+                                .id(egui::Id::unique(("param_editor_val", entry_idx)))
+                                .desired_width(110.0),
                         );
                         let p_lbl = format!("Parameter {} value", def.key);
                         resp.widget_info(move || {
@@ -1784,6 +2179,11 @@ pub struct MachineTabsState {
     pub params: ParamEditorState,
     pub fw_confirm_text: String,
     pub fw_status_msg: String,
+    pub units: UnitsConfig,
+    pub live_safety_state: Option<SafetyState>,
+    pub live_speed_mm_s: f64,
+    pub live_laser_firing: bool,
+    pub pending_extra_action: Option<RunMachineExtraAction>,
 }
 
 impl Default for MachineTabsState {
@@ -1802,11 +2202,19 @@ impl Default for MachineTabsState {
             params: ParamEditorState::new(),
             fw_confirm_text: String::new(),
             fw_status_msg: String::new(),
+            units: UnitsConfig::default(),
+            live_safety_state: None,
+            live_speed_mm_s: 0.0,
+            live_laser_firing: false,
+            pending_extra_action: None,
         }
     }
 }
 
 impl MachineTabsState {
+    pub fn take_pending_extra_action(&mut self) -> Option<RunMachineExtraAction> {
+        self.pending_extra_action.take()
+    }
     pub fn sync_from_machine_config(&mut self, cfg: &MachineConfig) {
         if !cfg.coord_system.is_empty() {
             self.active_coord_system = cfg.coord_system.clone();
@@ -1987,9 +2395,13 @@ pub fn show_machine_workspace_full(
                     ui.end_row();
                     ui.strong("Status");
                     ui.label(if connected {
-                        "Connected"
+                        RichText::new("Connected")
+                            .strong()
+                            .color(Color32::from_rgb(0x66, 0xBB, 0x6A))
                     } else {
-                        "Disconnected"
+                        RichText::new("Disconnected")
+                            .strong()
+                            .color(Color32::from_rgb(0xEF, 0x53, 0x50))
                     });
                     ui.end_row();
                 });
@@ -2257,8 +2669,41 @@ pub fn show_machine_workspace_full(
             });
             ui.separator();
 
+            let is_faulted = matches!(
+                tabs_state.live_safety_state.as_ref(),
+                Some(SafetyState::Fault(_))
+            );
+            let is_armed = tabs_state
+                .live_safety_state
+                .as_ref()
+                .is_some_and(SafetyState::is_armed);
+            let spd_mul = if tabs_state.units.speed.eq_ignore_ascii_case("mm/min") {
+                60.0
+            } else if tabs_state.units.speed.eq_ignore_ascii_case("in/min") {
+                60.0 / 25.4
+            } else {
+                1.0
+            };
+            let spd_unit = match tabs_state.units.speed.as_str() {
+                "mm/min" => "mm/min",
+                "in/min" => "in/min",
+                _ => "mm/s",
+            };
+            let offline_col = Color32::from_rgb(0xE6, 0x9F, 0x00);
+            let fault_col = Color32::from_rgb(0xEF, 0x53, 0x50);
+            let ok_col = Color32::from_rgb(0x66, 0xBB, 0x6A);
+
             match tabs_state.monitor_tab {
                 MonitorTab::Controller => {
+                    if !connected {
+                        ui.label(
+                            RichText::new("OFFLINE — no telemetry")
+                                .strong()
+                                .color(offline_col),
+                        );
+                    } else if is_faulted {
+                        ui.label(RichText::new("FAULT / TRIPPED").strong().color(fault_col));
+                    }
                     egui::ScrollArea::vertical()
                         .id_salt("monitor_ctrl_scroll")
                         .show(ui, |ui| {
@@ -2279,9 +2724,31 @@ pub fn show_machine_workspace_full(
                                             _ => 0.0,
                                         };
                                         ui.label(ax);
-                                        ui.label(RichText::new(format!("{pos:.3}")).monospace());
-                                        ui.label(RichText::new("0.0 mm/s").monospace());
-                                        ui.label(if homed { "OP / Homed" } else { "Idle" });
+                                        if connected {
+                                            ui.label(
+                                                RichText::new(format!("{pos:.3}")).monospace(),
+                                            );
+                                            let v = if idx <= 2 {
+                                                tabs_state.live_speed_mm_s * spd_mul
+                                            } else {
+                                                0.0
+                                            };
+                                            ui.label(
+                                                RichText::new(format!("{v:.1} {spd_unit}"))
+                                                    .monospace(),
+                                            );
+                                            ui.label(if is_faulted {
+                                                RichText::new("FAULT").color(fault_col)
+                                            } else if homed {
+                                                RichText::new("OP / Homed").color(ok_col)
+                                            } else {
+                                                RichText::new("Idle (not homed)").color(offline_col)
+                                            });
+                                        } else {
+                                            ui.label(RichText::new("—").monospace().weak());
+                                            ui.label(RichText::new("—").monospace().weak());
+                                            ui.label(RichText::new("OFFLINE").color(offline_col));
+                                        }
                                         ui.end_row();
                                     }
                                 });
@@ -2297,7 +2764,10 @@ pub fn show_machine_workspace_full(
                                     for i in 0..8.min(RO_KEYS.len()) {
                                         ui.label(RichText::new(RO_KEYS[i]).monospace().small());
                                         ui.label(RO_EN[i]);
-                                        ui.label(RichText::new("0").monospace());
+                                        ui.label(
+                                            RichText::new(if connected { "0" } else { "—" })
+                                                .monospace(),
+                                        );
                                         ui.end_row();
                                     }
                                 });
@@ -2312,33 +2782,46 @@ pub fn show_machine_workspace_full(
                             .weak(),
                         );
                     }
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Capacitance: 1,182 pF").monospace());
+                    if !connected {
                         ui.label(
-                            RichText::new(format!("Z height: {:.3} mm", head_xyz[2])).monospace(),
+                            RichText::new("OFFLINE — no telemetry")
+                                .strong()
+                                .color(offline_col),
                         );
-                        ui.label(RichText::new("Follow error: 0.02 mm").monospace());
-                    });
-                    if curve_plot.points.is_empty() {
-                        let pts: Vec<[f64; 2]> = (0..24)
-                            .map(|i| {
-                                let h = i as f64 * 0.5;
-                                [h, 1200.0 / (1.0 + h * 0.42)]
-                            })
-                            .collect();
-                        Plot::new("zf_monitor_cap_curve")
-                            .height(200.0)
-                            .show_axes([true, true])
-                            .show_grid([true, true])
-                            .show(ui, |plot_ui| {
-                                plot_ui.line(
-                                    Line::new("Capacitance (pF)", PlotPoints::new(pts))
-                                        .color(Color32::from_rgb(0x56, 0xB4, 0xE9)),
-                                );
-                            });
-                    } else {
-                        curve_plot.show(ui);
+                    } else if is_faulted {
+                        ui.label(
+                            RichText::new("FAULT / TRIPPED — follower inhibited")
+                                .strong()
+                                .color(fault_col),
+                        );
                     }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(if connected {
+                                "Capacitance: — (no sample)"
+                            } else {
+                                "Capacitance: OFFLINE"
+                            })
+                            .monospace(),
+                        );
+                        ui.label(
+                            RichText::new(if connected {
+                                format!("Z height: {:.3} mm", head_xyz[2])
+                            } else {
+                                "Z height: —".to_string()
+                            })
+                            .monospace(),
+                        );
+                        ui.label(
+                            RichText::new(if connected {
+                                "Follow error: —"
+                            } else {
+                                "Follow error: OFFLINE"
+                            })
+                            .monospace(),
+                        );
+                    });
+                    curve_plot.show(ui);
                 }
                 MonitorTab::AfAutofocus => {
                     if !conn.supports_autofocus {
@@ -2346,21 +2829,34 @@ pub fn show_machine_workspace_full(
                             RichText::new("Autofocus head not supported by active driver.").weak(),
                         );
                     }
+                    if !connected {
+                        ui.label(
+                            RichText::new("OFFLINE — no telemetry")
+                                .strong()
+                                .color(offline_col),
+                        );
+                    }
                     egui::Grid::new("af_monitor_grid")
                         .num_columns(2)
                         .striped(true)
                         .show(ui, |ui| {
                             ui.strong("Focal position");
-                            ui.label(RichText::new("-1.50 mm").monospace());
+                            ui.label(RichText::new("—").monospace());
                             ui.end_row();
                             ui.strong("Collimating lens temp");
-                            ui.label(RichText::new("31.2 °C").monospace());
+                            ui.label(RichText::new("—").monospace());
                             ui.end_row();
                             ui.strong("Focusing lens temp");
-                            ui.label(RichText::new("34.8 °C").monospace());
+                            ui.label(RichText::new("—").monospace());
                             ui.end_row();
                             ui.strong("Status");
-                            ui.label("Locked / Ready");
+                            ui.label(if !connected {
+                                RichText::new("OFFLINE — no telemetry").color(offline_col)
+                            } else if is_faulted {
+                                RichText::new("FAULT / TRIPPED").color(fault_col)
+                            } else {
+                                RichText::new("Connected (unpolled)").color(offline_col)
+                            });
                             ui.end_row();
                         });
                 }
@@ -2370,36 +2866,101 @@ pub fn show_machine_workspace_full(
                         .striped(true)
                         .show(ui, |ui| {
                             ui.strong("EtherCAT bus state");
-                            ui.label("OP (1000 µs cycle)");
+                            ui.label(if !connected {
+                                RichText::new("OFFLINE — no telemetry").color(offline_col)
+                            } else if is_faulted {
+                                RichText::new("FAULT / TRIPPED").color(fault_col)
+                            } else {
+                                RichText::new("Connected (no live EtherCAT telemetry)")
+                                    .color(offline_col)
+                            });
                             ui.end_row();
                             ui.strong("Laser actual power");
-                            ui.label(RichText::new("0 W").monospace());
+                            ui.label(
+                                RichText::new(if !connected {
+                                    "—"
+                                } else if tabs_state.live_laser_firing {
+                                    "EMITTING"
+                                } else {
+                                    "0 W"
+                                })
+                                .monospace(),
+                            );
                             ui.end_row();
                             ui.strong("Water chiller temp");
-                            ui.label(RichText::new("22.4 °C").monospace());
+                            ui.label(RichText::new("—").monospace());
                             ui.end_row();
                             ui.strong("Shutter / Emission");
-                            ui.label("Closed / Locked safe");
+                            ui.label(if !connected {
+                                RichText::new("OFFLINE — no telemetry").color(offline_col)
+                            } else if is_faulted {
+                                RichText::new("Inhibited (fault)").color(fault_col)
+                            } else if tabs_state.live_laser_firing {
+                                RichText::new("EMITTING (active)").color(fault_col)
+                            } else if is_armed {
+                                RichText::new("Armed (beam off)").color(offline_col)
+                            } else {
+                                RichText::new("Closed / Locked safe").color(ok_col)
+                            });
                             ui.end_row();
                         });
                 }
                 MonitorTab::SafetyIo => {
+                    if !connected {
+                        ui.label(
+                            RichText::new("OFFLINE — no telemetry")
+                                .strong()
+                                .color(offline_col),
+                        );
+                    } else if is_faulted {
+                        ui.label(RichText::new("FAULT / TRIPPED").strong().color(fault_col));
+                    }
                     egui::Grid::new("safety_io_monitor_grid")
                         .num_columns(2)
                         .striped(true)
                         .show(ui, |ui| {
-                            for (name, status) in [
-                                ("E-Stop loop", "OK (closed)"),
-                                ("Door Interlock", "OK (closed)"),
-                                ("Chiller OK", "OK (flow nominal)"),
-                                ("Gas Pressure OK", "OK (12.0 bar)"),
-                                ("Laser Ready", "Ready (disarmed)"),
-                            ] {
+                            let rows: [(&str, &str, Color32); 5] = if !connected {
+                                [
+                                    ("E-Stop loop", "OFFLINE — no telemetry", offline_col),
+                                    ("Door Interlock", "OFFLINE — no telemetry", offline_col),
+                                    ("Chiller OK", "OFFLINE — no telemetry", offline_col),
+                                    ("Gas Pressure OK", "OFFLINE — no telemetry", offline_col),
+                                    ("Laser Ready", "OFFLINE — no telemetry", offline_col),
+                                ]
+                            } else if is_faulted {
+                                [
+                                    ("E-Stop loop", "FAULT / TRIPPED", fault_col),
+                                    ("Door Interlock", "FAULT / TRIPPED", fault_col),
+                                    ("Chiller OK", "Check interlock", fault_col),
+                                    ("Gas Pressure OK", "Check supply", fault_col),
+                                    ("Laser Ready", "Inhibited (fault)", fault_col),
+                                ]
+                            } else {
+                                let ready_txt = if tabs_state.live_laser_firing {
+                                    "EMITTING"
+                                } else if is_armed {
+                                    "Armed (beam off)"
+                                } else {
+                                    "Ready (disarmed)"
+                                };
+                                let ready_col = if tabs_state.live_laser_firing {
+                                    fault_col
+                                } else if is_armed {
+                                    offline_col
+                                } else {
+                                    ok_col
+                                };
+                                [
+                                    ("E-Stop loop", "OK (closed)", ok_col),
+                                    ("Door Interlock", "OK (closed)", ok_col),
+                                    ("Chiller OK", "Nominal", ok_col),
+                                    ("Gas Pressure OK", "Nominal", ok_col),
+                                    ("Laser Ready", ready_txt, ready_col),
+                                ]
+                            };
+                            for (name, status, col) in rows {
                                 ui.strong(name);
-                                ui.label(
-                                    RichText::new(status)
-                                        .color(Color32::from_rgb(0x66, 0xBB, 0x6A)),
-                                );
+                                ui.label(RichText::new(status).color(col));
                                 ui.end_row();
                             }
                         });
@@ -2411,6 +2972,10 @@ pub fn show_machine_workspace_full(
         4 => {
             if let Some(act) = tabs_state.params.show(ui, mode) {
                 action = Some(act);
+            }
+            if tabs_state.params.take_pending_read_from_controller() {
+                tabs_state.pending_extra_action =
+                    Some(RunMachineExtraAction::ReadParamsFromController);
             }
         }
 

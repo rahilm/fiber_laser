@@ -330,6 +330,16 @@ impl CanvasTool {
         }
     }
 
+    /// True for tools that should snap cursor positions to object/grid snap points.
+    /// Contour-picking tools (`EditPick`, `CraftPick`, `ManualSort`) receive exact unsnapped
+    /// world coordinates matching the picked segment hit.
+    pub fn wants_snap(&self) -> bool {
+        !matches!(
+            self,
+            Self::EditPick { .. } | Self::CraftPick { .. } | Self::ManualSort { .. }
+        )
+    }
+
     /// Live or finished measurement for `MeasureTool` readout overlays.
     pub fn active_measure_preview(&self) -> Option<Measurement> {
         match self {
@@ -621,9 +631,13 @@ impl CanvasTool {
                 }
                 ToolKey::Return => (
                     true,
-                    Some(ToolOutput::ManualSortAssign {
-                        order: state.sequence.clone(),
-                    }),
+                    if state.sequence.is_empty() {
+                        None
+                    } else {
+                        Some(ToolOutput::ManualSortAssign {
+                            order: state.sequence.clone(),
+                        })
+                    },
                 ),
                 _ => (false, None),
             },
@@ -754,7 +768,7 @@ impl CanvasToolDriver {
             return;
         };
         let extra = tool.extra_snap_points();
-        let snapped = if self.snap_enabled && !mods.shift {
+        let snapped = if self.snap_enabled && !mods.shift && tool.wants_snap() {
             if let Some(hit) = index.snap(
                 &scene.parts,
                 world_pt,
@@ -795,10 +809,11 @@ impl CanvasToolDriver {
     ) -> Option<ToolOutput> {
         let tool = self.active.as_mut()?;
         if button == ToolButton::Right {
+            let is_manual_sort = matches!(tool, CanvasTool::ManualSort { .. });
             let (used, out) = tool.key(ToolKey::Return);
             if used {
                 self.last_output = out.clone();
-                if tool.is_done() {
+                if tool.is_done() || is_manual_sort {
                     self.active = None;
                     self.last_snap = None;
                     self.last_snap_hit = None;
@@ -814,7 +829,7 @@ impl CanvasToolDriver {
         }
         tool.set_tol_mm(MIN_CLICK_PX * mm_per_px);
         let extra = tool.extra_snap_points();
-        let snapped = if self.snap_enabled && !mods.shift {
+        let snapped = if self.snap_enabled && !mods.shift && tool.wants_snap() {
             if let Some(hit) = index.snap(
                 &scene.parts,
                 world_pt,
@@ -861,11 +876,13 @@ impl CanvasToolDriver {
         let Some(tool) = self.active.as_mut() else {
             return (false, None);
         };
+        let finish_manual_sort =
+            key == ToolKey::Return && matches!(tool, CanvasTool::ManualSort { .. });
         let (used, out) = tool.key(key);
         if let Some(ref o) = out {
             self.last_output = Some(o.clone());
         }
-        if tool.is_done() {
+        if tool.is_done() || finish_manual_sort {
             self.active = None;
             self.last_snap = None;
             self.last_snap_hit = None;

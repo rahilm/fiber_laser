@@ -41,6 +41,7 @@ rusqlite = { workspace = true }
 roxmltree = { workspace = true }
 zip = { workspace = true }
 usvg = { workspace = true }
+arboard = { version = "3.7.0", default-features = false }
 clap = { workspace = true }
 parking_lot = { workspace = true }
 arc-swap = { workspace = true }
@@ -48,6 +49,43 @@ crossbeam-channel = { workspace = true }
 indexmap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "NSApplication",
+    "NSAppearance",
+    "NSCell",
+    "NSEvent",
+    "NSMenu",
+    "NSMenuItem",
+    "NSOpenPanel",
+    "NSPanel",
+    "NSResponder",
+    "NSSavePanel",
+    "NSWindow",
+] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "NSArray",
+    "NSEnumerator",
+    "NSObjCRuntime",
+    "NSObject",
+    "NSProcessInfo",
+    "NSString",
+    "NSURL",
+] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [dev-dependencies]
 proptest = { workspace = true }

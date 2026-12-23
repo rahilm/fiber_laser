@@ -9,6 +9,7 @@ use egui::{
 use rslaser_model::{
     Arc, Contour, CoolPoint, Document, LeadParams, Line, MicroJoint, Part, Point, Segment,
 };
+use rslaser_services::config::UnitsConfig;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::f64::consts::PI;
@@ -169,7 +170,11 @@ pub struct PropertiesPanel {
     pub gap_len_draft: String,
     pub seal_enabled: bool,
     pub cool_enabled: bool,
+    pub units: UnitsConfig,
     last_sig: u64,
+    last_sel_uids: Vec<u64>,
+    prop_input_ids: Vec<Id>,
+    next_prop_input_ids: Vec<Id>,
     field_rects: Vec<(String, Rect)>,
     next_field_rects: Vec<(String, Rect)>,
 }
@@ -199,10 +204,22 @@ impl Default for PropertiesPanel {
             gap_len_draft: "0.5".to_string(),
             seal_enabled: false,
             cool_enabled: false,
+            units: UnitsConfig::default(),
             last_sig: 0,
+            last_sel_uids: Vec::new(),
+            prop_input_ids: Vec::new(),
+            next_prop_input_ids: Vec::new(),
             field_rects: Vec::new(),
             next_field_rects: Vec::new(),
         }
+    }
+}
+
+fn len_factor_suffix(units: &UnitsConfig) -> (f64, &'static str) {
+    if units.length.eq_ignore_ascii_case("in") {
+        (1.0 / 25.4, "in")
+    } else {
+        (1.0, "mm")
     }
 }
 
@@ -227,9 +244,10 @@ fn parse_num(s: &str) -> Option<f64> {
         .filter(|v| v.is_finite())
 }
 
-fn sel_signature(doc: &Document, scope: InspectorScope) -> u64 {
+fn sel_signature(doc: &Document, scope: InspectorScope, units: &UnitsConfig) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    units.length.hash(&mut h);
     for (i, p) in doc.parts.iter().enumerate() {
         if p.selected {
             i.hash(&mut h);
@@ -382,9 +400,11 @@ fn add_prop_text_edit(
     label: &str,
     prev_field_rects: &[(String, Rect)],
     next_field_rects: &mut Vec<(String, Rect)>,
+    next_input_ids: &mut Vec<Id>,
 ) -> (egui::Response, bool) {
     let prev = draft.clone();
     let resp = ui.add(egui::TextEdit::singleline(draft).desired_width(desired_width));
+    next_input_ids.push(resp.id);
     resp.widget_info({
         let l = label.to_string();
         move || WidgetInfo::labeled(Role::TextInput, true, l.clone())
@@ -458,11 +478,17 @@ fn add_prop_text_edit(
 
 impl PropertiesPanel {
     fn sync_from_selected(&mut self, doc: &Document, lead_diagram: &mut LeadDiagram, force: bool) {
-        let sig = sel_signature(doc, self.scope);
+        let sig = sel_signature(doc, self.scope, &self.units);
         if !force && sig == self.last_sig {
             return;
         }
         self.last_sig = sig;
+        self.last_sel_uids = doc
+            .parts
+            .iter()
+            .filter(|p| p.selected)
+            .map(|p| p.uid)
+            .collect();
         let Some(part) = doc.parts.iter().find(|p| p.selected) else {
             return;
         };
@@ -471,30 +497,32 @@ impl PropertiesPanel {
         {
             self.scope = InspectorScope::WholePart;
         }
+        let (len_mul, _) = len_factor_suffix(&self.units);
         let bb = part.bbox();
         self.name_draft = part.name.clone();
-        self.x_draft = fmt_num(bb.min.x);
-        self.y_draft = fmt_num(bb.min.y);
-        self.width_draft = fmt_num(bb.width());
-        self.height_draft = fmt_num(bb.height());
+        self.x_draft = fmt_num(bb.min.x * len_mul);
+        self.y_draft = fmt_num(bb.min.y * len_mul);
+        self.width_draft = fmt_num(bb.width() * len_mul);
+        self.height_draft = fmt_num(bb.height() * len_mul);
 
         let craft = match self.scope {
             InspectorScope::WholePart => &part.craft,
             InspectorScope::Contour(ci) => part.contours[ci].craft.as_ref().unwrap_or(&part.craft),
         };
-        self.lead_in_len_draft = fmt_num(craft.lead_in.length);
+        self.lead_in_len_draft = fmt_num(craft.lead_in.length * len_mul);
         self.lead_in_angle_draft = fmt_num(craft.lead_in.angle_deg);
-        self.lead_in_radius_draft = fmt_num(craft.lead_in.radius);
-        self.lead_out_len_draft = fmt_num(craft.lead_out.length);
+        self.lead_in_radius_draft = fmt_num(craft.lead_in.radius * len_mul);
+        self.lead_out_len_draft = fmt_num(craft.lead_out.length * len_mul);
         self.start_param_draft = fmt_num(craft.start_param.unwrap_or(0.0));
-        self.kerf_width_draft = fmt_num(craft.kerf_width);
+        self.kerf_width_draft = fmt_num(craft.kerf_width * len_mul);
         self.mj_count = craft.micro_joints.len() as i32;
-        self.mj_width_draft = fmt_num(craft.micro_joints.first().map(|m| m.width).unwrap_or(0.5));
+        self.mj_width_draft =
+            fmt_num(craft.micro_joints.first().map(|m| m.width).unwrap_or(0.5) * len_mul);
         self.overcut_enabled = craft.overcut.is_some();
-        self.overcut_len_draft = fmt_num(craft.overcut.unwrap_or(1.0));
+        self.overcut_len_draft = fmt_num(craft.overcut.unwrap_or(1.0) * len_mul);
         let gap_val = craft.extra.get("gap").and_then(Value::as_f64);
         self.gap_enabled = gap_val.is_some();
-        self.gap_len_draft = fmt_num(gap_val.unwrap_or(0.5));
+        self.gap_len_draft = fmt_num(gap_val.unwrap_or(0.5) * len_mul);
         self.seal_enabled = craft
             .extra
             .get("seal")
@@ -523,6 +551,8 @@ impl PropertiesPanel {
             .collect();
 
         if selected_parts.is_empty() {
+            self.last_sel_uids.clear();
+            self.prop_input_ids.clear();
             ui.label(RichText::new("Select a part or contour to inspect properties.").weak());
             if !inherited_fields.is_empty() {
                 ui.separator();
@@ -533,10 +563,21 @@ impl PropertiesPanel {
             return actions;
         }
 
-        let focus_any = ui.ctx().memory(|m| m.focused().is_some());
-        if !focus_any {
+        // Only suppress refresh when one of PropertiesPanel's OWN text inputs holds focus;
+        // clicking a different part on the canvas gives the canvas focus and MUST update immediately.
+        let sel_uids: Vec<u64> = selected_parts.iter().map(|(_, p)| p.uid).collect();
+        let selection_changed = sel_uids != self.last_sel_uids;
+        let prop_focused = ui.ctx().memory(|m| {
+            m.focused()
+                .is_some_and(|id| self.prop_input_ids.contains(&id))
+        });
+        if selection_changed {
+            self.sync_from_selected(doc, lead_diagram, true);
+        } else if !prop_focused {
             self.sync_from_selected(doc, lead_diagram, false);
         }
+        let (len_mul, len_unit) = len_factor_suffix(&self.units);
+        let len_inv = 1.0 / len_mul;
 
         let (_, primary) = selected_parts[0];
         let sel_count = selected_parts.len();
@@ -554,6 +595,7 @@ impl PropertiesPanel {
         };
 
         self.next_field_rects.clear();
+        self.next_prop_input_ids.clear();
         egui::ScrollArea::vertical()
             .id_salt("design_props_scroll")
             .auto_shrink([false, true])
@@ -615,6 +657,7 @@ impl PropertiesPanel {
                     );
                     name_edit
                         .widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Part name"));
+                    self.next_prop_input_ids.push(name_edit.id);
                     if commit_on_enter_or_blur(&name_edit, ui) && self.name_draft != primary.name {
                         actions.push(DesignInspectorAction::SetPartName(self.name_draft.clone()));
                     }
@@ -670,58 +713,71 @@ impl PropertiesPanel {
                     .show(ui, |ui| {
                         // X
                         ui.label("X");
+                        let x_lbl = format!("X ({len_unit})");
                         let (_, commit_x) = add_prop_text_edit(
                             ui,
                             &mut self.x_draft,
                             82.0,
-                            "X (mm)",
+                            &x_lbl,
                             &self.field_rects,
                             &mut self.next_field_rects,
+                            &mut self.next_prop_input_ids,
                         );
                         if commit_x
                             && let (Some(x), Some(y)) =
                                 (parse_num(&self.x_draft), parse_num(&self.y_draft))
                         {
-                            actions.push(DesignInspectorAction::MoveSelected { x_mm: x, y_mm: y });
+                            actions.push(DesignInspectorAction::MoveSelected {
+                                x_mm: x * len_inv,
+                                y_mm: y * len_inv,
+                            });
                         }
                         ui.end_row();
 
                         // Y
                         ui.label("Y");
+                        let y_lbl = format!("Y ({len_unit})");
                         let (_, commit_y) = add_prop_text_edit(
                             ui,
                             &mut self.y_draft,
                             82.0,
-                            "Y (mm)",
+                            &y_lbl,
                             &self.field_rects,
                             &mut self.next_field_rects,
+                            &mut self.next_prop_input_ids,
                         );
                         if commit_y
                             && let (Some(x), Some(y)) =
                                 (parse_num(&self.x_draft), parse_num(&self.y_draft))
                         {
-                            actions.push(DesignInspectorAction::MoveSelected { x_mm: x, y_mm: y });
+                            actions.push(DesignInspectorAction::MoveSelected {
+                                x_mm: x * len_inv,
+                                y_mm: y * len_inv,
+                            });
                         }
                         ui.end_row();
 
                         // Width (single AccessKit node matching "Width" — label uses "W")
-                        ui.label("W").on_hover_text("Width (mm)");
+                        let w_lbl = format!("Width ({len_unit})");
+                        ui.label("W").on_hover_text(&w_lbl);
                         let (_, commit_w) = add_prop_text_edit(
                             ui,
                             &mut self.width_draft,
                             82.0,
-                            "Width (mm)",
+                            &w_lbl,
                             &self.field_rects,
                             &mut self.next_field_rects,
+                            &mut self.next_prop_input_ids,
                         );
                         if commit_w
                             && let Some(w) = parse_num(&self.width_draft)
-                            && w > 0.01
+                            && w * len_inv > 0.01
                         {
                             let h = parse_num(&self.height_draft)
+                                .map(|v| v * len_inv)
                                 .unwrap_or_else(|| primary.bbox().height());
                             actions.push(DesignInspectorAction::ResizeSelected {
-                                width_mm: w,
+                                width_mm: w * len_inv,
                                 height_mm: h,
                                 keep_aspect: self.aspect_lock,
                             });
@@ -729,24 +785,27 @@ impl PropertiesPanel {
                         ui.end_row();
 
                         // Height
-                        ui.label("H").on_hover_text("Height (mm)");
+                        let h_lbl = format!("Height ({len_unit})");
+                        ui.label("H").on_hover_text(&h_lbl);
                         let (_, commit_h) = add_prop_text_edit(
                             ui,
                             &mut self.height_draft,
                             82.0,
-                            "Height (mm)",
+                            &h_lbl,
                             &self.field_rects,
                             &mut self.next_field_rects,
+                            &mut self.next_prop_input_ids,
                         );
                         if commit_h
                             && let Some(h) = parse_num(&self.height_draft)
-                            && h > 0.01
+                            && h * len_inv > 0.01
                         {
                             let w = parse_num(&self.width_draft)
+                                .map(|v| v * len_inv)
                                 .unwrap_or_else(|| primary.bbox().width());
                             actions.push(DesignInspectorAction::ResizeSelected {
                                 width_mm: w,
-                                height_mm: h,
+                                height_mm: h * len_inv,
                                 keep_aspect: self.aspect_lock,
                             });
                         }
@@ -761,6 +820,7 @@ impl PropertiesPanel {
                             "Angle (°)",
                             &self.field_rects,
                             &mut self.next_field_rects,
+                            &mut self.next_prop_input_ids,
                         );
                         if commit_a
                             && let Some(deg) = parse_num(&self.angle_draft)
@@ -810,21 +870,24 @@ impl PropertiesPanel {
                         ui.end_row();
 
                         // Single AccessKit node matching "Lead-in" — row label uses "In len"
-                        ui.label("In len").on_hover_text("Lead-in length (mm)");
+                        let li_lbl = format!("Lead-in ({len_unit})");
+                        ui.label("In len")
+                            .on_hover_text(format!("Lead-in length ({len_unit})"));
                         let (_, commit_li) = add_prop_text_edit(
                             ui,
                             &mut self.lead_in_len_draft,
                             82.0,
-                            "Lead-in (mm)",
+                            &li_lbl,
                             &self.field_rects,
                             &mut self.next_field_rects,
+                            &mut self.next_prop_input_ids,
                         );
                         if commit_li
                             && let Some(len) = parse_num(&self.lead_in_len_draft)
                             && len >= 0.0
                         {
-                            lin.length = len;
-                            if lin.kind == 0 && len > 0.0 {
+                            lin.length = len * len_inv;
+                            if lin.kind == 0 && lin.length > 0.0 {
                                 lin.kind = 1;
                             }
                             lin_changed = true;
@@ -839,6 +902,7 @@ impl PropertiesPanel {
                             "Entry angle (°)",
                             &self.field_rects,
                             &mut self.next_field_rects,
+                            &mut self.next_prop_input_ids,
                         );
                         if commit_ang && let Some(deg) = parse_num(&self.lead_in_angle_draft) {
                             lin.angle_deg = deg.clamp(0.0, 180.0);
@@ -854,6 +918,7 @@ impl PropertiesPanel {
                             "Start position (0..1)",
                             &self.field_rects,
                             &mut self.next_field_rects,
+                            &mut self.next_prop_input_ids,
                         );
                         if commit_pos && let Some(frac) = parse_num(&self.start_param_draft) {
                             actions
@@ -892,12 +957,13 @@ impl PropertiesPanel {
                             "Exit len",
                             &self.field_rects,
                             &mut self.next_field_rects,
+                            &mut self.next_prop_input_ids,
                         );
                         if commit_lo
                             && let Some(len) = parse_num(&self.lead_out_len_draft)
                             && len >= 0.0
                         {
-                            lout.length = len;
+                            lout.length = len * len_inv;
                             lout_changed = true;
                         }
                         ui.end_row();
@@ -946,15 +1012,17 @@ impl PropertiesPanel {
                             "Kerf width",
                             &self.field_rects,
                             &mut self.next_field_rects,
+                            &mut self.next_prop_input_ids,
                         );
                         if commit_kw
                             && let Some(kw) = parse_num(&self.kerf_width_draft)
                             && kw >= 0.0
                         {
-                            lead_diagram.set_kerf(active_craft.kerf_comp, kw);
+                            let kw_mm = kw * len_inv;
+                            lead_diagram.set_kerf(active_craft.kerf_comp, kw_mm);
                             actions.push(DesignInspectorAction::SetKerf {
                                 comp: active_craft.kerf_comp,
-                                width_mm: kw,
+                                width_mm: kw_mm,
                             });
                         }
                         ui.end_row();
@@ -980,16 +1048,19 @@ impl PropertiesPanel {
                     cnt_resp.widget_info(|| {
                         WidgetInfo::labeled(Role::SpinButton, true, "Micro-joint count")
                     });
+                    let mjw_lbl = format!("Micro-joint width ({len_unit})");
                     let (_, commit_mjw) = add_prop_text_edit(
                         ui,
                         &mut self.mj_width_draft,
                         42.0,
-                        "Micro-joint width (mm)",
+                        &mjw_lbl,
                         &self.field_rects,
                         &mut self.next_field_rects,
+                        &mut self.next_prop_input_ids,
                     );
                     if cnt_resp.changed() || commit_mjw {
-                        let w = parse_num(&self.mj_width_draft).unwrap_or(0.5).max(0.05);
+                        let w =
+                            (parse_num(&self.mj_width_draft).unwrap_or(0.5) * len_inv).max(0.05);
                         actions.push(DesignInspectorAction::SetMicroJoint {
                             count: self.mj_count,
                             width_mm: w,
@@ -998,22 +1069,26 @@ impl PropertiesPanel {
                 });
                 ui.horizontal(|ui| {
                     if ui.checkbox(&mut self.overcut_enabled, "Overcut").changed() {
-                        let len = parse_num(&self.overcut_len_draft).unwrap_or(1.0).max(0.0);
+                        let len =
+                            (parse_num(&self.overcut_len_draft).unwrap_or(1.0) * len_inv).max(0.0);
                         actions.push(DesignInspectorAction::SetOvercut {
                             enabled: self.overcut_enabled,
                             length_mm: len,
                         });
                     }
+                    let ov_lbl = format!("Overcut length ({len_unit})");
                     let (_, commit_ov) = add_prop_text_edit(
                         ui,
                         &mut self.overcut_len_draft,
                         48.0,
-                        "Overcut length (mm)",
+                        &ov_lbl,
                         &self.field_rects,
                         &mut self.next_field_rects,
+                        &mut self.next_prop_input_ids,
                     );
                     if commit_ov && self.overcut_enabled {
-                        let len = parse_num(&self.overcut_len_draft).unwrap_or(1.0).max(0.0);
+                        let len =
+                            (parse_num(&self.overcut_len_draft).unwrap_or(1.0) * len_inv).max(0.0);
                         actions.push(DesignInspectorAction::SetOvercut {
                             enabled: true,
                             length_mm: len,
@@ -1022,22 +1097,26 @@ impl PropertiesPanel {
                 });
                 ui.horizontal(|ui| {
                     if ui.checkbox(&mut self.gap_enabled, "Gap").changed() {
-                        let len = parse_num(&self.gap_len_draft).unwrap_or(0.5).max(0.0);
+                        let len =
+                            (parse_num(&self.gap_len_draft).unwrap_or(0.5) * len_inv).max(0.0);
                         actions.push(DesignInspectorAction::SetGap {
                             enabled: self.gap_enabled,
                             length_mm: len,
                         });
                     }
+                    let gp_lbl = format!("Gap length ({len_unit})");
                     let (_, commit_gp) = add_prop_text_edit(
                         ui,
                         &mut self.gap_len_draft,
                         48.0,
-                        "Gap length (mm)",
+                        &gp_lbl,
                         &self.field_rects,
                         &mut self.next_field_rects,
+                        &mut self.next_prop_input_ids,
                     );
                     if commit_gp && self.gap_enabled {
-                        let len = parse_num(&self.gap_len_draft).unwrap_or(0.5).max(0.0);
+                        let len =
+                            (parse_num(&self.gap_len_draft).unwrap_or(0.5) * len_inv).max(0.0);
                         actions.push(DesignInspectorAction::SetGap {
                             enabled: true,
                             length_mm: len,
@@ -1074,6 +1153,8 @@ impl PropertiesPanel {
 
         std::mem::swap(&mut self.field_rects, &mut self.next_field_rects);
         self.next_field_rects.clear();
+        std::mem::swap(&mut self.prop_input_ids, &mut self.next_prop_input_ids);
+        self.next_prop_input_ids.clear();
         actions
     }
 }
@@ -1446,6 +1527,13 @@ impl Default for QrDialogState {
     }
 }
 
+/// Pending distribute axis queued by the `Align & Distribute` popover for host routing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CadDistributeAxis {
+    Horizontal,
+    Vertical,
+}
+
 /// Combined state for the Design workspace CAD/CAM parameter popovers.
 #[derive(Debug, Clone, Default)]
 pub struct CadDialogState {
@@ -1456,6 +1544,13 @@ pub struct CadDialogState {
     pub size: SizeAnchorState,
     pub text: TextDialogState,
     pub qr: QrDialogState,
+    pub pending_distribute: Option<CadDistributeAxis>,
+}
+
+impl CadDialogState {
+    pub fn take_pending_distribute(&mut self) -> Option<CadDistributeAxis> {
+        self.pending_distribute.take()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1617,15 +1712,21 @@ pub fn show_cad_popover_dialogs(
                         ("xform.align_right", "Align Right"),
                         ("xform.align_top", "Align Top"),
                         ("xform.align_bottom", "Align Bottom"),
-                        ("xform.align_center_h", "Center H"),
-                        ("xform.align_center_v", "Center V"),
-                        ("xform.dist_h", "Distribute H"),
-                        ("xform.dist_v", "Distribute V"),
+                        ("xform.align_hcenter", "Center H"),
+                        ("xform.align_vcenter", "Center V"),
+                        ("xform.align", "Distribute H"),
                     ] {
                         if ui.button(lbl).clicked() {
+                            if cmd == "xform.align" {
+                                state.pending_distribute = Some(CadDistributeAxis::Horizontal);
+                            }
                             action = Some(CadDialogAction::AlignCommand(cmd.to_string()));
                             close = true;
                         }
+                    }
+                    if ui.button("Distribute V").clicked() {
+                        state.pending_distribute = Some(CadDistributeAxis::Vertical);
+                        close = true;
                     }
                     if ui.button("Close").clicked() {
                         close = true;
