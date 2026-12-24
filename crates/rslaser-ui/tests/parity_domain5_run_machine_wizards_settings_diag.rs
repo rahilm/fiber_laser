@@ -486,7 +486,8 @@ fn build_harness(app: RslaserApp) -> Harness<'static, RslaserApp> {
 }
 
 fn step_with_dt(harness: &mut Harness<'_, RslaserApp>, dt_s: f64) {
-    let next_t = harness.input().time.unwrap_or(0.0) + dt_s;
+    let cur = harness.input().time.unwrap_or(0.0).max(harness.ctx.time());
+    let next_t = cur + dt_s;
     harness.input_mut().time = Some(next_t);
     harness.input_mut().predicted_dt = dt_s as f32;
     harness.step();
@@ -604,6 +605,8 @@ fn jog_pad_on_design_workspace_also_drives_machine_api() {
     rec.clear_calls();
 
     let mut harness = build_harness(app);
+    harness.get_by_label("Quick Jog").click();
+    harness.run_steps(2);
     let pos = harness.get_by_label("Jog Y plus").rect().center();
 
     pointer_down_at(&harness, pos);
@@ -815,7 +818,7 @@ fn run_commands_frame_dry_run_start_hold_resume_stop_and_reset_call_machine_api(
     });
 
     let mut harness = build_harness(app);
-    harness.get_by_label("Reset alarm").click();
+    harness.get_by_label("Reset Alarm").click();
     harness.run_steps(2);
 
     let reset_calls = rec.calls();

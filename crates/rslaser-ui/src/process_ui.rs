@@ -16,7 +16,7 @@ use egui::{CornerRadius, RichText, Role, Sense, WidgetInfo, vec2};
 use indexmap::{IndexMap, IndexSet};
 use rslaser_cam_nc::cam::collision::{self, LeadCheckParams, LeadIssue};
 use rslaser_cam_nc::cam::tipping::{self, BedModel, TipPiece, TipStrategy};
-use rslaser_model::{Document, LayerParams};
+use rslaser_model::{Document, LayerParams, LeadParams};
 use rslaser_services::config::UnitsConfig;
 use rslaser_services::costing::{CostCardSummary, CostRates, compute_document_cost_card};
 use rslaser_services::inheritance::{
@@ -74,6 +74,11 @@ pub enum ProcessUiAction {
         layer: i32,
         part_index: Option<usize>,
         contour_index: Option<usize>,
+    },
+    ApplyLeadsToLayer {
+        layer: u8,
+        lead_in: LeadParams,
+        lead_out: LeadParams,
     },
     RunStrategyCommand(String),
     OpenTechCompare {
@@ -767,6 +772,22 @@ pub fn apply_process_action(
                 }
             }
         },
+        ProcessUiAction::ApplyLeadsToLayer {
+            layer,
+            lead_in,
+            lead_out,
+        } => {
+            let target = (*layer) as i32;
+            let mut changed = false;
+            for part in &mut doc.parts {
+                if part.layer.unwrap_or(part.craft.layer) == target {
+                    part.craft.lead_in = lead_in.clone();
+                    part.craft.lead_out = lead_out.clone();
+                    changed = true;
+                }
+            }
+            changed
+        }
         _ => false,
     }
 }
@@ -1101,64 +1122,84 @@ fn show_process_drawing_tab(
         }
     }
 
-    // 2. 11-Layer Process Table (0..=10)
+    // 2. Layer Process Table (0..=10)
     let counts = layer_part_counts(doc);
     ui.horizontal_wrapped(|ui| {
-        ui.strong("Layers (0..=10)");
-        ui.checkbox(&mut state.show_all_layers, "Show all 11 layers");
+        ui.strong("Layers");
+        ui.checkbox(&mut state.show_all_layers, "Show unused");
     });
 
     egui::Frame::new()
         .fill(ui.visuals().faint_bg_color)
+        .stroke(egui::Stroke::new(1.0, tokens.border))
         .corner_radius(CornerRadius::same(4))
         .inner_margin(egui::Margin::same(6))
         .show(ui, |ui| {
-            egui::Grid::new("process_11_layer_grid")
-                .striped(true)
-                .num_columns(4)
-                .spacing(vec2(12.0, 3.0))
+            egui::ScrollArea::vertical()
+                .id_salt("process_layers_scroll")
+                .max_height(150.0)
+                .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    ui.strong("Layer");
-                    ui.strong("Recipe");
-                    ui.strong("Parts");
-                    ui.strong("Action");
-                    ui.end_row();
+                    egui::Grid::new("process_11_layer_grid")
+                        .striped(true)
+                        .num_columns(4)
+                        .min_row_height(24.0)
+                        .spacing(vec2(12.0, 2.0))
+                        .show(ui, |ui| {
+                            ui.strong("Layer");
+                            ui.strong("Recipe");
+                            ui.strong("Parts");
+                            ui.strong("Action");
+                            ui.end_row();
 
-                    for l in 0..N_LAYERS as i32 {
-                        let has_parts = counts[l as usize] > 0;
-                        let in_doc = doc.layers.contains_key(&l);
-                        if !state.show_all_layers && !has_parts && !in_doc && l != *active_layer {
-                            continue;
-                        }
-                        let selected = *active_layer == l;
-                        ui.horizontal(|ui| {
-                            let (sw, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
-                            ui.painter()
-                                .rect_filled(sw, CornerRadius::same(2), layer_color(l));
-                            if ui.selectable_label(selected, format!("L{l}")).clicked() {
-                                *active_layer = l;
-                                actions.push(ProcessUiAction::SelectLayer(l));
+                            for l in 0..N_LAYERS as i32 {
+                                let has_parts = counts[l as usize] > 0;
+                                let in_doc = doc.layers.contains_key(&l);
+                                if !state.show_all_layers
+                                    && !has_parts
+                                    && !in_doc
+                                    && l != *active_layer
+                                {
+                                    continue;
+                                }
+                                let selected = *active_layer == l;
+                                ui.with_layout(
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        let (sw, _) = ui
+                                            .allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+                                        ui.painter().rect_filled(
+                                            sw,
+                                            CornerRadius::same(2),
+                                            layer_color(l),
+                                        );
+                                        if ui.selectable_label(selected, format!("L{l}")).clicked()
+                                        {
+                                            *active_layer = l;
+                                            actions.push(ProcessUiAction::SelectLayer(l));
+                                        }
+                                    },
+                                );
+                                let lp = doc.layers.get(&l);
+                                let mut rlabel = layer_recipe_label(lp);
+                                if let Some((_, ov, nv)) =
+                                    state.cached_outdated.iter().find(|(li, _, _)| *li == l)
+                                {
+                                    rlabel.push_str(&format!(" (outdated v{ov}->v{nv})"));
+                                }
+                                ui.label(RichText::new(rlabel).small());
+                                ui.label(
+                                    RichText::new(format!("{}", counts[l as usize]))
+                                        .monospace()
+                                        .small(),
+                                );
+                                if ui.small_button("Assign Recipe…").clicked() {
+                                    let cur_id = lp.and_then(layer_recipe_ref).map(|(id, _)| id);
+                                    state.recipe_picker.open_for_layer(l, cur_id);
+                                }
+                                ui.end_row();
                             }
                         });
-                        let lp = doc.layers.get(&l);
-                        let mut rlabel = layer_recipe_label(lp);
-                        if let Some((_, ov, nv)) =
-                            state.cached_outdated.iter().find(|(li, _, _)| *li == l)
-                        {
-                            rlabel.push_str(&format!(" (outdated v{ov}->v{nv})"));
-                        }
-                        ui.label(RichText::new(rlabel).small());
-                        ui.label(
-                            RichText::new(format!("{}", counts[l as usize]))
-                                .monospace()
-                                .small(),
-                        );
-                        if ui.small_button("Assign Recipe…").clicked() {
-                            let cur_id = lp.and_then(layer_recipe_ref).map(|(id, _)| id);
-                            state.recipe_picker.open_for_layer(l, cur_id);
-                        }
-                        ui.end_row();
-                    }
                 });
         });
     ui.add_space(6.0);
@@ -1206,57 +1247,58 @@ fn show_process_drawing_tab(
     let wide = ui.available_width() >= 760.0;
 
     if wide {
-        let left_w = (ui.available_width() * 0.56).max(320.0);
+        let total_w = ui.available_width();
+        let left_w = ((total_w - 16.0) * 0.56).max(320.0);
+        let right_w = (total_w - left_w - 16.0).max(240.0);
+        let col_h = ui.available_height().max(200.0);
         ui.horizontal_top(|ui| {
-            ui.vertical(|ui| {
-                ui.set_width(left_w);
-                egui::ScrollArea::vertical()
-                    .id_salt("process_left_scroll")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        show_layer_inspector_panel(
-                            ui,
-                            *active_layer,
-                            target_part,
-                            target_contour,
-                            state,
-                            tech_form,
-                            actions,
-                        );
-                    });
-            });
+            ui.allocate_ui_with_layout(
+                vec2(left_w, col_h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("process_left_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            show_layer_inspector_panel(
+                                ui,
+                                *active_layer,
+                                target_part,
+                                target_contour,
+                                state,
+                                tech_form,
+                                actions,
+                                false,
+                            );
+                        });
+                },
+            );
             ui.separator();
-            ui.vertical(|ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("process_right_scroll")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.heading("Lead-in / Kerf Preview");
-                        lead_diagram.show(ui);
-                        let mut disp_lead = lead_diagram.length_mm * len_mul;
-                        if ui
-                            .add(
-                                egui::Slider::new(
-                                    &mut disp_lead,
-                                    (0.5 * len_mul)..=(10.0 * len_mul),
-                                )
-                                .text(format!("Lead len ({len_unit})")),
-                            )
-                            .changed()
-                        {
-                            lead_diagram.length_mm = disp_lead / len_mul;
-                        }
-                        ui.add(
-                            egui::Slider::new(&mut lead_diagram.angle_deg, 10.0..=90.0)
-                                .text("Lead angle (°)"),
-                        );
-                        ui.add(egui::Slider::new(preview_t, 0.0..=1.0).text("Path %"));
-                        ui.separator();
-                        show_cost_card(ui, &cost_summary);
-                        ui.separator();
-                        show_cutting_strategy_panel(ui, &mut state.strategy, doc, actions);
-                    });
-            });
+            ui.allocate_ui_with_layout(
+                vec2(right_w, col_h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("process_right_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            show_lead_preview_card(
+                                ui,
+                                *active_layer,
+                                preview_t,
+                                lead_diagram,
+                                len_mul,
+                                len_unit,
+                                &tokens,
+                                actions,
+                            );
+                            ui.add_space(8.0);
+                            show_cost_card(ui, &cost_summary);
+                            ui.add_space(8.0);
+                            show_cutting_strategy_panel(ui, &mut state.strategy, doc, actions);
+                        });
+                },
+            );
         });
     } else {
         ui.horizontal_wrapped(|ui| {
@@ -1276,11 +1318,184 @@ fn show_process_drawing_tab(
                 state,
                 tech_form,
                 actions,
+                true,
             ),
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn show_lead_preview_card(
+    ui: &mut egui::Ui,
+    active_layer: i32,
+    preview_t: &mut f32,
+    lead_diagram: &mut LeadDiagram,
+    len_mul: f64,
+    len_unit: &str,
+    tokens: &ThemeTokens,
+    actions: &mut Vec<ProcessUiAction>,
+) {
+    let lead_kinds = ["None", "Line", "Arc", "Line+Arc"];
+    egui::Frame::new()
+        .fill(ui.visuals().faint_bg_color)
+        .stroke(egui::Stroke::new(1.0, tokens.border))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(egui::Margin::same(10))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.strong("Lead-in / Kerf Preview");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button("Apply to Layer")
+                        .on_hover_text(format!(
+                            "Apply lead-in & lead-out settings to all parts on L{active_layer}"
+                        ))
+                        .clicked()
+                    {
+                        let lin = LeadParams {
+                            kind: lead_diagram.kind,
+                            angle_deg: lead_diagram.angle_deg,
+                            length: lead_diagram.length_mm,
+                            radius: lead_diagram.radius_mm.max(0.05),
+                            at_corner: false,
+                        };
+                        let lout = LeadParams {
+                            kind: lead_diagram.lead_out_kind,
+                            angle_deg: lead_diagram.lead_out_angle_deg,
+                            length: lead_diagram.lead_out_length_mm,
+                            radius: lead_diagram.lead_out_radius_mm.max(0.05),
+                            at_corner: false,
+                        };
+                        actions.push(ProcessUiAction::ApplyLeadsToLayer {
+                            layer: active_layer.clamp(0, (N_LAYERS - 1) as i32) as u8,
+                            lead_in: lin,
+                            lead_out: lout,
+                        });
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            lead_diagram.show(ui);
+            ui.add_space(4.0);
+
+            egui::Grid::new("process_lead_controls_grid")
+                .num_columns(2)
+                .spacing(vec2(10.0, 4.0))
+                .show(ui, |ui| {
+                    // Lead-in Type
+                    ui.label("Lead-in type");
+                    let cur_in = (lead_diagram.kind.max(0) as usize).min(3);
+                    let in_cb = egui::ComboBox::from_id_salt("proc_lead_in_type")
+                        .selected_text(lead_kinds[cur_in])
+                        .width(110.0)
+                        .show_ui(ui, |ui| {
+                            for (idx, name) in lead_kinds.iter().enumerate() {
+                                if ui.selectable_label(cur_in == idx, *name).clicked() {
+                                    let prev = lead_diagram.kind;
+                                    lead_diagram.kind = idx as i32;
+                                    if prev == 0 && idx != 0 && lead_diagram.length_mm <= 0.0 {
+                                        lead_diagram.length_mm = 3.0;
+                                        lead_diagram.angle_deg = 90.0;
+                                        lead_diagram.radius_mm = 1.5;
+                                    } else if idx == 2 && lead_diagram.angle_deg > 0.1 {
+                                        let th = (lead_diagram.angle_deg.to_radians() * 0.5).tan();
+                                        if th > 1e-4 {
+                                            lead_diagram.radius_mm =
+                                                (lead_diagram.length_mm / th).max(0.05);
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    in_cb
+                        .response
+                        .widget_info(|| WidgetInfo::labeled(Role::ComboBox, true, "Lead-in type"));
+                    ui.end_row();
+
+                    // Lead-out Type
+                    ui.label("Lead-out type");
+                    let cur_out = (lead_diagram.lead_out_kind.max(0) as usize).min(3);
+                    let out_cb = egui::ComboBox::from_id_salt("proc_lead_out_type")
+                        .selected_text(lead_kinds[cur_out])
+                        .width(110.0)
+                        .show_ui(ui, |ui| {
+                            for (idx, name) in lead_kinds.iter().enumerate() {
+                                if ui.selectable_label(cur_out == idx, *name).clicked() {
+                                    let prev = lead_diagram.lead_out_kind;
+                                    lead_diagram.lead_out_kind = idx as i32;
+                                    if prev == 0
+                                        && idx != 0
+                                        && lead_diagram.lead_out_length_mm <= 0.0
+                                    {
+                                        lead_diagram.lead_out_length_mm = 3.0;
+                                        lead_diagram.lead_out_angle_deg = 90.0;
+                                        lead_diagram.lead_out_radius_mm = 1.5;
+                                    }
+                                }
+                            }
+                        });
+                    out_cb
+                        .response
+                        .widget_info(|| WidgetInfo::labeled(Role::ComboBox, true, "Lead-out type"));
+                    ui.end_row();
+                });
+
+            ui.add_space(4.0);
+            // Length
+            let mut disp_lead = lead_diagram.length_mm * len_mul;
+            if ui
+                .add(
+                    egui::Slider::new(&mut disp_lead, (0.0 * len_mul)..=(10.0 * len_mul))
+                        .text(format!("Length ({len_unit})")),
+                )
+                .changed()
+            {
+                lead_diagram.length_mm = disp_lead / len_mul;
+                if lead_diagram.kind == 2 && lead_diagram.angle_deg > 0.1 {
+                    let th = (lead_diagram.angle_deg.to_radians() * 0.5).tan();
+                    if th > 1e-4 {
+                        lead_diagram.radius_mm = (lead_diagram.length_mm / th).max(0.05);
+                    }
+                }
+            }
+
+            // Angle 0..=180
+            if ui
+                .add(egui::Slider::new(&mut lead_diagram.angle_deg, 0.0..=180.0).text("Angle (°)"))
+                .changed()
+                && lead_diagram.kind == 2
+                && lead_diagram.angle_deg > 0.1
+            {
+                let th = (lead_diagram.angle_deg.to_radians() * 0.5).tan();
+                if th > 1e-4 {
+                    lead_diagram.radius_mm = (lead_diagram.length_mm / th).max(0.05);
+                }
+            }
+
+            // Radius for Arc / Line+Arc
+            if lead_diagram.kind == 2 || lead_diagram.kind == 3 {
+                let mut disp_r = lead_diagram.radius_mm * len_mul;
+                if ui
+                    .add(
+                        egui::Slider::new(&mut disp_r, (0.1 * len_mul)..=(10.0 * len_mul))
+                            .text(format!("Radius ({len_unit})")),
+                    )
+                    .changed()
+                {
+                    let r_mm = (disp_r / len_mul).max(0.05);
+                    lead_diagram.radius_mm = r_mm;
+                    if lead_diagram.kind == 2 && lead_diagram.angle_deg > 0.1 {
+                        let th = (lead_diagram.angle_deg.to_radians() * 0.5).tan();
+                        lead_diagram.length_mm = (r_mm * th).max(0.05);
+                    }
+                }
+            }
+
+            ui.add(egui::Slider::new(preview_t, 0.0..=1.0).text("Path %"));
+        });
+}
+
+#[allow(clippy::too_many_arguments)]
 fn show_layer_inspector_panel(
     ui: &mut egui::Ui,
     active_layer: i32,
@@ -1289,20 +1504,23 @@ fn show_layer_inspector_panel(
     state: &mut ProcessUiState,
     tech_form: &mut TechForm,
     actions: &mut Vec<ProcessUiAction>,
+    with_scroll: bool,
 ) {
     ui.horizontal_wrapped(|ui| {
         ui.heading(format!("Layer Inspector (L{active_layer})"));
-        show_source_tag_badge(ui, ValueSourceTag::Recipe);
-        ui.label("->");
-        show_source_tag_badge(ui, ValueSourceTag::Layer);
-        ui.label("->");
-        show_source_tag_badge(ui, ValueSourceTag::Part);
-        ui.label("->");
-        show_source_tag_badge(ui, ValueSourceTag::Contour);
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("?")
+                .small()
+                .strong()
+                .weak(),
+        )
+        .on_hover_text("Inheritance order: Recipe -> Layer -> Part -> Contour (later scopes override earlier ones).");
     });
 
     ui.horizontal_wrapped(|ui| {
-        ui.label("Edit scope:");
+        ui.label(RichText::new("Scope:").small().weak());
+        show_source_tag_badge(ui, ValueSourceTag::Recipe);
         ui.selectable_value(&mut state.override_scope, OverrideScope::Layer, "Layer");
         ui.add_enabled_ui(target_part.is_some(), |ui| {
             ui.selectable_value(&mut state.override_scope, OverrideScope::Part, "Part");
@@ -1320,7 +1538,11 @@ fn show_layer_inspector_panel(
         }
     });
 
-    let events = tech_form.show_interactive(ui, false);
+    let events = if with_scroll {
+        tech_form.show_interactive(ui, false)
+    } else {
+        tech_form.show_interactive_unscrolled(ui, false)
+    };
     for evt in events {
         match evt {
             TechFormEvent::ValueChanged { key, value } => {
@@ -1380,23 +1602,38 @@ fn format_cost_row_value(value: f64, unit: &str, key: &str) -> String {
 
 /// Dynamic 18-row cost breakdown table computed directly from [`compute_document_cost_card`].
 pub fn show_cost_card(ui: &mut egui::Ui, summary: &CostCardSummary) {
-    ui.heading("Cost Breakdown (18 rows)");
-    egui::Grid::new("cost_card_grid")
-        .num_columns(2)
-        .striped(true)
-        .spacing(vec2(12.0, 2.0))
+    let tokens = ThemeTokens::for_theme(current_theme_from_ctx(ui.ctx()));
+    egui::Frame::new()
+        .fill(ui.visuals().faint_bg_color)
+        .stroke(egui::Stroke::new(1.0, tokens.border))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(egui::Margin::same(10))
         .show(ui, |ui| {
-            for row in &summary.rows {
-                ui.label(&row.label);
-                let val_text = format_cost_row_value(row.value, &row.unit, &row.key);
-                let txt = if row.key == "cost.total" {
-                    RichText::new(val_text).monospace().strong()
-                } else {
-                    RichText::new(val_text).monospace()
-                };
-                ui.label(txt);
-                ui.end_row();
-            }
+            ui.strong("Cost Estimate");
+            ui.add_space(4.0);
+            egui::Grid::new("cost_card_grid")
+                .num_columns(2)
+                .striped(true)
+                .spacing(vec2(16.0, 3.0))
+                .show(ui, |ui| {
+                    for row in &summary.rows {
+                        ui.label(if row.key == "cost.total" {
+                            RichText::new(&row.label).strong()
+                        } else {
+                            RichText::new(&row.label).small()
+                        });
+                        let val_text = format_cost_row_value(row.value, &row.unit, &row.key);
+                        let txt = if row.key == "cost.total" {
+                            RichText::new(val_text).monospace().strong()
+                        } else {
+                            RichText::new(val_text).monospace().small()
+                        };
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(txt);
+                        });
+                        ui.end_row();
+                    }
+                });
         });
 }
 
@@ -1838,9 +2075,10 @@ fn show_process_library_tab(
             );
             let q = state.library_search.trim().to_ascii_lowercase();
 
+            let tree_max_h = (ui.available_height() - 24.0).max(180.0);
             egui::ScrollArea::vertical()
                 .id_salt("tech_lib_tree_scroll")
-                .max_height(560.0)
+                .max_height(tree_max_h)
                 .show(ui, |ui| {
                     let mut grouped: BTreeMap<String, BTreeMap<String, Vec<&Technology>>> =
                         BTreeMap::new();
@@ -1945,17 +2183,20 @@ fn show_process_library_tab(
                     }
                 });
 
-                // Editable Recipe Key Fields (Material, Thickness, Gas, Nozzle, Power, Density, Gas Flow)
+                // Editable Recipe Key Fields (responsive 2-column grid, zero horizontal clipping)
+                let key_input_w = (ui.available_width() - 120.0).clamp(110.0, 260.0);
                 egui::Grid::new("lib_recipe_key_grid")
-                    .num_columns(4)
-                    .spacing(vec2(8.0, 4.0))
+                    .num_columns(2)
+                    .min_col_width(86.0)
+                    .spacing(vec2(10.0, 4.0))
                     .show(ui, |ui| {
                         ui.label("Material");
                         let m = ui.add(
                             egui::TextEdit::singleline(&mut state.key_draft.material)
-                                .desired_width(140.0),
+                                .desired_width(key_input_w),
                         );
                         m.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Material"));
+                        ui.end_row();
 
                         ui.label("Thickness");
                         let th = ui.add(
@@ -1971,7 +2212,7 @@ fn show_process_library_tab(
                         ui.label("Gas");
                         let gas_cb = egui::ComboBox::from_id_salt("lib_key_gas")
                             .selected_text(&state.key_draft.gas)
-                            .width(120.0)
+                            .width(key_input_w.min(180.0))
                             .show_ui(ui, |ui| {
                                 for g in GAS_NAMES {
                                     ui.selectable_value(&mut state.key_draft.gas, g.to_string(), g);
@@ -1980,11 +2221,12 @@ fn show_process_library_tab(
                         gas_cb.response.widget_info(|| {
                             WidgetInfo::labeled(Role::ComboBox, true, "Recipe assist gas")
                         });
+                        ui.end_row();
 
                         ui.label("Nozzle");
                         let nz = ui.add(
                             egui::TextEdit::singleline(&mut state.key_draft.nozzle)
-                                .desired_width(120.0),
+                                .desired_width(key_input_w),
                         );
                         nz.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Nozzle"));
                         ui.end_row();
@@ -1998,6 +2240,7 @@ fn show_process_library_tab(
                         pw.widget_info(|| {
                             WidgetInfo::labeled(Role::SpinButton, true, "Laser power (W)")
                         });
+                        ui.end_row();
 
                         ui.label("Density");
                         let dn = ui.add(
@@ -2020,6 +2263,9 @@ fn show_process_library_tab(
                         gf.widget_info(|| {
                             WidgetInfo::labeled(Role::SpinButton, true, "Assist gas flow (L/min)")
                         });
+                        ui.end_row();
+
+                        ui.label("Status");
                         ui.checkbox(&mut state.key_draft.verified, "Verified");
                         ui.end_row();
                     });

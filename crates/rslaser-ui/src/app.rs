@@ -5,11 +5,11 @@
 use crate::commands_catalog::{self, parse_shortcut};
 use crate::design_ui::{
     CadDialogAction, CadDialogState, CadPopoverKind, DesignInspectorAction, PropertiesPanel,
-    apply_inspector_action, show_cad_popover_dialogs,
+    apply_inspector_action_scoped, show_cad_popover_dialogs,
 };
 use crate::dialogs_wizards::{
     ActiveModal, BitmapDialogAction, DiagProgramKind, DialogState, ImportReviewAction,
-    PracticeCoachAction, UnsavedDecision, WizardAction, WizardKind,
+    LeadLinesAction, PracticeCoachAction, UnsavedDecision, WizardAction, WizardKind,
 };
 use crate::file_dialog::{FileDialogController, FileDialogMode, FileFilter};
 use crate::native_menu::{NativeMenuController, NativeMenuEvent, NativeMenuSyncState};
@@ -46,12 +46,14 @@ use crate::workspaces::{
 use egui::{Key, Margin, Panel, ViewportCommand};
 use rslaser_cam_nc::cam::array::ArrayParams;
 use rslaser_cam_nc::cam::cleanup::CleanupParams;
-use rslaser_cam_nc::cam::collision::{LeadCheckParams, check_collisions, fix as fix_collisions};
+use rslaser_cam_nc::cam::collision::{self, LeadCheckParams, fix as fix_collisions};
 use rslaser_cam_nc::cam::commonedge::CommonEdgeParams;
 use rslaser_cam_nc::cam::corners::{auto_cool_points, fillet, unload_loop};
 use rslaser_cam_nc::cam::leadplace::place_leads;
+use rslaser_cam_nc::cam::manual::manual_lead;
 use rslaser_cam_nc::cam::microjoint::{auto_joints, joint_intervals, split_by_joints};
 use rslaser_cam_nc::cam::tipping::{SlatBed, TipStrategy, check_tipping_risks, fix_tipping_risks};
+use rslaser_cam_nc::cam::toolpath::{CamParams, build_toolpath_annotated};
 use rslaser_canvas::{
     CadCanvasState, CanvasContour, CanvasEdit, CanvasMode, CanvasPart, CanvasScene, CanvasSegment,
     CanvasTool, CraftPickKind, DrawToolKind, EditPickKind, ThemeMode, ToolOutput, ToolpathMark,
@@ -90,7 +92,7 @@ use rslaser_nest::project::{load_nestproj, save_nestproj};
 use rslaser_nest::{NestJob, NestPart, NestSheet, nest_with_control};
 use rslaser_notify::secrets::SecretStore;
 use rslaser_ops::cam::{apply_array, apply_common_edge, apply_sort, run_cleanup};
-use rslaser_ops::craft::{apply_kerf, apply_leads};
+use rslaser_ops::craft::{ApplyLeadsOptions, apply_kerf, apply_leads, apply_leads_with_options};
 use rslaser_ops::document::{AlignAxis, DistributeAxis, align, distribute, mirror, rotate, scale};
 use rslaser_services::alarm_history::AlarmHistory;
 use rslaser_services::config::AppSettings;
@@ -110,6 +112,7 @@ use rslaser_services::technology::{TechnologyKey, TechnologyStore};
 use rslaser_services::undo::{ReplaceDocument, UndoCommand, UndoStack};
 use rslaser_services::usermodes::{UserMode, UserModeService};
 use rslaser_services::wasm_plugins::PluginHostEffect;
+use rslaser_toolpath::{LeadRole, MotionItem};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::f64::consts::PI;
@@ -1344,104 +1347,94 @@ impl RslaserApp {
         overlay.segments.clear();
         overlay.marks.clear();
         overlay.max_kerf_mm = 0.0;
-        let mut prev_end: Option<[f64; 2]> = None;
-        let mut order = 0usize;
-        for (pi, part) in self.document.parts.iter().enumerate() {
-            let kerf = part.craft.kerf_width.max(0.0);
-            if kerf > overlay.max_kerf_mm {
-                overlay.max_kerf_mm = kerf;
+
+        let annotated = build_toolpath_annotated(&self.document, &CamParams::default());
+        for mv in &annotated.moves {
+            if mv.kerf_mm > overlay.max_kerf_mm {
+                overlay.max_kerf_mm = mv.kerf_mm;
             }
-            for (ci, contour) in part.contours.iter().enumerate() {
-                if contour.segments.is_empty() {
-                    continue;
-                }
-                let start_pt = contour.segments[0].start();
-                let start_xy = [start_pt.x, start_pt.y];
-                let end_pt = contour.segments.last().unwrap().end();
-                let end_xy = [end_pt.x, end_pt.y];
-                if let Some(pe) = prev_end {
-                    let dx = start_xy[0] - pe[0];
-                    let dy = start_xy[1] - pe[1];
-                    if dx * dx + dy * dy > 1e-6 {
-                        overlay.segments.push(ToolpathSegment {
-                            role: ToolpathRole::Rapid,
-                            seg: CanvasSegment::line(pe, start_xy),
-                            kerf_mm: 0.0,
-                        });
-                    }
-                }
-                let (dir_x, dir_y) = match &contour.segments[0] {
-                    Segment::Line(l) => {
-                        let vx = l.end.x - l.start.x;
-                        let vy = l.end.y - l.start.y;
-                        let len = vx.hypot(vy).max(1e-9);
-                        (vx / len, vy / len)
-                    }
-                    Segment::Arc(a) => {
-                        let dx = a.start.x - a.center.x;
-                        let dy = a.start.y - a.center.y;
-                        let (tx, ty) = if a.ccw { (-dy, dx) } else { (dy, -dx) };
-                        let len = tx.hypot(ty).max(1e-9);
-                        (tx / len, ty / len)
-                    }
-                };
-                let pierce = if part.craft.lead_in.kind > 0 && part.craft.lead_in.length > 0.0 {
-                    let ang = part.craft.lead_in.angle_deg.to_radians();
-                    let px = start_xy[0]
-                        - part.craft.lead_in.length * (dir_x * ang.cos() - dir_y * ang.sin());
-                    let py = start_xy[1]
-                        - part.craft.lead_in.length * (dir_x * ang.sin() + dir_y * ang.cos());
+            match &mv.item {
+                MotionItem::Rapid(r) => {
                     overlay.segments.push(ToolpathSegment {
-                        role: ToolpathRole::LeadIn,
-                        seg: CanvasSegment::line([px, py], start_xy),
-                        kerf_mm: kerf,
+                        role: ToolpathRole::Rapid,
+                        seg: CanvasSegment::line([r.start.x, r.start.y], [r.end.x, r.end.y]),
+                        kerf_mm: 0.0,
                     });
-                    [px, py]
-                } else {
-                    start_xy
-                };
-                for seg in &contour.segments {
-                    let cs = match seg {
-                        Segment::Line(l) => {
-                            CanvasSegment::line([l.start.x, l.start.y], [l.end.x, l.end.y])
+                }
+                MotionItem::CutMove(m) => {
+                    let role = match mv.lead {
+                        LeadRole::In => {
+                            if mv.lead_error {
+                                ToolpathRole::BadLead
+                            } else {
+                                ToolpathRole::LeadIn
+                            }
                         }
-                        Segment::Arc(a) => CanvasSegment::arc(
+                        LeadRole::Out => ToolpathRole::LeadOut,
+                        LeadRole::None => {
+                            if !m.laser {
+                                ToolpathRole::Gap
+                            } else if mv.kerf_mm > 0.0 {
+                                ToolpathRole::Kerf
+                            } else {
+                                ToolpathRole::Cut
+                            }
+                        }
+                    };
+                    overlay.segments.push(ToolpathSegment {
+                        role,
+                        seg: CanvasSegment::line([m.start.x, m.start.y], [m.end.x, m.end.y]),
+                        kerf_mm: mv.kerf_mm,
+                    });
+                }
+                MotionItem::CutArc(a) => {
+                    let role = match mv.lead {
+                        LeadRole::In => {
+                            if mv.lead_error {
+                                ToolpathRole::BadLead
+                            } else {
+                                ToolpathRole::LeadIn
+                            }
+                        }
+                        LeadRole::Out => ToolpathRole::LeadOut,
+                        LeadRole::None => {
+                            if !a.laser {
+                                ToolpathRole::Gap
+                            } else if mv.kerf_mm > 0.0 {
+                                ToolpathRole::Kerf
+                            } else {
+                                ToolpathRole::Cut
+                            }
+                        }
+                    };
+                    overlay.segments.push(ToolpathSegment {
+                        role,
+                        seg: CanvasSegment::arc(
                             [a.start.x, a.start.y],
                             [a.end.x, a.end.y],
                             [a.center.x, a.center.y],
                             a.ccw,
                         ),
-                    };
-                    overlay.segments.push(ToolpathSegment {
-                        role: ToolpathRole::Cut,
-                        seg: cs,
-                        kerf_mm: kerf,
+                        kerf_mm: mv.kerf_mm,
                     });
                 }
-                if part.craft.lead_out.kind > 0 && part.craft.lead_out.length > 0.0 {
-                    let ex = end_xy[0] + dir_x * part.craft.lead_out.length;
-                    let ey = end_xy[1] + dir_y * part.craft.lead_out.length;
-                    overlay.segments.push(ToolpathSegment {
-                        role: ToolpathRole::LeadOut,
-                        seg: CanvasSegment::line(end_xy, [ex, ey]),
-                        kerf_mm: kerf,
-                    });
-                }
-                overlay.marks.push(ToolpathMark {
-                    part_index: pi,
-                    contour_index: ci,
-                    pierce,
-                    start: start_xy,
-                    direction: [dir_x, dir_y],
-                    lead_length_mm: part.craft.lead_in.length.max(0.0),
-                    lead_direction: (part.craft.lead_in.kind > 0
-                        && part.craft.lead_in.length > 0.0)
-                        .then_some([start_xy[0] - pierce[0], start_xy[1] - pierce[1]]),
-                    cut_order: order,
-                });
-                prev_end = Some(end_xy);
-                order += 1;
+                _ => {}
             }
+        }
+        for mk in &annotated.contour_marks {
+            if mk.kerf_mm > overlay.max_kerf_mm {
+                overlay.max_kerf_mm = mk.kerf_mm;
+            }
+            overlay.marks.push(ToolpathMark {
+                part_index: mk.part_index,
+                contour_index: mk.contour_index,
+                pierce: [mk.pierce.x, mk.pierce.y],
+                start: [mk.body_start.x, mk.body_start.y],
+                direction: mk.body_dir,
+                lead_length_mm: mk.lead_in_length_mm,
+                lead_direction: mk.lead_in_dir,
+                cut_order: mk.cut_order,
+            });
         }
     }
 
@@ -1455,7 +1448,7 @@ impl RslaserApp {
         self.file_dialogs.resolve_or_open(
             &mut self.file_dialog_queue,
             self.config.enable_native_os_dialogs,
-            self.config.enable_native_os_dialogs,
+            true,
             title,
             mode,
             filters,
@@ -2234,6 +2227,51 @@ impl RslaserApp {
                     self.open_document_path_now(&path);
                 }
             }
+            "plugin.browse_bundle" => {
+                if let Some(path) = self.pop_file_dialog_path() {
+                    self.plugin_ui.local_bundle_path = path.display().to_string();
+                }
+            }
+            "import.review_browse" => {
+                let paths: Vec<PathBuf> = self.file_dialog_queue.drain(..).collect();
+                if !paths.is_empty() {
+                    if self.dialogs.import_review.target_nest {
+                        self.import_nest_files_from_paths(paths);
+                    } else {
+                        let mut merged = Document::default();
+                        let mut last_label = String::new();
+                        for path in &paths {
+                            match self.load_document_from_path(path) {
+                                Ok(doc) => {
+                                    last_label = path
+                                        .file_name()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("CAD file")
+                                        .to_string();
+                                    merged.parts.extend(doc.parts);
+                                    for (k, v) in doc.layers {
+                                        merged.layers.entry(k).or_insert(v);
+                                    }
+                                }
+                                Err(e) => {
+                                    self.push_log(format!(
+                                        "Import review load failed for {}: {e}",
+                                        path.display()
+                                    ));
+                                }
+                            }
+                        }
+                        if !merged.parts.is_empty() {
+                            let rep = repair(&mut merged, &self.dialogs.import_review.options);
+                            self.dialogs
+                                .import_review
+                                .load_pending(merged, rep, false, last_label);
+                        }
+                    }
+                    self.dialogs.import_review.open = true;
+                    self.dialogs.active_modal = ActiveModal::ImportReview;
+                }
+            }
             cmd_tag => {
                 self.dispatch_command(cmd_tag);
             }
@@ -2424,6 +2462,12 @@ impl RslaserApp {
             };
             let mut cp = CanvasPart::new(id, name, layer, contours);
             cp.selected = part.selected;
+            cp.kerf_width_mm = part.craft.kerf_width.max(0.0);
+            cp.lead_error = part.craft.lead_error
+                || part
+                    .contours
+                    .iter()
+                    .any(|c| c.craft.as_ref().is_some_and(|cr| cr.lead_error));
             out.push(cp);
         }
         out
@@ -2864,14 +2908,18 @@ impl RslaserApp {
                                 ));
                             }
                             CraftPickKind::LeadManual => {
-                                part.craft.start_param = Some(frac);
-                                part.craft.lead_in.kind = 1;
-                                part.craft.lead_in.length = 3.0;
-                                self.push_undo_snapshot("Manual Lead", before);
-                                self.push_log(format!(
-                                    "Placed manual lead-in at {arc_mm:.2} mm ({:.1}%).",
-                                    frac * 100.0
-                                ));
+                                if manual_lead(part, hit.contour_index, click_pt, false) {
+                                    self.canvas.scene.options.show_toolpath = true;
+                                    self.push_undo_snapshot("Manual Lead", before);
+                                    self.push_log(format!(
+                                        "Placed manual lead-in from ({:.1}, {:.1}).",
+                                        point[0], point[1]
+                                    ));
+                                } else {
+                                    self.push_log(
+                                        "Manual lead requires a closed contour.".to_string(),
+                                    );
+                                }
                             }
                             CraftPickKind::Bridge => {
                                 part.craft.extra.insert(
@@ -3820,6 +3868,17 @@ impl RslaserApp {
                 ProcessUiAction::OpenTechCompare { .. } => {
                     self.process_state.compare_dialog.open = true;
                 }
+                ref other @ ProcessUiAction::ApplyLeadsToLayer {
+                    ref lead_in,
+                    ref lead_out,
+                    ..
+                } => {
+                    if apply_process_action(&mut self.document, Some(&mut self.tech_store), other) {
+                        doc_changed = true;
+                        self.lead_diagram.set_leads(lead_in, lead_out);
+                        self.canvas.scene.options.show_toolpath = true;
+                    }
+                }
                 ref other => {
                     if apply_process_action(&mut self.document, Some(&mut self.tech_store), other) {
                         doc_changed = true;
@@ -4050,6 +4109,19 @@ impl RslaserApp {
                 } => {
                     self.open_plugin_workspace(plugin_id, workspace_id);
                 }
+                PluginUiAction::BrowseLocalBundle => {
+                    if let Some(path) = self.resolve_single_file_dialog(
+                        "Select Add-on Bundle (.rsplugin)",
+                        FileDialogMode::OpenSingle,
+                        &[
+                            FileFilter::new("rslaser Add-on", &["rsplugin"]),
+                            FileFilter::new("All files", &["*"]),
+                        ],
+                        "plugin.browse_bundle",
+                    ) {
+                        self.plugin_ui.local_bundle_path = path.display().to_string();
+                    }
+                }
                 PluginUiAction::Log(msg) => self.push_log(msg),
             }
         }
@@ -4166,6 +4238,7 @@ impl RslaserApp {
         }
         self.dialogs.bitmap.open = matches!(modal, ActiveModal::Bitmap);
         self.dialogs.import_review.open = matches!(modal, ActiveModal::ImportReview);
+        self.dialogs.lead_lines.open = matches!(modal, ActiveModal::LeadLines);
         self.dialogs.plugins.open = matches!(modal, ActiveModal::PluginManager);
         self.dialogs.help.open = matches!(modal, ActiveModal::Help);
         self.dialogs.about.open = matches!(modal, ActiveModal::About);
@@ -4210,6 +4283,7 @@ impl RslaserApp {
         self.dialogs.settings.open = false;
         self.dialogs.bitmap.open = false;
         self.dialogs.import_review.open = false;
+        self.dialogs.lead_lines.open = false;
         self.dialogs.plugins.open = false;
         self.dialogs.help.open = false;
         self.dialogs.about.open = false;
@@ -5248,12 +5322,7 @@ impl RslaserApp {
                         "file.import",
                     )
                     .unwrap_or_default();
-                if paths.is_empty() {
-                    if !self.file_dialogs.is_modal_open() {
-                        self.open_modal(ActiveModal::ImportReview);
-                        self.push_log("Opened import review dialog.");
-                    }
-                } else {
+                if !paths.is_empty() {
                     self.import_cad_paths_into_document(&paths);
                 }
             }
@@ -5827,9 +5896,19 @@ impl RslaserApp {
 
             // --- CAM strategy checks & fixes ---
             "cam.lead_check" | "craft.lead_check" => {
-                let issues = check_collisions(&self.document, &[], 0.5);
+                for part in &mut self.document.parts {
+                    part.craft.lead_error = false;
+                    for c in &mut part.contours {
+                        if let Some(cr) = c.craft.as_mut() {
+                            cr.lead_error = false;
+                        }
+                    }
+                }
+                let issues = collision::analyse(&self.document, None, &LeadCheckParams::default());
+                let marked = collision::mark(&mut self.document, &issues);
+                self.sync_document_preserving_view();
                 self.push_log(format!(
-                    "Lead-in collision check: {} collision(s) found.",
+                    "Lead-in collision check: {} collision(s) found ({marked} contour(s) marked).",
                     issues.len()
                 ));
             }
@@ -6115,19 +6194,18 @@ impl RslaserApp {
                 self.push_log("Home reference pick tool active.");
             }
             "craft.lead" => {
-                let before = self.document.clone();
-                let idxs = self.selected_or_all_indices();
-                let lp = LeadParams {
-                    kind: 1,
-                    angle_deg: 45.0,
-                    length: 3.0,
-                    radius: 1.0,
-                    at_corner: false,
-                };
-                apply_leads(&mut self.document, &idxs, lp, LeadParams::default());
-                self.push_undo_snapshot("Apply leads", before);
-                self.sync_document_preserving_view();
-                self.push_log("Applied lead-in parameters.");
+                let sel: Vec<usize> = self
+                    .document
+                    .parts
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, p)| p.selected.then_some(i))
+                    .collect();
+                self.dialogs
+                    .lead_lines
+                    .open_from_document(&self.document, &sel);
+                self.open_modal(ActiveModal::LeadLines);
+                self.push_log("Opened Lead-In / Lead-Out settings dialog.");
             }
             "craft.lead_clear" | "craft.lead_clear_mark" => {
                 let before = self.document.clone();
@@ -6421,7 +6499,13 @@ impl RslaserApp {
 
             // --- PDF Labels & Part Marking ---
             "labels.part_labels" | "labels.job_tickets" | "labels.remnant_labels" => {
-                if let Some(path) = self.pop_file_dialog_path() {
+                let default_name = format!("{}.pdf", id.replace('.', "_"));
+                if let Some(path) = self.resolve_single_file_dialog(
+                    "Export PDF",
+                    FileDialogMode::Save { default_name },
+                    &[FileFilter::new("PDF Document", &["pdf"])],
+                    id,
+                ) {
                     let title = match id {
                         "labels.job_tickets" => "Job Ticket",
                         "labels.remnant_labels" => "Remnant Label",
@@ -6434,7 +6518,7 @@ impl RslaserApp {
                         Err(e) => self.push_log(format!("PDF label export failed: {e}")),
                     }
                 } else {
-                    self.push_log(format!("{id}: no output path queued."));
+                    self.push_log(format!("{id}: opened save dialog."));
                 }
             }
             "labels.etch_part_ids" => {
@@ -6485,7 +6569,14 @@ impl RslaserApp {
 
             // --- Technology Library JSON / Multi-layer XML I/O ---
             "tech.export_json" => {
-                if let Some(path) = self.pop_file_dialog_path() {
+                if let Some(path) = self.resolve_single_file_dialog(
+                    "Export Tech Library JSON",
+                    FileDialogMode::Save {
+                        default_name: "tech_library.json".to_string(),
+                    },
+                    &[FileFilter::new("JSON", &["json"])],
+                    "tech.export_json",
+                ) {
                     match self.tech_store.export_json() {
                         Ok(json_str) => match std::fs::write(&path, json_str.as_bytes()) {
                             Ok(()) => {
@@ -6498,7 +6589,15 @@ impl RslaserApp {
                 }
             }
             "tech.import_json" => {
-                if let Some(path) = self.pop_file_dialog_path() {
+                if let Some(path) = self.resolve_single_file_dialog(
+                    "Import Tech Library JSON",
+                    FileDialogMode::OpenSingle,
+                    &[
+                        FileFilter::new("JSON", &["json"]),
+                        FileFilter::new("All files", &["*"]),
+                    ],
+                    "tech.import_json",
+                ) {
                     match std::fs::read_to_string(&path)
                         .map_err(|e| e.to_string())
                         .and_then(|txt| {
@@ -6513,7 +6612,14 @@ impl RslaserApp {
                 }
             }
             "tech.export_xml" => {
-                if let Some(path) = self.pop_file_dialog_path() {
+                if let Some(path) = self.resolve_single_file_dialog(
+                    "Export Tech Library XML",
+                    FileDialogMode::Save {
+                        default_name: "LayerPara.xml".to_string(),
+                    },
+                    &[FileFilter::new("XML", &["xml"])],
+                    "tech.export_xml",
+                ) {
                     let ids: Vec<String> = self
                         .tech_store
                         .list()
@@ -6530,7 +6636,15 @@ impl RslaserApp {
                 }
             }
             "tech.import_xml" => {
-                if let Some(path) = self.pop_file_dialog_path() {
+                if let Some(path) = self.resolve_single_file_dialog(
+                    "Import Tech Library XML",
+                    FileDialogMode::OpenSingle,
+                    &[
+                        FileFilter::new("XML", &["xml"]),
+                        FileFilter::new("All files", &["*"]),
+                    ],
+                    "tech.import_xml",
+                ) {
                     let base_key = TechnologyKey {
                         material: "Mild steel S235".to_string(),
                         thickness_mm: 3.0,
@@ -6562,21 +6676,17 @@ impl RslaserApp {
             "nest.import_part" => {
                 self.set_workspace(WorkspaceId::Nest);
                 self.workspaces.nest.sub_tab = 0;
-                let mut paths = Vec::new();
-                while let Some(p) = self.pop_file_dialog_path() {
-                    paths.push(p);
-                }
-                if !paths.is_empty() {
-                    self.import_nest_files_from_paths(paths);
-                } else if let Some(first) = self
-                    .plugin_manager
-                    .nest_import_providers()
-                    .into_iter()
-                    .next()
+                if let Some(paths) = self.resolve_file_dialog(
+                    "Import Nesting Parts",
+                    FileDialogMode::OpenMultiple,
+                    &[
+                        FileFilter::new("CAD drawings", &["dxf", "svg", "rsz", "chf"]),
+                        FileFilter::new("All files", &["*"]),
+                    ],
+                    "nest.import_part",
+                ) && !paths.is_empty()
                 {
-                    self.open_plugin_workspace(first.plugin_id, first.workspace.id);
-                } else {
-                    self.open_modal(ActiveModal::ImportReview);
+                    self.import_nest_files_from_paths(paths);
                 }
             }
             "nest.import_sheet" | "nest.add_sheet" => {
@@ -6628,7 +6738,15 @@ impl RslaserApp {
                 ));
             }
             "nest.open" => {
-                if let Some(path) = self.pop_file_dialog_path() {
+                if let Some(path) = self.resolve_single_file_dialog(
+                    "Open Nesting Project",
+                    FileDialogMode::OpenSingle,
+                    &[
+                        FileFilter::new("Nesting Project", &["nestproj", "json"]),
+                        FileFilter::new("All files", &["*"]),
+                    ],
+                    "nest.open",
+                ) {
                     match load_nestproj(&path) {
                         Ok(job) => {
                             if let Some(s) = job.sheets.first() {
@@ -6646,17 +6764,33 @@ impl RslaserApp {
                         Err(e) => self.push_log(format!("Failed opening nestproj: {e}")),
                     }
                 } else {
-                    self.push_log("nest.open skipped (no path queued).");
+                    self.push_log("nest.open: opened file dialog.");
                 }
             }
             "nest.save" | "nest.save_as" => {
-                let target = self.pop_file_dialog_path().or_else(|| {
-                    if id == "nest.save" {
-                        self.last_nest_path.clone()
-                    } else {
-                        None
-                    }
-                });
+                let target = if id == "nest.save" {
+                    self.pop_file_dialog_path()
+                        .or_else(|| self.last_nest_path.clone())
+                        .or_else(|| {
+                            self.resolve_single_file_dialog(
+                                "Save Nesting Project",
+                                FileDialogMode::Save {
+                                    default_name: "project.nestproj".to_string(),
+                                },
+                                &[FileFilter::new("Nesting Project", &["nestproj"])],
+                                "nest.save",
+                            )
+                        })
+                } else {
+                    self.resolve_single_file_dialog(
+                        "Save Nesting Project As",
+                        FileDialogMode::Save {
+                            default_name: "project.nestproj".to_string(),
+                        },
+                        &[FileFilter::new("Nesting Project", &["nestproj"])],
+                        "nest.save_as",
+                    )
+                };
                 if let Some(path) = target {
                     match save_nestproj(&path, &self.nest_job) {
                         Ok(()) => {
@@ -6667,7 +6801,7 @@ impl RslaserApp {
                         Err(e) => self.push_log(format!("Failed saving nestproj: {e}")),
                     }
                 } else {
-                    self.push_log("nest.save skipped (no path queued).");
+                    self.push_log(format!("{id}: opened save dialog."));
                 }
             }
             "nest.run" | "nest.simple" => {
@@ -7723,6 +7857,7 @@ impl RslaserApp {
         } else {
             String::new()
         };
+        self.run_cockpit.job_eta_text = eta_text.clone();
         let speed_now_mm_s = if job_running {
             if m_state.speed > 0.0 {
                 m_state.speed
@@ -8266,8 +8401,18 @@ impl RslaserApp {
                         .inner_margin(Margin::symmetric(12, 6)),
                 )
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(&msg).color(fg).strong());
+                    ui.horizontal_centered(|ui| {
+                        let text_w = (ui.available_width() - 32.0).max(80.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(text_w, 0.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(egui::RichText::new(&msg).color(fg).strong())
+                                        .wrap(),
+                                );
+                            },
+                        );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
                                 .button(egui::RichText::new("×").color(fg).strong())
@@ -8555,14 +8700,23 @@ impl RslaserApp {
                 }
                 WorkspaceAction::InspectorActions(ins) => {
                     let before = self.document.clone();
+                    let selected: Vec<usize> = self
+                        .document
+                        .parts
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, p)| p.selected.then_some(i))
+                        .collect();
                     let mut changed = false;
                     for ia in ins {
                         if let DesignInspectorAction::DispatchCommand(cmd) = ia {
                             pending_cmd = Some(cmd);
-                        } else if apply_inspector_action(
-                            &mut self.document,
-                            &mut self.lead_diagram,
+                        } else if apply_inspector_action_scoped(
                             &ia,
+                            &mut self.document,
+                            &selected,
+                            self.design_inspector.scope,
+                            &mut self.lead_diagram,
                         ) {
                             changed = true;
                         }
@@ -8782,7 +8936,15 @@ impl RslaserApp {
                     }
                 }
                 WizardAction::RequestBrowseXml => {
-                    if let Some(xml_path) = self.pop_file_dialog_path() {
+                    if let Some(xml_path) = self.resolve_single_file_dialog(
+                        "Select CypCut Settings XML",
+                        FileDialogMode::OpenSingle,
+                        &[
+                            FileFilter::new("XML Settings", &["xml"]),
+                            FileFilter::new("All files", &["*"]),
+                        ],
+                        "wizard.browse_xml",
+                    ) {
                         let _ = self.dialogs.settings_import.load_xml(&xml_path);
                         for wiz in &mut self.dialogs.wizards {
                             if wiz.kind == WizardKind::SettingsImport {
@@ -8805,7 +8967,18 @@ impl RslaserApp {
         // Bitmap engraving dialog
         match self.dialogs.bitmap.show_interactive(&ctx) {
             BitmapDialogAction::RequestOpenImage => {
-                if let Some(path) = self.pop_file_dialog_path() {
+                if let Some(path) = self.resolve_single_file_dialog(
+                    "Open Image",
+                    FileDialogMode::OpenSingle,
+                    &[
+                        FileFilter::new(
+                            "Images",
+                            &["png", "jpg", "jpeg", "bmp", "gif", "webp", "tif", "tiff"],
+                        ),
+                        FileFilter::new("All files", &["*"]),
+                    ],
+                    "bitmap.open",
+                ) {
                     if let Err(e) = self.dialogs.bitmap.load_image_from_path(&path) {
                         let _ = load_image(&path);
                         self.push_log(format!("Failed loading bitmap: {e}"));
@@ -8874,6 +9047,54 @@ impl RslaserApp {
                     self.dialogs.active_modal = ActiveModal::None;
                 }
             }
+            ImportReviewAction::BrowseFile => {
+                if let Some(paths) = self.resolve_file_dialog(
+                    "Select CAD File",
+                    FileDialogMode::OpenMultiple,
+                    &[
+                        FileFilter::new("CAD drawings", &["dxf", "svg", "rsz", "chf"]),
+                        FileFilter::new("All files", &["*"]),
+                    ],
+                    "import.review_browse",
+                ) && !paths.is_empty()
+                {
+                    if self.dialogs.import_review.target_nest {
+                        self.import_nest_files_from_paths(paths);
+                    } else {
+                        let mut merged = Document::default();
+                        let mut last_label = String::new();
+                        for path in &paths {
+                            match self.load_document_from_path(path) {
+                                Ok(doc) => {
+                                    last_label = path
+                                        .file_name()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("CAD file")
+                                        .to_string();
+                                    merged.parts.extend(doc.parts);
+                                    for (k, v) in doc.layers {
+                                        merged.layers.entry(k).or_insert(v);
+                                    }
+                                }
+                                Err(e) => {
+                                    self.push_log(format!(
+                                        "Import review load failed for {}: {e}",
+                                        path.display()
+                                    ));
+                                }
+                            }
+                        }
+                        if !merged.parts.is_empty() {
+                            let rep = repair(&mut merged, &self.dialogs.import_review.options);
+                            self.dialogs
+                                .import_review
+                                .load_pending(merged, rep, false, last_label);
+                        }
+                    }
+                    self.dialogs.import_review.open = true;
+                    self.dialogs.active_modal = ActiveModal::ImportReview;
+                }
+            }
             ImportReviewAction::Cancel => {
                 self.dialogs.import_review.open = false;
                 if self.dialogs.active_modal == ActiveModal::ImportReview {
@@ -8881,6 +9102,105 @@ impl RslaserApp {
                 }
             }
             ImportReviewAction::None => {}
+        }
+
+        // Lead-In / Lead-Out Settings dialog
+        match self
+            .dialogs
+            .lead_lines
+            .show_interactive(&ctx, &self.app_settings.units)
+        {
+            LeadLinesAction::Apply {
+                lead_in,
+                lead_out,
+                selected_only,
+                closed_only,
+                target_outers,
+                target_holes,
+                small_hole_max_mm,
+                small_hole_lead_len_mm,
+            } => {
+                let before = self.document.clone();
+                let sel: Vec<usize> = self
+                    .document
+                    .parts
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, p)| p.selected.then_some(i))
+                    .collect();
+                let idxs = if selected_only && !sel.is_empty() {
+                    sel
+                } else {
+                    (0..self.document.parts.len()).collect()
+                };
+                let opts = ApplyLeadsOptions {
+                    closed_only,
+                    target_outers,
+                    target_holes,
+                    small_hole_max_mm,
+                    small_hole_lead_len_mm,
+                };
+                apply_leads_with_options(&mut self.document, &idxs, lead_in, lead_out, &opts);
+                self.lead_diagram.set_leads(&lead_in, &lead_out);
+                self.canvas.scene.options.show_toolpath = true;
+                self.push_undo_snapshot("Apply leads", before);
+                self.sync_document_preserving_view();
+                self.dialogs.lead_lines.open = false;
+                if self.dialogs.active_modal == ActiveModal::LeadLines {
+                    self.dialogs.active_modal = ActiveModal::None;
+                }
+                self.push_log("Applied lead-in / lead-out settings.");
+            }
+            LeadLinesAction::Clear { selected_only } => {
+                let before = self.document.clone();
+                let sel: Vec<usize> = self
+                    .document
+                    .parts
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, p)| p.selected.then_some(i))
+                    .collect();
+                let idxs = if selected_only && !sel.is_empty() {
+                    sel
+                } else {
+                    (0..self.document.parts.len()).collect()
+                };
+                apply_leads(
+                    &mut self.document,
+                    &idxs,
+                    LeadParams::default(),
+                    LeadParams::default(),
+                );
+                for &i in &idxs {
+                    if let Some(part) = self.document.parts.get_mut(i) {
+                        part.craft.lead_error = false;
+                        part.craft.extra.shift_remove("lead_issue");
+                        for c in &mut part.contours {
+                            if let Some(cr) = c.craft.as_mut() {
+                                cr.lead_in = LeadParams::default();
+                                cr.lead_out = LeadParams::default();
+                                cr.lead_error = false;
+                            }
+                        }
+                    }
+                }
+                self.lead_diagram
+                    .set_leads(&LeadParams::default(), &LeadParams::default());
+                self.push_undo_snapshot("Clear leads", before);
+                self.sync_document_preserving_view();
+                self.dialogs.lead_lines.open = false;
+                if self.dialogs.active_modal == ActiveModal::LeadLines {
+                    self.dialogs.active_modal = ActiveModal::None;
+                }
+                self.push_log("Cleared lead-in / lead-out settings.");
+            }
+            LeadLinesAction::Close => {
+                self.dialogs.lead_lines.open = false;
+                if self.dialogs.active_modal == ActiveModal::LeadLines {
+                    self.dialogs.active_modal = ActiveModal::None;
+                }
+            }
+            LeadLinesAction::None => {}
         }
 
         // Plugin Manager modal

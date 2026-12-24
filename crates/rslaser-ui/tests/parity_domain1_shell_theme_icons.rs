@@ -214,7 +214,7 @@ const PYTHON_COMMAND_ICONS: &[(&str, &str)] = &[
     ("nest.open", "folder-open"),
     ("nest.save", "device-floppy"),
     ("nest.save_as", "file-pencil"),
-    ("nest.import_part", "puzzle"),
+    ("nest.import_part", "file-import"),
     ("nest.import_sheet", "square-plus"),
     ("nest.add_sheet", "square-plus"),
     ("nest.run", "layout-board-split"),

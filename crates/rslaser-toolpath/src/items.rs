@@ -209,6 +209,15 @@ pub struct Marker {
     pub info: Option<BTreeMap<String, MetaValue>>,
 }
 
+/// Role of a cutting move relative to contour lead-in / lead-out geometry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum LeadRole {
+    #[default]
+    None,
+    In,
+    Out,
+}
+
 /// Shared controller-agnostic toolpath item enum (12 variants).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum MotionItem {

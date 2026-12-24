@@ -18,11 +18,13 @@ use egui::{
     Stroke, StrokeKind, WidgetInfo, pos2, vec2,
 };
 use indexmap::IndexMap;
+use rslaser_cam_nc::cam::leads::{lead_in as cam_lead_in, lead_out as cam_lead_out};
 use rslaser_diag_report::registers::{AXIS_NAMES, RO_EN, RO_KEYS};
 use rslaser_formats_cad::params::{ParamDef, ParamRegistry, XmlParamFile};
+use rslaser_geom::{contour_bbox, contour_contains_contour, is_ccw, rotate_start, seg_tangent};
 use rslaser_hal::{AlarmEntry, BufferBoundModel};
 use rslaser_machine::SafetyState;
-use rslaser_model::Document;
+use rslaser_model::{Craft, Document, Segment};
 use rslaser_services::alarm_history::{AlarmHistory, AlarmHistoryEntry};
 use rslaser_services::config::{MachineConfig, UnitsConfig};
 use rslaser_services::intake::{IntakeStatus, IntakeStore};
@@ -188,35 +190,175 @@ pub struct RunContourGeom {
     pub layer: i32,
     pub closed: bool,
     pub points_mm: Vec<[f64; 2]>,
+    pub lead_in_pts_mm: Vec<[f64; 2]>,
+    pub lead_out_pts_mm: Vec<[f64; 2]>,
+    pub pierce_mm: [f64; 2],
+    pub lead_error: bool,
+    pub lead_in_len_mm: f64,
+    pub body_len_mm: f64,
+    pub lead_out_len_mm: f64,
     pub length_mm: f64,
     pub start_frac: f64,
     pub end_frac: f64,
 }
 
-/// Sample all contours from `doc` into world-space polylines with normalized timeline bounds.
+impl RunContourGeom {
+    pub fn exit_mm(&self) -> [f64; 2] {
+        self.lead_out_pts_mm
+            .last()
+            .copied()
+            .or_else(|| self.points_mm.last().copied())
+            .unwrap_or(self.pierce_mm)
+    }
+
+    pub fn has_leads(&self) -> bool {
+        self.lead_in_pts_mm.len() >= 2 || self.lead_out_pts_mm.len() >= 2
+    }
+}
+
+fn polyline_len_mm(pts: &[[f64; 2]]) -> f64 {
+    let mut len = 0.0_f64;
+    for w in pts.windows(2) {
+        let dx = w[1][0] - w[0][0];
+        let dy = w[1][1] - w[0][1];
+        len += (dx * dx + dy * dy).sqrt();
+    }
+    len
+}
+
+/// Sample lead segments finely (`0.08 mm` chord step on arcs) so small `1..5 mm` radius
+/// Arc and Line+Arc lead-ins/lead-outs render as smooth curves on the Run canvas.
+fn sample_segments_fine(segs: &[Segment], arc_step_mm: f64) -> Vec<[f64; 2]> {
+    let mut out = Vec::new();
+    let step = arc_step_mm.max(0.02);
+    for (si, seg) in segs.iter().enumerate() {
+        match seg {
+            Segment::Line(l) => {
+                if si == 0 {
+                    out.push([l.start.x, l.start.y]);
+                }
+                out.push([l.end.x, l.end.y]);
+            }
+            Segment::Arc(a) => {
+                let len = a.length().max(0.01);
+                let n = ((len / step).ceil() as usize).clamp(8, 96);
+                let k0 = usize::from(si > 0);
+                for k in k0..=n {
+                    let u = k as f64 / n as f64;
+                    let p = a.point_at(u);
+                    out.push([p.x, p.y]);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Sample all contours from `doc` into world-space polylines with true Line/Arc/Line+Arc
+/// lead-ins, lead-outs, pierce positions, and normalized timeline bounds.
 pub fn extract_document_contours(doc: &Document) -> (Vec<RunContourGeom>, f64) {
+    // Gather closed-contour bounding boxes once to compute exact containment depth quickly.
+    let mut closed_entries: Vec<(usize, usize, rslaser_model::BBox, &rslaser_model::Contour)> =
+        Vec::new();
+    for (pi, part) in doc.parts.iter().enumerate() {
+        for (ci, c) in part.contours.iter().enumerate() {
+            if c.closed && !c.segments.is_empty() {
+                closed_entries.push((pi, ci, contour_bbox(c), c));
+            }
+        }
+    }
+    let check_depth = closed_entries.len() <= 250;
+    let mut depth_map: IndexMap<(usize, usize), usize> = IndexMap::new();
+    if check_depth {
+        for (i, &(pi, ci, bb_in, c_in)) in closed_entries.iter().enumerate() {
+            let mut depth = 0usize;
+            for (j, &(_, _, bb_out, c_out)) in closed_entries.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                if bb_out.min.x <= bb_in.min.x + 1e-6
+                    && bb_out.min.y <= bb_in.min.y + 1e-6
+                    && bb_out.max.x >= bb_in.max.x - 1e-6
+                    && bb_out.max.y >= bb_in.max.y - 1e-6
+                    && (bb_out.width() > bb_in.width() + 1e-6
+                        || bb_out.height() > bb_in.height() + 1e-6)
+                    && contour_contains_contour(c_out, c_in, 0.25)
+                {
+                    depth += 1;
+                }
+            }
+            depth_map.insert((pi, ci), depth);
+        }
+    }
+
     let mut contours = Vec::new();
     let mut lengths = Vec::new();
 
     for (pi, part) in doc.parts.iter().enumerate() {
-        let layer = part.layer.unwrap_or(part.craft.layer);
         let pname = if part.name.is_empty() {
             format!("Part {}", pi + 1)
         } else {
             part.name.clone()
         };
         for (ci, c) in part.contours.iter().enumerate() {
-            let pts = sample_contour_points(c, 0.5);
+            if c.segments.is_empty() {
+                continue;
+            }
+            let craft: &Craft = c.craft.as_ref().unwrap_or(&part.craft);
+            let layer = if c.craft.is_some() {
+                craft.layer
+            } else {
+                part.layer.unwrap_or(part.craft.layer)
+            };
+            let raw_len = c.length();
+            let body = if c.closed && raw_len > 1e-6 {
+                if let Some(sp) = craft.start_param {
+                    let walk = sp.rem_euclid(1.0) * raw_len;
+                    rotate_start(c, walk)
+                } else {
+                    c.clone()
+                }
+            } else {
+                c.clone()
+            };
+            let pts = sample_contour_points(&body, 0.5);
             if pts.len() < 2 {
                 continue;
             }
-            let mut len = 0.0_f64;
-            for w in pts.windows(2) {
-                let dx = w[1][0] - w[0][0];
-                let dy = w[1][1] - w[0][1];
-                len += (dx * dx + dy * dy).sqrt();
-            }
-            lengths.push(len.max(0.01));
+
+            // Compute exact lead-in / lead-out via `rslaser_cam_nc::cam::leads` matching `toolpath.rs`
+            let (lead_in_pts_mm, lead_out_pts_mm) = if body.closed && !body.segments.is_empty() {
+                let depth = depth_map.get(&(pi, ci)).copied().unwrap_or(0);
+                let ccw = is_ccw(&body, 0.02);
+                let inside = ((depth & 1) == 0) ^ (!ccw);
+                let p_start = body.segments[0].start();
+                let d_in = seg_tangent(&body.segments[0], 0.0);
+                let d_out = d_in;
+                let li_segs = if craft.lead_in.kind != 0 {
+                    cam_lead_in(p_start, d_in, &craft.lead_in, inside)
+                } else {
+                    Vec::new()
+                };
+                let lo_segs = if craft.lead_out.kind != 0 {
+                    cam_lead_out(p_start, d_out, &craft.lead_out, inside)
+                } else {
+                    Vec::new()
+                };
+                (
+                    sample_segments_fine(&li_segs, 0.08),
+                    sample_segments_fine(&lo_segs, 0.08),
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            };
+
+            let lead_in_len_mm = polyline_len_mm(&lead_in_pts_mm);
+            let body_len_mm = polyline_len_mm(&pts);
+            let lead_out_len_mm = polyline_len_mm(&lead_out_pts_mm);
+            let total_c_len = (lead_in_len_mm + body_len_mm + lead_out_len_mm).max(0.01);
+            let pierce_mm = lead_in_pts_mm.first().copied().unwrap_or(pts[0]);
+
+            lengths.push(total_c_len);
             contours.push(RunContourGeom {
                 part_index: pi,
                 contour_index: ci,
@@ -224,7 +366,14 @@ pub fn extract_document_contours(doc: &Document) -> (Vec<RunContourGeom>, f64) {
                 layer,
                 closed: c.closed,
                 points_mm: pts,
-                length_mm: len.max(0.01),
+                lead_in_pts_mm,
+                lead_out_pts_mm,
+                pierce_mm,
+                lead_error: craft.lead_error,
+                lead_in_len_mm,
+                body_len_mm,
+                lead_out_len_mm,
+                length_mm: total_c_len,
                 start_frac: 0.0,
                 end_frac: 1.0,
             });
@@ -234,6 +383,7 @@ pub fn extract_document_contours(doc: &Document) -> (Vec<RunContourGeom>, f64) {
             && let Some(ref raster) = part.raster
             && !raster.frame.is_empty()
         {
+            let layer = part.layer.unwrap_or(part.craft.layer);
             let x0 = raster.frame.min.x;
             let y0 = raster.frame.min.y;
             let x1 = raster.frame.max.x;
@@ -248,6 +398,13 @@ pub fn extract_document_contours(doc: &Document) -> (Vec<RunContourGeom>, f64) {
                 layer,
                 closed: true,
                 points_mm: pts,
+                lead_in_pts_mm: Vec::new(),
+                lead_out_pts_mm: Vec::new(),
+                pierce_mm: [x0, y0],
+                lead_error: false,
+                lead_in_len_mm: 0.0,
+                body_len_mm: len,
+                lead_out_len_mm: 0.0,
                 length_mm: len,
                 start_frac: 0.0,
                 end_frac: 1.0,
@@ -283,42 +440,12 @@ fn sample_contour_points(contour: &rslaser_model::Contour, tol_mm: f64) -> Vec<[
     pts
 }
 
-fn interpolate_head_pos(contours: &[RunContourGeom], progress: f64) -> Option<[f64; 2]> {
-    if contours.is_empty() {
-        return None;
-    }
-    let t = progress.clamp(0.0, 1.0);
-    let idx = contours
-        .partition_point(|c| c.end_frac < t)
-        .min(contours.len() - 1);
-    let target = &contours[idx];
-    let span = (target.end_frac - target.start_frac).max(1e-9);
-    let local_t = ((t - target.start_frac) / span).clamp(0.0, 1.0);
-    let want_dist = local_t * target.length_mm;
-    let mut walked = 0.0_f64;
-    for w in target.points_mm.windows(2) {
-        let dx = w[1][0] - w[0][0];
-        let dy = w[1][1] - w[0][1];
-        let seg_len = (dx * dx + dy * dy).sqrt();
-        if walked + seg_len >= want_dist && seg_len > 1e-9 {
-            let f = (want_dist - walked) / seg_len;
-            return Some([w[0][0] + dx * f, w[0][1] + dy * f]);
-        }
-        walked += seg_len;
-    }
-    target.points_mm.last().copied()
-}
-
-fn interpolate_contour_split(
-    contour: &RunContourGeom,
-    local_frac: f64,
-) -> (Vec<[f64; 2]>, Vec<[f64; 2]>, [f64; 2]) {
-    let want = local_frac.clamp(0.0, 1.0) * contour.length_mm;
-    let pts = &contour.points_mm;
+fn split_polyline_at_dist(pts: &[[f64; 2]], want: f64) -> (Vec<[f64; 2]>, Vec<[f64; 2]>, [f64; 2]) {
     if pts.len() < 2 {
         let p0 = pts.first().copied().unwrap_or([0.0, 0.0]);
         return (vec![p0], Vec::new(), p0);
     }
+    let want = want.max(0.0);
     let mut prefix = vec![pts[0]];
     let mut suffix = Vec::new();
     let mut walked = 0.0_f64;
@@ -352,13 +479,92 @@ fn interpolate_contour_split(
     (prefix, suffix, split_pt)
 }
 
+fn interpolate_point_along_poly(pts: &[[f64; 2]], want_dist: f64) -> Option<[f64; 2]> {
+    if pts.is_empty() {
+        return None;
+    }
+    if pts.len() == 1 || want_dist <= 0.0 {
+        return Some(pts[0]);
+    }
+    let mut walked = 0.0_f64;
+    for w in pts.windows(2) {
+        let dx = w[1][0] - w[0][0];
+        let dy = w[1][1] - w[0][1];
+        let seg_len = (dx * dx + dy * dy).sqrt();
+        if walked + seg_len >= want_dist && seg_len > 1e-9 {
+            let f = (want_dist - walked) / seg_len;
+            return Some([w[0][0] + dx * f, w[0][1] + dy * f]);
+        }
+        walked += seg_len;
+    }
+    pts.last().copied()
+}
+
+/// Walk `lead_in_pts_mm -> points_mm -> lead_out_pts_mm` for smooth scrubbing & dry-run playback.
+fn interpolate_head_pos(contours: &[RunContourGeom], progress: f64) -> Option<[f64; 2]> {
+    if contours.is_empty() {
+        return None;
+    }
+    let t = progress.clamp(0.0, 1.0);
+    let idx = contours
+        .partition_point(|c| c.end_frac < t)
+        .min(contours.len() - 1);
+    let target = &contours[idx];
+    let span = (target.end_frac - target.start_frac).max(1e-9);
+    let local_t = ((t - target.start_frac) / span).clamp(0.0, 1.0);
+    let want_dist = local_t * target.length_mm;
+
+    if target.lead_in_len_mm > 0.0 && want_dist <= target.lead_in_len_mm {
+        return interpolate_point_along_poly(&target.lead_in_pts_mm, want_dist);
+    }
+    let after_li = (want_dist - target.lead_in_len_mm).max(0.0);
+    if after_li <= target.body_len_mm || target.lead_out_len_mm <= 0.0 {
+        return interpolate_point_along_poly(&target.points_mm, after_li);
+    }
+    let after_body = (after_li - target.body_len_mm).max(0.0);
+    interpolate_point_along_poly(&target.lead_out_pts_mm, after_body)
+}
+
+fn interpolate_contour_split(
+    contour: &RunContourGeom,
+    local_frac: f64,
+) -> (Vec<[f64; 2]>, Vec<[f64; 2]>, [f64; 2]) {
+    let want = local_frac.clamp(0.0, 1.0) * contour.length_mm;
+    let body_want = (want - contour.lead_in_len_mm).clamp(0.0, contour.body_len_mm);
+    split_polyline_at_dist(&contour.points_mm, body_want)
+}
+
+fn hash_craft_fields(craft: &Craft, h: &mut DefaultHasher) {
+    craft.layer.hash(h);
+    craft.kerf_comp.hash(h);
+    craft.kerf_width.to_bits().hash(h);
+    craft.lead_in.kind.hash(h);
+    craft.lead_in.length.to_bits().hash(h);
+    craft.lead_in.angle_deg.to_bits().hash(h);
+    craft.lead_in.radius.to_bits().hash(h);
+    craft.lead_in.at_corner.hash(h);
+    craft.lead_out.kind.hash(h);
+    craft.lead_out.length.to_bits().hash(h);
+    craft.lead_out.angle_deg.to_bits().hash(h);
+    craft.lead_out.radius.to_bits().hash(h);
+    craft.lead_out.at_corner.hash(h);
+    craft.start_param.map(f64::to_bits).hash(h);
+    craft.overcut.map(f64::to_bits).hash(h);
+    craft.lead_error.hash(h);
+    craft.micro_joints.len().hash(h);
+    for mj in &craft.micro_joints {
+        mj.position.to_bits().hash(h);
+        mj.width.to_bits().hash(h);
+    }
+}
+
 fn hash_run_doc_geom(doc: &Document) -> u64 {
     let mut h = DefaultHasher::new();
     doc.parts.len().hash(&mut h);
     for p in &doc.parts {
         p.uid.hash(&mut h);
         p.layer.hash(&mut h);
-        p.craft.layer.hash(&mut h);
+        hash_craft_fields(&p.craft, &mut h);
         p.contours.len().hash(&mut h);
         let bb = p.bbox();
         bb.min.x.to_bits().hash(&mut h);
@@ -368,6 +574,33 @@ fn hash_run_doc_geom(doc: &Document) -> u64 {
         for c in &p.contours {
             c.closed.hash(&mut h);
             c.segments.len().hash(&mut h);
+            if let Some(ref cc) = c.craft {
+                true.hash(&mut h);
+                hash_craft_fields(cc, &mut h);
+            } else {
+                false.hash(&mut h);
+            }
+            for s in &c.segments {
+                match s {
+                    Segment::Line(l) => {
+                        0u8.hash(&mut h);
+                        l.start.x.to_bits().hash(&mut h);
+                        l.start.y.to_bits().hash(&mut h);
+                        l.end.x.to_bits().hash(&mut h);
+                        l.end.y.to_bits().hash(&mut h);
+                    }
+                    Segment::Arc(a) => {
+                        1u8.hash(&mut h);
+                        a.start.x.to_bits().hash(&mut h);
+                        a.start.y.to_bits().hash(&mut h);
+                        a.end.x.to_bits().hash(&mut h);
+                        a.end.y.to_bits().hash(&mut h);
+                        a.center.x.to_bits().hash(&mut h);
+                        a.center.y.to_bits().hash(&mut h);
+                        a.ccw.hash(&mut h);
+                    }
+                }
+            }
         }
     }
     doc.extra
@@ -507,13 +740,17 @@ impl ScrubberState {
     /// Intentionally NEVER binds `Key::Space` (reserved for one-way Hold).
     pub fn show(&mut self, ui: &mut egui::Ui, contours: &[RunContourGeom]) {
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
+            let avail_inner = (ui.available_width() - 4.0).max(200.0);
+            ui.set_min_width(avail_inner);
+            let ctrl_h = 28.0;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
                 let play_label = if self.playing { "Pause" } else { "Play" };
                 let play_btn = ui
                     .add_enabled(
                         !contours.is_empty(),
                         egui::Button::new(RichText::new(play_label).strong())
-                            .min_size(vec2(64.0, 30.0)),
+                            .min_size(vec2(60.0, ctrl_h)),
                     )
                     .on_disabled_hover_text("Load a drawing with contours to preview");
                 play_btn.widget_info(|| {
@@ -534,9 +771,12 @@ impl ScrubberState {
                     self.playing = !self.playing;
                 }
 
-                // Prev / Next contour jump buttons
+                // Prev / Next contour jump buttons (uniform 28px height)
                 if ui
-                    .add_enabled(!contours.is_empty(), egui::Button::new("|<"))
+                    .add_enabled(
+                        !contours.is_empty(),
+                        egui::Button::new("|<").min_size(vec2(30.0, ctrl_h)),
+                    )
                     .on_hover_text("Previous contour")
                     .on_disabled_hover_text("Load a drawing with contours first")
                     .clicked()
@@ -546,10 +786,14 @@ impl ScrubberState {
                     if let Some(c) = contours.get(prev_idx) {
                         self.progress = c.start_frac;
                         self.selected_contour = Some((c.part_index, c.contour_index));
+                        self.preview_head_mm = interpolate_head_pos(contours, self.progress);
                     }
                 }
                 if ui
-                    .add_enabled(!contours.is_empty(), egui::Button::new(">|"))
+                    .add_enabled(
+                        !contours.is_empty(),
+                        egui::Button::new(">|").min_size(vec2(30.0, ctrl_h)),
+                    )
                     .on_hover_text("Next contour")
                     .on_disabled_hover_text("Load a drawing with contours first")
                     .clicked()
@@ -559,16 +803,23 @@ impl ScrubberState {
                     if let Some(c) = contours.get(next_idx) {
                         self.progress = c.start_frac;
                         self.selected_contour = Some((c.part_index, c.contour_index));
+                        self.preview_head_mm = interpolate_head_pos(contours, self.progress);
                     }
                 }
 
-                let slider = egui::Slider::new(&mut self.progress, 0.0..=1.0)
-                    .show_value(false)
-                    .text("");
-                let sresp = ui.add_sized(
-                    vec2((ui.available_width() - 260.0).max(120.0), 24.0),
-                    slider,
-                );
+                let time_txt = self.time_label();
+                let time_w = (time_txt.len() as f32 * 7.2 + 8.0).max(92.0);
+                let slider_w =
+                    (ui.available_width() - time_w - ui.spacing().item_spacing.x).max(80.0);
+                let sresp = ui
+                    .scope(|ui| {
+                        ui.spacing_mut().slider_width = slider_w;
+                        let slider = egui::Slider::new(&mut self.progress, 0.0..=1.0)
+                            .show_value(false)
+                            .text("");
+                        ui.add_sized(vec2(slider_w, ctrl_h), slider)
+                    })
+                    .inner;
                 sresp.widget_info(|| {
                     WidgetInfo::labeled(Role::Slider, true, "Preview timeline scrubber")
                 });
@@ -576,7 +827,10 @@ impl ScrubberState {
                     self.preview_head_mm = interpolate_head_pos(contours, self.progress);
                 }
 
-                ui.label(RichText::new(self.time_label()).monospace().small());
+                ui.add_sized(
+                    vec2(time_w, ctrl_h),
+                    egui::Label::new(RichText::new(time_txt).monospace().small()),
+                );
             });
 
             ui.horizontal_wrapped(|ui| {
@@ -626,6 +880,7 @@ pub struct RunCockpitState {
     pub quick_step_mm: f64,
     pub laser_firing: bool,
     pub job_progress: f64,
+    pub job_eta_text: String,
     pub selected_intake_id: Option<String>,
     pub units: UnitsConfig,
     pub canvas_zoom: f32,
@@ -653,6 +908,7 @@ impl Default for RunCockpitState {
             quick_step_mm: 1.0,
             laser_firing: false,
             job_progress: 0.0,
+            job_eta_text: String::new(),
             selected_intake_id: None,
             units: UnitsConfig::default(),
             canvas_zoom: 1.0,
@@ -696,7 +952,12 @@ impl RunCockpitState {
         for c in &contours {
             acc += c.length_mm;
             cum.push(acc);
-            for &[x, y] in &c.points_mm {
+            for &[x, y] in c
+                .lead_in_pts_mm
+                .iter()
+                .chain(c.points_mm.iter())
+                .chain(c.lead_out_pts_mm.iter())
+            {
                 min_x = min_x.min(x);
                 min_y = min_y.min(y);
                 max_x = max_x.max(x);
@@ -770,23 +1031,8 @@ pub fn show_run_cockpit(
         state.scrubber.playing = false;
     }
     if state.scrubber.preview_head_mm.is_none() && !state.cached_contours.is_empty() {
-        let want = state.scrubber.progress.clamp(0.0, 1.0) * state.cached_total_len_mm;
-        let idx = state
-            .cached_cum_lens
-            .partition_point(|&cum| cum < want)
-            .min(state.cached_contours.len() - 1);
-        let prev_cum = if idx == 0 {
-            0.0
-        } else {
-            state.cached_cum_lens[idx - 1]
-        };
-        let c = &state.cached_contours[idx];
-        let local_t = if c.length_mm > 1e-9 {
-            ((want - prev_cum) / c.length_mm).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        state.scrubber.preview_head_mm = Some(interpolate_contour_split(c, local_t).2);
+        state.scrubber.preview_head_mm =
+            interpolate_head_pos(&state.cached_contours, state.scrubber.progress);
     }
 
     let card = state.ensure_card_cached(doc, tech_store);
@@ -825,9 +1071,15 @@ pub fn show_run_cockpit(
     }
 
     let total_w = ui.available_width();
+    let sep_gap = (ui.spacing().item_spacing.x * 2.0 + 14.0).max(28.0);
     let wide = total_w >= 860.0;
+    let right_w = if wide {
+        360.0_f32.min((total_w * 0.42).max(310.0))
+    } else {
+        total_w
+    };
     let left_w = if wide {
-        (total_w * 0.60).max(320.0)
+        (total_w - right_w - sep_gap).max(320.0)
     } else {
         total_w
     };
@@ -1001,300 +1253,383 @@ pub fn show_run_cockpit(
     let render_right = |ui: &mut egui::Ui,
                         state: &mut RunCockpitState,
                         action: &mut Option<RunMachineAction>| {
-        // Live LTR-isolated XYZ position readout (dimmed when offline)
+        let card_inner_w = (ui.available_width() - 18.0).max(220.0);
+
+        // Position card (full column width)
         let dim = !connected;
         let coord_color = if dim {
             tokens.muted
         } else {
             ui.visuals().strong_text_color()
         };
-        ui.horizontal_wrapped(|ui| {
-            ui.heading("Position");
-            if homed {
-                ui.label(
-                    RichText::new("[Homed]")
-                        .small()
-                        .strong()
-                        .color(tokens.success),
-                );
-            } else {
-                ui.label(
-                    RichText::new("[Not homed]")
-                        .small()
-                        .strong()
-                        .color(tokens.warning),
-                );
-            }
-            if dim {
-                ui.label(
-                    RichText::new("OFFLINE (stale)")
-                        .small()
-                        .color(tokens.danger),
-                );
-            }
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_min_width(card_inner_w);
+            ui.horizontal(|ui| {
+                ui.strong("Position");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if dim {
+                        ui.label(
+                            RichText::new("OFFLINE (stale)")
+                                .small()
+                                .color(tokens.danger),
+                        );
+                    } else if homed {
+                        ui.label(
+                            RichText::new("[Homed]")
+                                .small()
+                                .strong()
+                                .color(tokens.success),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new("[Not homed]")
+                                .small()
+                                .strong()
+                                .color(tokens.warning),
+                        );
+                    }
+                });
+            });
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(format_machine_coord_ltr("X", head_xyz[0], rtl))
+                    .monospace()
+                    .size(18.0)
+                    .color(coord_color),
+            );
+            ui.label(
+                RichText::new(format_machine_coord_ltr("Y", head_xyz[1], rtl))
+                    .monospace()
+                    .size(18.0)
+                    .color(coord_color),
+            );
+            ui.label(
+                RichText::new(format_machine_coord_ltr("Z", head_xyz[2], rtl))
+                    .monospace()
+                    .size(18.0)
+                    .color(coord_color),
+            );
         });
-        ui.label(
-            RichText::new(format_machine_coord_ltr("X", head_xyz[0], rtl))
-                .monospace()
-                .size(18.0)
-                .color(coord_color),
-        );
-        ui.label(
-            RichText::new(format_machine_coord_ltr("Y", head_xyz[1], rtl))
-                .monospace()
-                .size(18.0)
-                .color(coord_color),
-        );
-        ui.label(
-            RichText::new(format_machine_coord_ltr("Z", head_xyz[2], rtl))
-                .monospace()
-                .size(18.0)
-                .color(coord_color),
-        );
 
-        ui.separator();
+        ui.add_space(6.0);
 
-        // Unmistakable ISA-101 mode/arming status pill right above Start Cut
-        let (pill_kind, pill_icon, pill_text) = if is_fault {
-            ("FAULT", "alert-triangle", "FAULT LATCHED")
-        } else if is_offline {
-            ("OFFLINE", "plug-x", "OFFLINE")
-        } else if is_paused {
-            ("HOLD", "player-pause", "HOLD — Click Resume or Stop")
-        } else if is_cutting {
-            ("RUNNING", "flame", "CUTTING — LIVE LASER EMISSION")
-        } else if is_running {
-            ("DRY-RUN", "route", "DRY RUN ACTIVE")
-        } else if is_armed {
-            ("ARMED", "bolt", "ARMED — LIVE LASER EMISSION")
-        } else {
-            ("DISARMED", "shield-check", "DISARMED — Start runs Dry Run")
-        };
-        let (pill_bg, pill_fg) = state_tokens(theme, pill_kind);
-        icons::state_chip(ui, pill_icon, pill_text, pill_bg, pill_fg, 16.0);
-        ui.add_space(4.0);
+        // Transport HMI card (full column width, uniform equal-width rows, dominant 52px Stop)
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_min_width(card_inner_w);
 
-        if is_fault {
-            let reset_resp = icons::icon_text_button(
-                ui,
-                "refresh",
-                18.0,
-                RichText::new("Reset Alarm")
-                    .strong()
-                    .color(tokens.on_danger),
-                tokens.on_danger,
-                vec2(172.0, 48.0),
-                Some(tokens.danger_fill),
-                Some(Stroke::new(1.5, tokens.on_danger)),
-                false,
-            )
-            .on_hover_text("Clear latched fault and restore machine to Disarmed");
-            reset_resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Reset Alarm"));
-            if reset_resp.clicked() {
-                *action = Some(RunMachineAction::ResetFault);
+            // Unmistakable ISA-101 mode/arming status pill right above Start Cut
+            let (pill_kind, pill_icon, pill_text) = if is_fault {
+                ("FAULT", "alert-triangle", "FAULT LATCHED")
+            } else if is_offline {
+                ("OFFLINE", "plug-x", "OFFLINE")
+            } else if is_paused {
+                ("HOLD", "player-pause", "HOLD — Click Resume or Stop")
+            } else if is_cutting {
+                ("RUNNING", "flame", "CUTTING — LIVE LASER EMISSION")
+            } else if is_running {
+                ("DRY-RUN", "route", "DRY RUN ACTIVE")
+            } else if is_armed {
+                ("ARMED", "bolt", "ARMED — LIVE LASER EMISSION")
+            } else {
+                ("DISARMED", "shield-check", "DISARMED — Start runs Dry Run")
+            };
+            let (pill_bg, pill_fg) = state_tokens(theme, pill_kind);
+            icons::state_chip(ui, pill_icon, pill_text, pill_bg, pill_fg, 15.0);
+            if is_live_running || is_paused {
+                ui.add_space(4.0);
+                let pct = (state.job_progress as f32).clamp(0.0, 1.0);
+                let pct_text = format!("{:.0}%", pct * 100.0);
+                let bar_label = if state.job_eta_text.is_empty() {
+                    pct_text.clone()
+                } else {
+                    format!("{pct_text} · {}", state.job_eta_text)
+                };
+                let (pb_rect, pb_resp) =
+                    ui.allocate_exact_size(vec2(card_inner_w, 22.0), Sense::hover());
+                pb_resp.widget_info({
+                    let pt = pct_text.clone();
+                    move || WidgetInfo::labeled(Role::ProgressIndicator, true, pt.clone())
+                });
+                if ui.is_rect_visible(pb_rect) {
+                    ui.painter().rect(
+                        pb_rect,
+                        CornerRadius::same(4),
+                        tokens.base,
+                        Stroke::new(1.0, tokens.control_border),
+                        egui::StrokeKind::Inside,
+                    );
+                    let fill_w = (pb_rect.width() * pct).max(0.0);
+                    if fill_w >= 1.0 {
+                        let inner_rect = pb_rect.shrink(1.0);
+                        let clip_rect = Rect::from_min_size(
+                            inner_rect.min,
+                            vec2(fill_w.min(inner_rect.width()), inner_rect.height()),
+                        );
+                        ui.painter_at(clip_rect).rect_filled(
+                            clip_rect,
+                            CornerRadius::same(3),
+                            tokens.accent,
+                        );
+                    }
+                    ui.painter().text(
+                        pb_rect.center(),
+                        Align2::CENTER_CENTER,
+                        &bar_label,
+                        egui::FontId::monospace(11.5),
+                        tokens.text,
+                    );
+                }
+                if !state.job_eta_text.is_empty() {
+                    ui.label(
+                        RichText::new(&state.job_eta_text)
+                            .monospace()
+                            .small()
+                            .weak(),
+                    );
+                }
             }
-            ui.add_space(4.0);
-        }
+            ui.add_space(6.0);
 
-        let start_disabled_reason = if is_offline {
-            "Connect controller first"
-        } else if is_fault {
-            "Reset active fault first"
-        } else if is_paused {
-            "Job is paused — click Resume or Stop"
-        } else {
-            "Stop active job first"
-        };
-        let offline_or_fault_reason = if is_offline {
-            "Connect controller first"
-        } else {
-            "Reset active fault first"
-        };
+            let btn_w = card_inner_w;
+            let gap = ui.spacing().item_spacing.x;
 
-        let sresp = ui
-            .add_enabled_ui(start_or_motion_allowed, |ui| {
-                icons::icon_text_button(
+            if is_fault {
+                let reset_resp = icons::icon_text_button(
                     ui,
-                    "player-play",
-                    22.0,
-                    RichText::new("Start Cut").strong().size(18.0),
-                    if is_armed {
-                        tokens.danger
-                    } else {
-                        tokens.success
-                    },
-                    vec2(172.0, 58.0),
-                    None,
-                    if is_armed {
-                        Some(Stroke::new(2.0, tokens.danger))
-                    } else {
-                        None
-                    },
+                    "refresh",
+                    18.0,
+                    RichText::new("Reset Alarm")
+                        .strong()
+                        .color(tokens.on_danger),
+                    tokens.on_danger,
+                    vec2(btn_w, 44.0),
+                    Some(tokens.danger_fill),
+                    Some(Stroke::new(1.5, tokens.on_danger)),
                     false,
                 )
-            })
-            .inner
-            .on_hover_text(if is_armed {
-                "Start LIVE laser cutting job (F5)"
+                .on_hover_text("Clear latched fault and restore machine to Disarmed");
+                reset_resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Reset Alarm"));
+                if reset_resp.clicked() {
+                    *action = Some(RunMachineAction::ResetFault);
+                }
+                ui.add_space(4.0);
+            }
+
+            let start_disabled_reason = if is_offline {
+                "Connect controller first"
+            } else if is_fault {
+                "Reset active fault first"
+            } else if is_paused {
+                "Job is paused — click Resume or Stop"
             } else {
-                "Start job — runs Dry Run while disarmed (F5)"
-            })
-            .on_disabled_hover_text(start_disabled_reason);
-        sresp.widget_info(|| {
-            WidgetInfo::labeled(Role::Button, start_or_motion_allowed, "Start Cut")
-        });
-        if sresp.clicked() {
-            *action = Some(RunMachineAction::Command("run.start".to_string()));
-        }
+                "Stop active job first"
+            };
+            let offline_or_fault_reason = if is_offline {
+                "Connect controller first"
+            } else {
+                "Reset active fault first"
+            };
 
-        ui.horizontal_wrapped(|ui| {
-            let frame_resp = ui
+            // Row 1: Full-width Start Cut (48px)
+            let sresp = ui
                 .add_enabled_ui(start_or_motion_allowed, |ui| {
-                    icons::icon_text_button(
-                        ui,
-                        "frame",
-                        18.0,
-                        "Frame",
-                        tokens.text,
-                        vec2(88.0, 48.0),
-                        None,
-                        None,
-                        false,
-                    )
-                })
-                .inner
-                .on_hover_text("Trace bounding box with laser off (F6)")
-                .on_disabled_hover_text(start_disabled_reason);
-            frame_resp.widget_info(|| {
-                WidgetInfo::labeled(Role::Button, start_or_motion_allowed, "Frame")
-            });
-            if frame_resp.clicked() {
-                *action = Some(RunMachineAction::Command("run.frame".to_string()));
-            }
-
-            let dry_resp = ui
-                .add_enabled_ui(start_or_motion_allowed, |ui| {
-                    icons::icon_text_button(
-                        ui,
-                        "route",
-                        18.0,
-                        "Dry Run",
-                        tokens.text,
-                        vec2(92.0, 48.0),
-                        None,
-                        None,
-                        false,
-                    )
-                })
-                .inner
-                .on_hover_text("Run full toolpath with laser locked off (Shift+F6)")
-                .on_disabled_hover_text(start_disabled_reason);
-            dry_resp.widget_info(|| {
-                WidgetInfo::labeled(Role::Button, start_or_motion_allowed, "Dry Run")
-            });
-            if dry_resp.clicked() {
-                *action = Some(RunMachineAction::Command("run.dry_run".to_string()));
-            }
-
-            let arm_enabled = !is_offline && !is_fault;
-            let arm_lbl = if is_armed { "Disarm" } else { "Arm" };
-            let arm_icon = if is_armed { "bolt-off" } else { "bolt" };
-            let (armed_bg, armed_fg) = state_tokens(theme, "ARMED");
-            let arm_resp = ui
-                .add_enabled_ui(arm_enabled, |ui| {
-                    if is_armed {
-                        icons::icon_text_button(
-                            ui,
-                            arm_icon,
-                            18.0,
-                            RichText::new(arm_lbl).strong().color(armed_fg),
-                            armed_fg,
-                            vec2(88.0, 48.0),
-                            Some(armed_bg),
-                            Some(Stroke::new(1.5, armed_fg)),
-                            false,
-                        )
-                    } else {
-                        icons::icon_text_button(
-                            ui,
-                            arm_icon,
-                            18.0,
-                            arm_lbl,
-                            tokens.text,
-                            vec2(78.0, 48.0),
-                            None,
-                            None,
-                            false,
-                        )
-                    }
-                })
-                .inner
-                .on_hover_text(if is_armed {
-                    "Disarm laser output"
-                } else {
-                    "Arm laser for live emission"
-                })
-                .on_disabled_hover_text(offline_or_fault_reason);
-            arm_resp.widget_info(|| WidgetInfo::labeled(Role::Button, arm_enabled, arm_lbl));
-            if arm_resp.clicked() {
-                *action = Some(RunMachineAction::Command(
-                    if is_armed { "run.disarm" } else { "run.arm" }.to_string(),
-                ));
-            }
-        });
-
-        ui.horizontal_wrapped(|ui| {
-            let hold_resp = ui
-                .add_enabled_ui(is_running, |ui| {
-                    icons::icon_text_button(
-                        ui,
-                        "player-pause",
-                        16.0,
-                        "Hold",
-                        tokens.warning,
-                        vec2(82.0, 42.0),
-                        None,
-                        None,
-                        false,
-                    )
-                })
-                .inner
-                .on_hover_text("Pause active motion (Space)")
-                .on_disabled_hover_text("Only available while a job or dry run is running");
-            hold_resp.widget_info(|| WidgetInfo::labeled(Role::Button, is_running, "Hold"));
-            if hold_resp.clicked() {
-                *action = Some(RunMachineAction::Command("run.hold".to_string()));
-            }
-
-            let resume_resp = ui
-                .add_enabled_ui(is_paused, |ui| {
                     icons::icon_text_button(
                         ui,
                         "player-play",
-                        16.0,
-                        "Resume",
-                        tokens.success,
-                        vec2(92.0, 42.0),
+                        20.0,
+                        RichText::new("Start Cut").strong().size(17.0),
+                        if is_armed {
+                            tokens.danger
+                        } else {
+                            tokens.success
+                        },
+                        vec2(btn_w, 48.0),
                         None,
-                        None,
+                        if is_armed {
+                            Some(Stroke::new(2.0, tokens.danger))
+                        } else {
+                            None
+                        },
                         false,
                     )
                 })
                 .inner
-                .on_hover_text("Resume paused job (F5)")
-                .on_disabled_hover_text("Only available while the job is paused (Hold)");
-            resume_resp.widget_info(|| WidgetInfo::labeled(Role::Button, is_paused, "Resume"));
-            if resume_resp.clicked() {
-                *action = Some(RunMachineAction::Command("run.resume".to_string()));
+                .on_hover_text(if is_armed {
+                    "Start LIVE laser cutting job (F5)"
+                } else {
+                    "Start job — runs Dry Run while disarmed (F5)"
+                })
+                .on_disabled_hover_text(start_disabled_reason);
+            sresp.widget_info(|| {
+                WidgetInfo::labeled(Role::Button, start_or_motion_allowed, "Start Cut")
+            });
+            if sresp.clicked() {
+                *action = Some(RunMachineAction::Command("run.start".to_string()));
             }
 
+            ui.add_space(4.0);
+
+            // Row 2: Hold + Resume (2 equal columns, 40px)
+            let w2 = ((btn_w - gap) * 0.5).floor().max(80.0);
+            ui.horizontal(|ui| {
+                let hold_resp = ui
+                    .add_enabled_ui(is_running, |ui| {
+                        icons::icon_text_button(
+                            ui,
+                            "player-pause",
+                            16.0,
+                            "Hold",
+                            tokens.warning,
+                            vec2(w2, 40.0),
+                            None,
+                            None,
+                            false,
+                        )
+                    })
+                    .inner
+                    .on_hover_text("Pause active motion (Space)")
+                    .on_disabled_hover_text("Only available while a job or dry run is running");
+                hold_resp.widget_info(|| WidgetInfo::labeled(Role::Button, is_running, "Hold"));
+                if hold_resp.clicked() {
+                    *action = Some(RunMachineAction::Command("run.hold".to_string()));
+                }
+
+                let resume_resp = ui
+                    .add_enabled_ui(is_paused, |ui| {
+                        icons::icon_text_button(
+                            ui,
+                            "player-play",
+                            16.0,
+                            "Resume",
+                            tokens.success,
+                            vec2(w2, 40.0),
+                            None,
+                            None,
+                            false,
+                        )
+                    })
+                    .inner
+                    .on_hover_text("Resume paused job (F5)")
+                    .on_disabled_hover_text("Only available while the job is paused (Hold)");
+                resume_resp.widget_info(|| WidgetInfo::labeled(Role::Button, is_paused, "Resume"));
+                if resume_resp.clicked() {
+                    *action = Some(RunMachineAction::Command("run.resume".to_string()));
+                }
+            });
+
+            ui.add_space(4.0);
+
+            // Row 3: Frame + Dry Run + Arm/Disarm (3 equal columns, 40px, zero width jitter!)
+            let w3 = ((btn_w - 2.0 * gap) / 3.0).floor().max(64.0);
+            ui.horizontal(|ui| {
+                let frame_resp = ui
+                    .add_enabled_ui(start_or_motion_allowed, |ui| {
+                        icons::icon_text_button(
+                            ui,
+                            "frame",
+                            16.0,
+                            "Frame",
+                            tokens.text,
+                            vec2(w3, 40.0),
+                            None,
+                            None,
+                            false,
+                        )
+                    })
+                    .inner
+                    .on_hover_text("Trace bounding box with laser off (F6)")
+                    .on_disabled_hover_text(start_disabled_reason);
+                frame_resp.widget_info(|| {
+                    WidgetInfo::labeled(Role::Button, start_or_motion_allowed, "Frame")
+                });
+                if frame_resp.clicked() {
+                    *action = Some(RunMachineAction::Command("run.frame".to_string()));
+                }
+
+                let dry_resp = ui
+                    .add_enabled_ui(start_or_motion_allowed, |ui| {
+                        icons::icon_text_button(
+                            ui,
+                            "route",
+                            16.0,
+                            "Dry Run",
+                            tokens.text,
+                            vec2(w3, 40.0),
+                            None,
+                            None,
+                            false,
+                        )
+                    })
+                    .inner
+                    .on_hover_text("Run full toolpath with laser locked off (Shift+F6)")
+                    .on_disabled_hover_text(start_disabled_reason);
+                dry_resp.widget_info(|| {
+                    WidgetInfo::labeled(Role::Button, start_or_motion_allowed, "Dry Run")
+                });
+                if dry_resp.clicked() {
+                    *action = Some(RunMachineAction::Command("run.dry_run".to_string()));
+                }
+
+                let arm_enabled = !is_offline && !is_fault;
+                let arm_lbl = if is_armed { "Disarm" } else { "Arm" };
+                let arm_icon = if is_armed { "bolt-off" } else { "bolt" };
+                let (armed_bg, armed_fg) = state_tokens(theme, "ARMED");
+                let arm_resp = ui
+                    .add_enabled_ui(arm_enabled, |ui| {
+                        if is_armed {
+                            icons::icon_text_button(
+                                ui,
+                                arm_icon,
+                                16.0,
+                                RichText::new(arm_lbl).strong().color(armed_fg),
+                                armed_fg,
+                                vec2(w3, 40.0),
+                                Some(armed_bg),
+                                Some(Stroke::new(1.5, armed_fg)),
+                                false,
+                            )
+                        } else {
+                            icons::icon_text_button(
+                                ui,
+                                arm_icon,
+                                16.0,
+                                arm_lbl,
+                                tokens.text,
+                                vec2(w3, 40.0),
+                                None,
+                                None,
+                                false,
+                            )
+                        }
+                    })
+                    .inner
+                    .on_hover_text(if is_armed {
+                        "Disarm laser output"
+                    } else {
+                        "Arm laser for live emission"
+                    })
+                    .on_disabled_hover_text(offline_or_fault_reason);
+                arm_resp.widget_info(|| WidgetInfo::labeled(Role::Button, arm_enabled, arm_lbl));
+                if arm_resp.clicked() {
+                    *action = Some(RunMachineAction::Command(
+                        if is_armed { "run.disarm" } else { "run.arm" }.to_string(),
+                    ));
+                }
+            });
+
+            ui.add_space(6.0);
+
+            // Row 4: Full-width dominant red Stop (52px)
             let stop_resp = icons::icon_text_button(
                 ui,
                 "player-stop",
-                18.0,
-                RichText::new("Stop").strong().color(Color32::WHITE),
+                20.0,
+                RichText::new("Stop")
+                    .strong()
+                    .size(18.0)
+                    .color(Color32::WHITE),
                 Color32::WHITE,
-                vec2(88.0, 42.0),
+                vec2(btn_w, 52.0),
                 Some(STOP_RED_FILL),
                 Some(Stroke::new(1.5, Color32::WHITE)),
                 false,
@@ -1306,10 +1641,11 @@ pub fn show_run_cockpit(
             }
         });
 
-        ui.separator();
+        ui.add_space(6.0);
 
-        // LoadSheetCard & MaterialGate (driven directly from active Document & TechnologyStore)
+        // LoadSheetCard & MaterialGate (full column width)
         egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_min_width(card_inner_w);
             ui.strong("Load Sheet Card");
             let size_txt = if card.width_mm > 0.0 && card.height_mm > 0.0 && len_is_in {
                 format!(
@@ -1440,10 +1776,11 @@ pub fn show_run_cockpit(
             }
         });
 
-        ui.separator();
+        ui.add_space(6.0);
 
-        // Real JobQueue panel (zero hardcoded demo rows)
+        // Real JobQueue panel (full column width!)
         egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_min_width(card_inner_w);
             ui.horizontal(|ui| {
                 ui.strong(format!("Job Queue ({})", queue.entries().len()));
                 if !queue.entries().is_empty() && ui.small_button("Confirm Next Sheet").clicked() {
@@ -1544,20 +1881,19 @@ pub fn show_run_cockpit(
             }
         });
 
-        ui.add_space(4.0);
-
-        // Real Intake approval inbox (zero hardcoded demo rows)
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            let pending: Vec<_> = intake
-                .entries()
-                .iter()
-                .filter(|e| e.status == IntakeStatus::Pending)
-                .collect();
-            ui.strong(format!("Approval Inbox ({})", pending.len()));
-            if pending.is_empty() {
-                state.selected_intake_id = None;
-                ui.label(RichText::new("No pending approvals.").small().weak());
-            } else {
+        // Hide Approval Inbox when pending count == 0!
+        let pending: Vec<_> = intake
+            .entries()
+            .iter()
+            .filter(|e| e.status == IntakeStatus::Pending)
+            .collect();
+        if pending.is_empty() {
+            state.selected_intake_id = None;
+        } else {
+            ui.add_space(6.0);
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.set_min_width(card_inner_w);
+                ui.strong(format!("Approval Inbox ({})", pending.len()));
                 let valid = state
                     .selected_intake_id
                     .as_deref()
@@ -1592,24 +1928,33 @@ pub fn show_run_cockpit(
                         *action = Some(RunMachineAction::RejectIntake(id));
                     }
                 });
-            }
-        });
+            });
+        }
     };
 
     if wide {
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.set_width(left_w);
-                render_left(ui, state, &mut action);
+                ui.set_max_width(left_w);
+                egui::ScrollArea::vertical()
+                    .id_salt("run_cockpit_left_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        render_left(ui, state, &mut action);
+                    });
             });
             ui.separator();
-            egui::ScrollArea::vertical()
-                .id_salt("run_cockpit_right_scroll")
-                .show(ui, |ui| {
-                    ui.vertical(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(right_w);
+                ui.set_max_width(right_w);
+                egui::ScrollArea::vertical()
+                    .id_salt("run_cockpit_right_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
                         render_right(ui, state, &mut action);
                     });
-                });
+            });
         });
     } else {
         egui::ScrollArea::vertical()
@@ -1646,6 +1991,39 @@ fn draw_dashed_segment(
     }
 }
 
+fn draw_direction_chevron(painter: &egui::Painter, pts: &[Pos2], color: Color32) {
+    if pts.len() < 2 {
+        return;
+    }
+    // Find midpoint segment with visible pixel length
+    let total_px: f32 = pts.windows(2).map(|w| w[0].distance(w[1])).sum();
+    if total_px < 28.0 {
+        return;
+    }
+    let want = total_px * 0.5;
+    let mut acc = 0.0_f32;
+    for w in pts.windows(2) {
+        let len = w[0].distance(w[1]);
+        if acc + len >= want && len > 4.0 {
+            let f = (want - acc) / len;
+            let tip = w[0] + (w[1] - w[0]) * f;
+            let dir = (w[1] - w[0]) / len;
+            let perp = vec2(-dir.y, dir.x);
+            let wing = 4.5_f32;
+            painter.line_segment(
+                [tip, tip - dir * 6.0 + perp * wing],
+                Stroke::new(1.5, color),
+            );
+            painter.line_segment(
+                [tip, tip - dir * 6.0 - perp * wing],
+                Stroke::new(1.5, color),
+            );
+            break;
+        }
+        acc += len;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn show_real_run_canvas(
     ui: &mut egui::Ui,
@@ -1664,7 +2042,7 @@ fn show_real_run_canvas(
 ) -> (Option<(usize, usize)>, Option<RunMachineAction>) {
     let size = vec2(
         ui.available_width().max(260.0),
-        ui.available_height().clamp(240.0, 420.0),
+        (ui.available_height() - 140.0).clamp(220.0, 500.0),
     );
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
     let first_part = doc
@@ -1712,7 +2090,7 @@ fn show_real_run_canvas(
         StrokeKind::Inside,
     );
 
-    let inner = rect.shrink(20.0);
+    let inner = rect.shrink(22.0);
     let [min_x, min_y, max_x, max_y] = world_bbox;
     let world_w = (max_x - min_x).max(1.0);
     let world_h = (max_y - min_y).max(1.0);
@@ -1736,11 +2114,11 @@ fn show_real_run_canvas(
         let gy = inner.min.y + inner.height() * f;
         p.line_segment(
             [pos2(gx, inner.min.y), pos2(gx, inner.max.y)],
-            Stroke::new(1.0, Color32::from_gray(26)),
+            Stroke::new(1.0, Color32::from_gray(24)),
         );
         p.line_segment(
             [pos2(inner.min.x, gy), pos2(inner.max.x, gy)],
-            Stroke::new(1.0, Color32::from_gray(26)),
+            Stroke::new(1.0, Color32::from_gray(24)),
         );
     }
 
@@ -1756,19 +2134,27 @@ fn show_real_run_canvas(
         );
     }
 
-    // Dashed rapid travel moves between consecutive contours
-    let rapid_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(0x90, 0x98, 0xA6, 120));
+    // Dashed rapid travel moves from prev exit -> next pierce_mm
+    let rapid_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(0x90, 0x98, 0xA6, 125));
     for w in contours.windows(2) {
-        if let (Some(&end_pt), Some(&start_pt)) = (w[0].points_mm.last(), w[1].points_mm.first()) {
-            let a = to_px(end_pt[0], end_pt[1]);
-            let b = to_px(start_pt[0], start_pt[1]);
-            if a.distance_sq(b) > 4.0 {
-                draw_dashed_segment(&p, a, b, rapid_stroke, 4.0, 4.0);
-            }
+        let end_pt = w[0].exit_mm();
+        let start_pt = w[1].pierce_mm;
+        let a = to_px(end_pt[0], end_pt[1]);
+        let b = to_px(start_pt[0], start_pt[1]);
+        if a.distance_sq(b) > 4.0 {
+            draw_dashed_segment(&p, a, b, rapid_stroke, 4.0, 4.0);
         }
     }
 
-    // Draw every real contour, splitting the active contour cleanly at the interpolated head
+    // Color palette for leads, pierce rings, and contour cut states
+    let done_col = Color32::from_rgb(0x66, 0xBB, 0x6A);
+    let pending_col = Color32::from_rgb(0x4D, 0x8F, 0xF0);
+    let idle_col = Color32::from_rgb(0xD0, 0xD6, 0xDE);
+    let sel_col = Color32::from_rgb(0xFF, 0xB3, 0x00);
+    let lead_in_col = Color32::from_rgb(0xFF, 0x4F, 0xA0); // vivid magenta/pink
+    let lead_out_col = Color32::from_rgb(0x38, 0xBD, 0xF8); // distinct sky-cyan
+    let lead_err_col = Color32::from_rgb(0xFF, 0x44, 0x44); // danger red
+
     let mut clicked_contour = None;
     let click_pos = if resp.clicked() {
         resp.interact_pointer_pos()
@@ -1776,9 +2162,9 @@ fn show_real_run_canvas(
         None
     };
     let mut best_click_dist = 14.0_f32;
-    let done_col = Color32::from_rgb(0x66, 0xBB, 0x6A);
-    let pending_col = Color32::from_rgb(0x4D, 0x8F, 0xF0);
-    let idle_col = Color32::from_gray(165);
+    let any_leads = contours.iter().any(RunContourGeom::has_leads);
+    let show_pierce_rings = contours.len() <= 200;
+    let show_chevrons = contours.len() <= 150;
 
     let mut empty_cta: Option<RunMachineAction> = None;
     if contours.is_empty() {
@@ -1807,60 +2193,176 @@ fn show_real_run_canvas(
         });
     } else {
         for c in contours {
-            let pts: Vec<Pos2> = c.points_mm.iter().map(|&[x, y]| to_px(x, y)).collect();
-            if pts.len() < 2 {
+            let body_px: Vec<Pos2> = c.points_mm.iter().map(|&[x, y]| to_px(x, y)).collect();
+            if body_px.len() < 2 {
                 continue;
             }
+            let li_px: Vec<Pos2> = c.lead_in_pts_mm.iter().map(|&[x, y]| to_px(x, y)).collect();
+            let lo_px: Vec<Pos2> = c
+                .lead_out_pts_mm
+                .iter()
+                .map(|&[x, y]| to_px(x, y))
+                .collect();
             let is_sel = selected == Some((c.part_index, c.contour_index));
+            let li_col = if c.lead_error {
+                lead_err_col
+            } else {
+                lead_in_col
+            };
+            let lo_col = if c.lead_error {
+                lead_err_col
+            } else {
+                lead_out_col
+            };
+            let stroke_w = if is_sel { 2.8 } else { 1.8 };
+
             if progress >= c.end_frac && progress > 0.0 {
-                let col = if is_sel {
-                    Color32::from_rgb(0xFF, 0xB3, 0x00)
-                } else {
-                    done_col
-                };
-                p.add(egui::Shape::line(
-                    pts.clone(),
-                    Stroke::new(if is_sel { 3.0 } else { 2.0 }, col),
-                ));
-            } else if progress > c.start_frac && progress < c.end_frac {
-                let span = (c.end_frac - c.start_frac).max(1e-9);
-                let local_t = ((progress - c.start_frac) / span).clamp(0.0, 1.0);
-                let (prefix, suffix, _) = interpolate_contour_split(c, local_t);
-                if prefix.len() >= 2 {
-                    let pre_px: Vec<Pos2> = prefix.iter().map(|&[x, y]| to_px(x, y)).collect();
-                    p.add(egui::Shape::line(pre_px, Stroke::new(2.6, done_col)));
-                }
-                if suffix.len() >= 2 {
-                    let suf_px: Vec<Pos2> = suffix.iter().map(|&[x, y]| to_px(x, y)).collect();
+                // Completed contour (lead-in + body + lead-out)
+                if li_px.len() >= 2 {
                     p.add(egui::Shape::line(
-                        suf_px,
-                        Stroke::new(
-                            if is_sel { 3.0 } else { 2.2 },
-                            if is_sel {
-                                Color32::from_rgb(0xFF, 0xB3, 0x00)
-                            } else {
-                                pending_col
-                            },
-                        ),
+                        li_px.clone(),
+                        Stroke::new(stroke_w, done_col),
                     ));
                 }
-            } else {
-                let (col, width) = if is_sel {
-                    (Color32::from_rgb(0xFF, 0xB3, 0x00), 3.0)
-                } else if progress > 0.0 {
-                    (pending_col.gamma_multiply(0.85), 1.6)
+                p.add(egui::Shape::line(
+                    body_px.clone(),
+                    Stroke::new(
+                        if is_sel { 3.0 } else { 2.0 },
+                        if is_sel { sel_col } else { done_col },
+                    ),
+                ));
+                if lo_px.len() >= 2 {
+                    p.add(egui::Shape::line(
+                        lo_px.clone(),
+                        Stroke::new(stroke_w, done_col),
+                    ));
+                }
+            } else if progress > c.start_frac && progress < c.end_frac {
+                // Active contour — split seamlessly across lead-in -> body -> lead-out
+                let span = (c.end_frac - c.start_frac).max(1e-9);
+                let local_t = ((progress - c.start_frac) / span).clamp(0.0, 1.0);
+                let want = local_t * c.length_mm;
+
+                // Lead-in segment
+                if li_px.len() >= 2 {
+                    if want >= c.lead_in_len_mm {
+                        p.add(egui::Shape::line(li_px.clone(), Stroke::new(2.4, done_col)));
+                    } else {
+                        let (pre, suf, _) = split_polyline_at_dist(&c.lead_in_pts_mm, want);
+                        if pre.len() >= 2 {
+                            let pre_px: Vec<Pos2> = pre.iter().map(|&[x, y]| to_px(x, y)).collect();
+                            p.add(egui::Shape::line(pre_px, Stroke::new(2.4, done_col)));
+                        }
+                        if suf.len() >= 2 {
+                            let suf_px: Vec<Pos2> = suf.iter().map(|&[x, y]| to_px(x, y)).collect();
+                            p.add(egui::Shape::line(suf_px, Stroke::new(2.2, li_col)));
+                        }
+                    }
+                }
+
+                // Body segment
+                if want <= c.lead_in_len_mm {
+                    let col = if is_sel { sel_col } else { pending_col };
+                    p.add(egui::Shape::line(
+                        body_px.clone(),
+                        Stroke::new(if is_sel { 3.0 } else { 2.0 }, col),
+                    ));
+                } else if want >= c.lead_in_len_mm + c.body_len_mm {
+                    p.add(egui::Shape::line(
+                        body_px.clone(),
+                        Stroke::new(2.4, done_col),
+                    ));
                 } else {
-                    (idle_col, 1.5)
+                    let (pre, suf, _) = interpolate_contour_split(c, local_t);
+                    if pre.len() >= 2 {
+                        let pre_px: Vec<Pos2> = pre.iter().map(|&[x, y]| to_px(x, y)).collect();
+                        p.add(egui::Shape::line(pre_px, Stroke::new(2.6, done_col)));
+                    }
+                    if suf.len() >= 2 {
+                        let suf_px: Vec<Pos2> = suf.iter().map(|&[x, y]| to_px(x, y)).collect();
+                        p.add(egui::Shape::line(
+                            suf_px,
+                            Stroke::new(
+                                if is_sel { 3.0 } else { 2.2 },
+                                if is_sel { sel_col } else { pending_col },
+                            ),
+                        ));
+                    }
+                }
+
+                // Lead-out segment
+                if lo_px.len() >= 2 {
+                    let lo_want = want - c.lead_in_len_mm - c.body_len_mm;
+                    if lo_want <= 0.0 {
+                        p.add(egui::Shape::line(
+                            lo_px.clone(),
+                            Stroke::new(stroke_w, lo_col),
+                        ));
+                    } else {
+                        let (pre, suf, _) = split_polyline_at_dist(&c.lead_out_pts_mm, lo_want);
+                        if pre.len() >= 2 {
+                            let pre_px: Vec<Pos2> = pre.iter().map(|&[x, y]| to_px(x, y)).collect();
+                            p.add(egui::Shape::line(pre_px, Stroke::new(2.4, done_col)));
+                        }
+                        if suf.len() >= 2 {
+                            let suf_px: Vec<Pos2> = suf.iter().map(|&[x, y]| to_px(x, y)).collect();
+                            p.add(egui::Shape::line(suf_px, Stroke::new(stroke_w, lo_col)));
+                        }
+                    }
+                }
+            } else {
+                // Pending or idle contour
+                let (body_col, body_w) = if is_sel {
+                    (sel_col, 3.0)
+                } else if progress > 0.0 {
+                    (pending_col.gamma_multiply(0.9), 1.7)
+                } else {
+                    (idle_col, 1.6)
                 };
-                p.add(egui::Shape::line(pts.clone(), Stroke::new(width, col)));
+                p.add(egui::Shape::line(
+                    body_px.clone(),
+                    Stroke::new(body_w, body_col),
+                ));
+                if show_chevrons {
+                    draw_direction_chevron(&p, &body_px, body_col.gamma_multiply(0.85));
+                }
+                if li_px.len() >= 2 {
+                    p.add(egui::Shape::line(
+                        li_px.clone(),
+                        Stroke::new(if is_sel { 2.6 } else { 2.0 }, li_col),
+                    ));
+                }
+                if lo_px.len() >= 2 {
+                    p.add(egui::Shape::line(
+                        lo_px.clone(),
+                        Stroke::new(if is_sel { 2.6 } else { 2.0 }, lo_col),
+                    ));
+                }
+            }
+
+            // Crisp pierce ring at pierce_mm
+            if show_pierce_rings {
+                let pierce_px = to_px(c.pierce_mm[0], c.pierce_mm[1]);
+                let ring_col = if c.lead_error {
+                    lead_err_col
+                } else if li_px.len() >= 2 {
+                    lead_in_col
+                } else {
+                    Color32::from_rgb(0xF5, 0x9E, 0x0B)
+                };
+                let r = if is_sel { 4.5 } else { 3.5 };
+                p.circle_filled(pierce_px, r - 1.0, Color32::from_rgb(0x0A, 0x0D, 0x10));
+                p.circle_stroke(pierce_px, r, Stroke::new(1.5, ring_col));
             }
 
             if let Some(cp) = click_pos {
-                for w in pts.windows(2) {
-                    let d = dist_point_to_seg(cp, w[0], w[1]);
-                    if d < best_click_dist {
-                        best_click_dist = d;
-                        clicked_contour = Some((c.part_index, c.contour_index));
+                for poly in [&body_px, &li_px, &lo_px] {
+                    for w in poly.windows(2) {
+                        let d = dist_point_to_seg(cp, w[0], w[1]);
+                        if d < best_click_dist {
+                            best_click_dist = d;
+                            clicked_contour = Some((c.part_index, c.contour_index));
+                        }
                     }
                 }
             }
@@ -1900,6 +2402,74 @@ fn show_real_run_canvas(
         [pos2(hx.x, hx.y - 12.0), pos2(hx.x, hx.y + 12.0)],
         Stroke::new(1.5, cross_col),
     );
+
+    // Compact legend overlay in top-left when leads exist
+    if any_leads && rect.width() >= 320.0 {
+        let leg_rect =
+            Rect::from_min_size(pos2(rect.min.x + 8.0, rect.min.y + 6.0), vec2(266.0, 20.0));
+        p.rect_filled(
+            leg_rect,
+            CornerRadius::same(3),
+            Color32::from_rgba_unmultiplied(0x14, 0x18, 0x1F, 210),
+        );
+        p.rect_stroke(
+            leg_rect,
+            CornerRadius::same(3),
+            Stroke::new(1.0, Color32::from_gray(58)),
+            StrokeKind::Inside,
+        );
+        let font = FontId::proportional(10.5);
+        let cy = leg_rect.center().y;
+        let mut x = leg_rect.min.x + 8.0;
+        p.circle_stroke(pos2(x + 3.0, cy), 3.0, Stroke::new(1.4, lead_in_col));
+        x += 10.0;
+        p.text(
+            pos2(x, cy),
+            Align2::LEFT_CENTER,
+            "Pierce",
+            font.clone(),
+            Color32::from_gray(215),
+        );
+        x += 42.0;
+        p.line_segment(
+            [pos2(x, cy), pos2(x + 12.0, cy)],
+            Stroke::new(2.0, lead_in_col),
+        );
+        x += 15.0;
+        p.text(
+            pos2(x, cy),
+            Align2::LEFT_CENTER,
+            "Lead-in",
+            font.clone(),
+            Color32::from_gray(215),
+        );
+        x += 48.0;
+        p.line_segment(
+            [pos2(x, cy), pos2(x + 12.0, cy)],
+            Stroke::new(2.0, idle_col),
+        );
+        x += 15.0;
+        p.text(
+            pos2(x, cy),
+            Align2::LEFT_CENTER,
+            "Cut",
+            font.clone(),
+            Color32::from_gray(215),
+        );
+        x += 28.0;
+        p.line_segment(
+            [pos2(x, cy), pos2(x + 12.0, cy)],
+            Stroke::new(2.0, lead_out_col),
+        );
+        x += 15.0;
+        p.text(
+            pos2(x, cy),
+            Align2::LEFT_CENTER,
+            "Lead-out",
+            font,
+            Color32::from_gray(215),
+        );
+    }
 
     // Compact "Fit" reset overlay button in top-right corner
     let fit_rect = Rect::from_min_size(pos2(rect.max.x - 46.0, rect.min.y + 6.0), vec2(40.0, 20.0));
@@ -2630,129 +3200,164 @@ pub fn show_machine_workspace_full(
     match *selected_tab {
         // Tab 0 — Connection & HAL Profile Switcher (100% hal_profile_ui_tests compatible)
         0 => {
-            ui.heading("Controller Connection");
-            egui::Grid::new("machine_conn_summary_full")
-                .num_columns(2)
-                .striped(true)
+            egui::ScrollArea::vertical()
+                .id_salt("machine_tab0_scroll")
+                .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.strong("Active profile");
-                    ui.label(&conn.active_profile_name);
-                    ui.end_row();
-                    ui.strong("Driver");
-                    ui.label(RichText::new(&conn.driver_kind).monospace());
-                    ui.end_row();
-                    ui.strong("Endpoint");
-                    ui.label(RichText::new(&conn.endpoint_display).monospace());
-                    ui.end_row();
-                    ui.strong("Execution paradigm");
-                    ui.label(format!("{:?}", conn.paradigm));
-                    ui.end_row();
-                    ui.strong("Buffer bound");
-                    let bound_label = match &conn.buffer_bound {
-                        BufferBoundModel::BoundedFifoMs {
-                            default_ms,
-                            min_ms,
-                            max_ms,
-                        } => {
-                            format!("Timed FIFO buffer ({default_ms} ms, range {min_ms}..{max_ms} ms)")
-                        }
-                        BufferBoundModel::PlannerLookaheadCap {
-                            default_ms,
-                            rx_bytes,
-                        } => format!(
-                            "Planner lookahead buffer ({default_ms} ms, {rx_bytes} B RX)"
-                        ),
-                        BufferBoundModel::AutonomousSpool { .. } => {
-                            "Autonomous controller spool".to_string()
-                        }
-                        BufferBoundModel::ScanListChunk {
-                            max_vectors_per_chunk,
-                            max_chunk_ms,
-                        } => format!(
-                            "Scan-list chunk buffer ({max_vectors_per_chunk} vectors, {max_chunk_ms} ms)"
-                        ),
-                    };
-                    ui.label(bound_label);
-                    ui.end_row();
-                    ui.strong("Status");
-                    ui.label(if connected {
-                        RichText::new("Connected").strong().color(tokens.success)
-                    } else {
-                        RichText::new("Disconnected").strong().color(tokens.danger)
-                    });
-                    ui.end_row();
-                });
+                    ui.heading("Controller Connection");
+                    ui.add_space(4.0);
 
-            if let BufferBoundModel::AutonomousSpool { warning } = &conn.buffer_bound {
-                ui.add_space(6.0);
-                egui::Frame::group(ui.style())
-                    .fill(tokens.warning_fill)
-                    .show(ui, |ui| {
+                    let card_w = (ui.available_width() - 20.0).max(260.0);
+
+                    // Active Profile Card
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.set_min_width(card_w);
+                        ui.strong("Active Profile");
+                        ui.add_space(4.0);
+                        egui::ScrollArea::horizontal()
+                            .id_salt("machine_conn_summary_hscroll")
+                            .show(ui, |ui| {
+                                egui::Grid::new("machine_conn_summary_full")
+                                    .num_columns(2)
+                                    .striped(true)
+                                    .spacing(vec2(18.0, 5.0))
+                                    .show(ui, |ui| {
+                                        ui.strong("Profile");
+                                        ui.label(&conn.active_profile_name);
+                                        ui.end_row();
+                                        ui.strong("Driver");
+                                        ui.label(RichText::new(&conn.driver_kind).monospace());
+                                        ui.end_row();
+                                        ui.strong("Endpoint");
+                                        ui.label(RichText::new(&conn.endpoint_display).monospace());
+                                        ui.end_row();
+                                        ui.strong("Execution paradigm");
+                                        ui.label(
+                                            RichText::new(format!("{:?}", conn.paradigm))
+                                                .monospace()
+                                                .small(),
+                                        );
+                                        ui.end_row();
+                                        ui.strong("Buffer bound");
+                                        let bound_label = match &conn.buffer_bound {
+                                            BufferBoundModel::BoundedFifoMs {
+                                                default_ms,
+                                                min_ms,
+                                                max_ms,
+                                            } => {
+                                                format!("Timed FIFO buffer ({default_ms} ms, range {min_ms}..{max_ms} ms)")
+                                            }
+                                            BufferBoundModel::PlannerLookaheadCap {
+                                                default_ms,
+                                                rx_bytes,
+                                            } => format!(
+                                                "Planner lookahead buffer ({default_ms} ms, {rx_bytes} B RX)"
+                                            ),
+                                            BufferBoundModel::AutonomousSpool { .. } => {
+                                                "Autonomous controller spool".to_string()
+                                            }
+                                            BufferBoundModel::ScanListChunk {
+                                                max_vectors_per_chunk,
+                                                max_chunk_ms,
+                                            } => format!(
+                                                "Scan-list chunk buffer ({max_vectors_per_chunk} vectors, {max_chunk_ms} ms)"
+                                            ),
+                                        };
+                                        ui.label(bound_label);
+                                        ui.end_row();
+                                        ui.strong("Status");
+                                        ui.label(if connected {
+                                            RichText::new("Connected").strong().color(tokens.success)
+                                        } else {
+                                            RichText::new("Disconnected").strong().color(tokens.danger)
+                                        });
+                                        ui.end_row();
+                                    });
+                            });
+
+                        if let BufferBoundModel::AutonomousSpool { warning } = &conn.buffer_bound {
+                            ui.add_space(6.0);
+                            egui::Frame::group(ui.style())
+                                .fill(tokens.warning_fill)
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "WARNING (AutonomousSpool): {warning}"
+                                        ))
+                                        .strong()
+                                        .color(tokens.on_warning),
+                                    );
+                                });
+                        }
+
+                        if conn.profiles.len() > 1 {
+                            ui.add_space(8.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.strong("Switch machine profile:");
+                                for (pid, pname, pkind) in &conn.profiles {
+                                    let selected = pid == &conn.active_profile_id;
+                                    let resp = ui
+                                        .add_enabled(
+                                            !profile_switch_locked,
+                                            egui::Button::selectable(
+                                                selected,
+                                                format!("{pname} ({pkind})"),
+                                            ),
+                                        )
+                                        .on_disabled_hover_text(
+                                            "Disarm and stop active jobs before switching profile",
+                                        );
+                                    if resp.clicked() && !selected {
+                                        action = Some(RunMachineAction::SwitchProfile(pid.clone()));
+                                    }
+                                }
+                            });
+                        }
+                    });
+
+                    ui.add_space(8.0);
+
+                    // Endpoint & Network Card
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.set_min_width(card_w);
+                        ui.strong("Endpoint & Network");
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Endpoint URI:");
+                            let ep_r = ui.add(
+                                egui::TextEdit::singleline(&mut tabs_state.endpoint_draft)
+                                    .desired_width(290.0),
+                            );
+                            ep_r.widget_info(|| {
+                                WidgetInfo::labeled(Role::TextInput, true, "Endpoint URI")
+                            });
+                            if ui
+                                .button(if connected { "Reconnect" } else { "Connect" })
+                                .clicked()
+                            {
+                                action = Some(RunMachineAction::Connect {
+                                    endpoint: tabs_state.endpoint_draft.trim().to_string(),
+                                });
+                            }
+                            if ui
+                                .add_enabled(connected, egui::Button::new("Disconnect"))
+                                .on_disabled_hover_text("Controller is already disconnected")
+                                .clicked()
+                            {
+                                action = Some(RunMachineAction::Disconnect);
+                            }
+                            if ui.button("Test Network / Ping").clicked() {
+                                action = Some(RunMachineAction::PingNetcheck);
+                            }
+                        });
+                        ui.add_space(2.0);
                         ui.label(
-                            RichText::new(format!("WARNING (AutonomousSpool): {warning}"))
-                                .strong()
-                                .color(tokens.on_warning),
+                            RichText::new(format!("Netcheck: {}", tabs_state.ping_readout))
+                                .small()
+                                .monospace(),
                         );
                     });
-            }
-
-            if conn.profiles.len() > 1 {
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.strong("Switch machine profile:");
-                    for (pid, pname, pkind) in &conn.profiles {
-                        let selected = pid == &conn.active_profile_id;
-                        let resp = ui
-                            .add_enabled(
-                                !profile_switch_locked,
-                                egui::Button::selectable(selected, format!("{pname} ({pkind})")),
-                            )
-                            .on_disabled_hover_text(
-                                "Disarm and stop active jobs before switching profile",
-                            );
-                        if resp.clicked() && !selected {
-                            action = Some(RunMachineAction::SwitchProfile(pid.clone()));
-                        }
-                    }
                 });
-            }
-
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Endpoint URI:");
-                let ep_r = ui.add(
-                    egui::TextEdit::singleline(&mut tabs_state.endpoint_draft).desired_width(280.0),
-                );
-                ep_r.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Endpoint URI"));
-                if ui
-                    .button(if connected { "Reconnect" } else { "Connect" })
-                    .clicked()
-                {
-                    action = Some(RunMachineAction::Connect {
-                        endpoint: tabs_state.endpoint_draft.trim().to_string(),
-                    });
-                }
-                if ui
-                    .add_enabled(connected, egui::Button::new("Disconnect"))
-                    .on_disabled_hover_text("Controller is already disconnected")
-                    .clicked()
-                {
-                    action = Some(RunMachineAction::Disconnect);
-                }
-                if ui.button("Test Network / Ping").clicked() {
-                    action = Some(RunMachineAction::PingNetcheck);
-                }
-            });
-            ui.label(
-                RichText::new(format!("Netcheck: {}", tabs_state.ping_readout))
-                    .small()
-                    .monospace(),
-            );
-
-            ui.add_space(6.0);
-            if ui.button("Open full settings…").clicked() {
-                action = Some(RunMachineAction::OpenSettings);
-            }
         }
 
         // Tab 1 — Homing, Jog, Hold-to-Fire & Coordinate Systems
@@ -2892,39 +3497,50 @@ pub fn show_machine_workspace_full(
 
         // Tab 2 — Guided Setup & Edge Seek
         2 => {
-            ui.heading("Guided Setup & Edge Seek");
-            ui.horizontal_wrapped(|ui| {
-                for kind in WizardKind::ALL {
-                    if ui
-                        .add(egui::Button::new(kind.title()).min_size(vec2(175.0, 44.0)))
-                        .clicked()
-                    {
-                        action = Some(RunMachineAction::OpenWizard(kind));
+            egui::ScrollArea::vertical()
+                .id_salt("machine_tab2_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.heading("Guided Setup & Edge Seek");
+                    ui.add_space(6.0);
+                    let avail_w = ui.available_width();
+                    let cols = if avail_w >= 640.0 { 3 } else { 2 };
+                    let gap = 10.0_f32;
+                    let card_w = ((avail_w - (cols - 1) as f32 * gap) / cols as f32)
+                        .floor()
+                        .max(150.0);
+                    for row in WizardKind::ALL.chunks(cols) {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            for &kind in row {
+                                if ui
+                                    .add(
+                                        egui::Button::new(RichText::new(kind.title()).strong())
+                                            .min_size(vec2(card_w, 56.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    action = Some(RunMachineAction::OpenWizard(kind));
+                                }
+                            }
+                        });
+                        ui.add_space(8.0);
                     }
-                }
-            });
-            ui.separator();
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("Import Machine Settings (CypCut XML)").clicked() {
-                    action = Some(RunMachineAction::OpenSettingsImport);
-                }
-                if ui.button("Safety & Interlocks I/O").clicked() {
-                    action = Some(RunMachineAction::OpenSafetyIo);
-                }
-            });
-            ui.separator();
-            ui.strong("Capacitive Edge-Seek Modes");
-            ui.horizontal_wrapped(|ui| {
-                for (idx, &(_, label)) in EDGE_SEEK_MODES.iter().enumerate() {
-                    if ui
-                        .selectable_label(tabs_state.edge_seek_mode == idx, label)
-                        .clicked()
-                    {
-                        tabs_state.edge_seek_mode = idx;
-                        action = Some(RunMachineAction::OpenWizard(WizardKind::EdgeSeek));
-                    }
-                }
-            });
+                    ui.separator();
+                    ui.strong("Capacitive Edge-Seek Modes");
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for (idx, &(_, label)) in EDGE_SEEK_MODES.iter().enumerate() {
+                            if ui
+                                .selectable_label(tabs_state.edge_seek_mode == idx, label)
+                                .clicked()
+                            {
+                                tabs_state.edge_seek_mode = idx;
+                                action = Some(RunMachineAction::OpenWizard(WizardKind::EdgeSeek));
+                            }
+                        }
+                    });
+                });
         }
 
         // Tab 3 — Live Hardware Monitors (Controller / ZF / AF / EC / Safety I/O)
@@ -2944,9 +3560,6 @@ pub fn show_machine_workspace_full(
                     {
                         tabs_state.monitor_tab = tab;
                     }
-                }
-                if ui.button("Open Safety I/O Dialog…").clicked() {
-                    action = Some(RunMachineAction::OpenSafetyIo);
                 }
             });
             ui.separator();
@@ -2975,279 +3588,280 @@ pub fn show_machine_workspace_full(
             let fault_col = tokens.danger;
             let ok_col = tokens.success;
 
-            match tabs_state.monitor_tab {
-                MonitorTab::Controller => {
+            egui::ScrollArea::vertical()
+                .id_salt("machine_tab3_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    // Single clean banner when controller is offline (zero repeated cell spam!)
                     if !connected {
-                        ui.label(
-                            RichText::new("OFFLINE — no telemetry")
-                                .strong()
-                                .color(offline_col),
-                        );
+                        egui::Frame::group(ui.style())
+                            .fill(tokens.warning_fill)
+                            .stroke(Stroke::new(1.0, offline_col))
+                            .show(ui, |ui| {
+                                ui.set_min_width((ui.available_width() - 4.0).max(200.0));
+                                ui.label(
+                                    RichText::new(
+                                        "Controller offline — live telemetry unavailable",
+                                    )
+                                    .strong()
+                                    .color(tokens.on_warning),
+                                );
+                            });
+                        ui.add_space(6.0);
                     } else if is_faulted {
                         ui.label(RichText::new("FAULT / TRIPPED").strong().color(fault_col));
+                        ui.add_space(4.0);
                     }
-                    egui::ScrollArea::vertical()
-                        .id_salt("monitor_ctrl_scroll")
-                        .show(ui, |ui| {
-                            egui::Grid::new("monitor_axes_grid")
-                                .num_columns(4)
-                                .striped(true)
+
+                    match tabs_state.monitor_tab {
+                        MonitorTab::Controller => {
+                            egui::ScrollArea::horizontal()
+                                .id_salt("monitor_axes_hscroll")
                                 .show(ui, |ui| {
-                                    ui.strong("Axis");
-                                    ui.strong("Position (mm)");
-                                    ui.strong("Velocity");
-                                    ui.strong("Servo");
-                                    ui.end_row();
-                                    for (idx, &ax) in AXIS_NAMES.iter().enumerate() {
-                                        let pos = match idx {
-                                            0 => head_xyz[0],
-                                            1 | 2 => head_xyz[1],
-                                            4 => head_xyz[2],
-                                            _ => 0.0,
-                                        };
-                                        ui.label(ax);
-                                        if connected {
-                                            ui.label(
-                                                RichText::new(format!("{pos:.3}")).monospace(),
-                                            );
-                                            let v = if idx <= 2 {
-                                                tabs_state.live_speed_mm_s * spd_mul
-                                            } else {
-                                                0.0
-                                            };
-                                            ui.label(
-                                                RichText::new(format!("{v:.1} {spd_unit}"))
+                                    egui::Grid::new("monitor_axes_grid")
+                                        .num_columns(4)
+                                        .striped(true)
+                                        .spacing(vec2(16.0, 4.0))
+                                        .show(ui, |ui| {
+                                            ui.strong("Axis");
+                                            ui.strong("Position (mm)");
+                                            ui.strong("Velocity");
+                                            ui.strong("Servo");
+                                            ui.end_row();
+                                            for (idx, &ax) in AXIS_NAMES.iter().enumerate() {
+                                                let pos = match idx {
+                                                    0 => head_xyz[0],
+                                                    1 | 2 => head_xyz[1],
+                                                    4 => head_xyz[2],
+                                                    _ => 0.0,
+                                                };
+                                                ui.label(ax);
+                                                if connected {
+                                                    ui.label(
+                                                        RichText::new(format!("{pos:.3}"))
+                                                            .monospace(),
+                                                    );
+                                                    let v = if idx <= 2 {
+                                                        tabs_state.live_speed_mm_s * spd_mul
+                                                    } else {
+                                                        0.0
+                                                    };
+                                                    ui.label(
+                                                        RichText::new(format!("{v:.1} {spd_unit}"))
+                                                            .monospace(),
+                                                    );
+                                                    ui.label(if is_faulted {
+                                                        RichText::new("FAULT").color(fault_col)
+                                                    } else if homed {
+                                                        RichText::new("OP / Homed").color(ok_col)
+                                                    } else {
+                                                        RichText::new("Idle (not homed)")
+                                                            .color(offline_col)
+                                                    });
+                                                } else {
+                                                    ui.label(RichText::new("—").monospace().weak());
+                                                    ui.label(RichText::new("—").monospace().weak());
+                                                    ui.label(RichText::new("—").weak());
+                                                }
+                                                ui.end_row();
+                                            }
+                                        });
+                                });
+                            ui.add_space(8.0);
+                            egui::ScrollArea::horizontal()
+                                .id_salt("monitor_ro_regs_hscroll")
+                                .show(ui, |ui| {
+                                    egui::Grid::new("monitor_ro_regs_grid")
+                                        .num_columns(3)
+                                        .striped(true)
+                                        .spacing(vec2(16.0, 4.0))
+                                        .show(ui, |ui| {
+                                            ui.strong("Register");
+                                            ui.strong("Label");
+                                            ui.strong("Value");
+                                            ui.end_row();
+                                            for i in 0..8.min(RO_KEYS.len()) {
+                                                ui.label(
+                                                    RichText::new(RO_KEYS[i]).monospace().small(),
+                                                );
+                                                ui.label(RO_EN[i]);
+                                                ui.label(
+                                                    RichText::new(if connected {
+                                                        "0"
+                                                    } else {
+                                                        "—"
+                                                    })
                                                     .monospace(),
-                                            );
-                                            ui.label(if is_faulted {
-                                                RichText::new("FAULT").color(fault_col)
-                                            } else if homed {
-                                                RichText::new("OP / Homed").color(ok_col)
-                                            } else {
-                                                RichText::new("Idle (not homed)").color(offline_col)
-                                            });
-                                        } else {
-                                            ui.label(RichText::new("—").monospace().weak());
-                                            ui.label(RichText::new("—").monospace().weak());
-                                            ui.label(RichText::new("OFFLINE").color(offline_col));
-                                        }
-                                        ui.end_row();
-                                    }
+                                                );
+                                                ui.end_row();
+                                            }
+                                        });
                                 });
-                            ui.add_space(6.0);
-                            egui::Grid::new("monitor_ro_regs_grid")
-                                .num_columns(3)
-                                .striped(true)
-                                .show(ui, |ui| {
-                                    ui.strong("Register");
-                                    ui.strong("Label");
-                                    ui.strong("Value");
-                                    ui.end_row();
-                                    for i in 0..8.min(RO_KEYS.len()) {
-                                        ui.label(RichText::new(RO_KEYS[i]).monospace().small());
-                                        ui.label(RO_EN[i]);
-                                        ui.label(
-                                            RichText::new(if connected { "0" } else { "—" })
-                                                .monospace(),
-                                        );
-                                        ui.end_row();
-                                    }
-                                });
-                        });
-                }
-                MonitorTab::ZfFollower => {
-                    if !conn.supports_height_follower {
-                        ui.label(
-                            RichText::new(
-                                "Capacitive height follower not supported by active driver.",
-                            )
-                            .weak(),
-                        );
-                    }
-                    if !connected {
-                        ui.label(
-                            RichText::new("OFFLINE — no telemetry")
-                                .strong()
-                                .color(offline_col),
-                        );
-                    } else if is_faulted {
-                        ui.label(
-                            RichText::new("FAULT / TRIPPED — follower inhibited")
-                                .strong()
-                                .color(fault_col),
-                        );
-                    }
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new(if connected {
-                                "Capacitance: — (no sample)"
-                            } else {
-                                "Capacitance: OFFLINE"
-                            })
-                            .monospace(),
-                        );
-                        ui.label(
-                            RichText::new(if connected {
-                                format!("Z height: {:.3} mm", head_xyz[2])
-                            } else {
-                                "Z height: —".to_string()
-                            })
-                            .monospace(),
-                        );
-                        ui.label(
-                            RichText::new(if connected {
-                                "Follow error: —"
-                            } else {
-                                "Follow error: OFFLINE"
-                            })
-                            .monospace(),
-                        );
-                    });
-                    curve_plot.show(ui);
-                }
-                MonitorTab::AfAutofocus => {
-                    if !conn.supports_autofocus {
-                        ui.label(
-                            RichText::new("Autofocus head not supported by active driver.").weak(),
-                        );
-                    }
-                    if !connected {
-                        ui.label(
-                            RichText::new("OFFLINE — no telemetry")
-                                .strong()
-                                .color(offline_col),
-                        );
-                    }
-                    egui::Grid::new("af_monitor_grid")
-                        .num_columns(2)
-                        .striped(true)
-                        .show(ui, |ui| {
-                            ui.strong("Focal position");
-                            ui.label(RichText::new("—").monospace());
-                            ui.end_row();
-                            ui.strong("Collimating lens temp");
-                            ui.label(RichText::new("—").monospace());
-                            ui.end_row();
-                            ui.strong("Focusing lens temp");
-                            ui.label(RichText::new("—").monospace());
-                            ui.end_row();
-                            ui.strong("Status");
-                            ui.label(if !connected {
-                                RichText::new("OFFLINE — no telemetry").color(offline_col)
-                            } else if is_faulted {
-                                RichText::new("FAULT / TRIPPED").color(fault_col)
-                            } else {
-                                RichText::new("Connected (unpolled)").color(offline_col)
-                            });
-                            ui.end_row();
-                        });
-                }
-                MonitorTab::EcEthercat => {
-                    egui::Grid::new("ec_monitor_grid")
-                        .num_columns(2)
-                        .striped(true)
-                        .show(ui, |ui| {
-                            ui.strong("EtherCAT bus state");
-                            ui.label(if !connected {
-                                RichText::new("OFFLINE — no telemetry").color(offline_col)
-                            } else if is_faulted {
-                                RichText::new("FAULT / TRIPPED").color(fault_col)
-                            } else {
-                                RichText::new("Connected (no live EtherCAT telemetry)")
-                                    .color(offline_col)
-                            });
-                            ui.end_row();
-                            ui.strong("Laser actual power");
-                            ui.label(
-                                RichText::new(if !connected {
-                                    "—"
-                                } else if tabs_state.live_laser_firing {
-                                    "EMITTING"
-                                } else {
-                                    "0 W"
-                                })
-                                .monospace(),
-                            );
-                            ui.end_row();
-                            ui.strong("Water chiller temp");
-                            ui.label(RichText::new("—").monospace());
-                            ui.end_row();
-                            ui.strong("Shutter / Emission");
-                            ui.label(if !connected {
-                                RichText::new("OFFLINE — no telemetry").color(offline_col)
-                            } else if is_faulted {
-                                RichText::new("Inhibited (fault)").color(fault_col)
-                            } else if tabs_state.live_laser_firing {
-                                RichText::new("EMITTING (active)").color(fault_col)
-                            } else if is_armed {
-                                RichText::new("Armed (beam off)").color(offline_col)
-                            } else {
-                                RichText::new("Closed / Locked safe").color(ok_col)
-                            });
-                            ui.end_row();
-                        });
-                }
-                MonitorTab::SafetyIo => {
-                    if !connected {
-                        ui.label(
-                            RichText::new("OFFLINE — no telemetry")
-                                .strong()
-                                .color(offline_col),
-                        );
-                    } else if is_faulted {
-                        ui.label(RichText::new("FAULT / TRIPPED").strong().color(fault_col));
-                    }
-                    egui::Grid::new("safety_io_monitor_grid")
-                        .num_columns(2)
-                        .striped(true)
-                        .show(ui, |ui| {
-                            let rows: [(&str, &str, Color32); 5] = if !connected {
-                                [
-                                    ("E-Stop loop", "OFFLINE — no telemetry", offline_col),
-                                    ("Door Interlock", "OFFLINE — no telemetry", offline_col),
-                                    ("Chiller OK", "OFFLINE — no telemetry", offline_col),
-                                    ("Gas Pressure OK", "OFFLINE — no telemetry", offline_col),
-                                    ("Laser Ready", "OFFLINE — no telemetry", offline_col),
-                                ]
-                            } else if is_faulted {
-                                [
-                                    ("E-Stop loop", "FAULT / TRIPPED", fault_col),
-                                    ("Door Interlock", "FAULT / TRIPPED", fault_col),
-                                    ("Chiller OK", "Check interlock", fault_col),
-                                    ("Gas Pressure OK", "Check supply", fault_col),
-                                    ("Laser Ready", "Inhibited (fault)", fault_col),
-                                ]
-                            } else {
-                                let ready_txt = if tabs_state.live_laser_firing {
-                                    "EMITTING"
-                                } else if is_armed {
-                                    "Armed (beam off)"
-                                } else {
-                                    "Ready (disarmed)"
-                                };
-                                let ready_col = if tabs_state.live_laser_firing {
-                                    fault_col
-                                } else if is_armed {
-                                    offline_col
-                                } else {
-                                    ok_col
-                                };
-                                [
-                                    ("E-Stop loop", "OK (closed)", ok_col),
-                                    ("Door Interlock", "OK (closed)", ok_col),
-                                    ("Chiller OK", "Nominal", ok_col),
-                                    ("Gas Pressure OK", "Nominal", ok_col),
-                                    ("Laser Ready", ready_txt, ready_col),
-                                ]
-                            };
-                            for (name, status, col) in rows {
-                                ui.strong(name);
-                                ui.label(RichText::new(status).color(col));
-                                ui.end_row();
+                        }
+                        MonitorTab::ZfFollower => {
+                            if !conn.supports_height_follower {
+                                ui.label(
+                                    RichText::new(
+                                        "Capacitive height follower not supported by active driver.",
+                                    )
+                                    .weak(),
+                                );
                             }
-                        });
-                }
-            }
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(if connected {
+                                        "Capacitance: — (no sample)"
+                                    } else {
+                                        "Capacitance: —"
+                                    })
+                                    .monospace(),
+                                );
+                                ui.label(
+                                    RichText::new(if connected {
+                                        format!("Z height: {:.3} mm", head_xyz[2])
+                                    } else {
+                                        "Z height: —".to_string()
+                                    })
+                                    .monospace(),
+                                );
+                                ui.label(RichText::new("Follow error: —").monospace());
+                            });
+                            curve_plot.show(ui);
+                        }
+                        MonitorTab::AfAutofocus => {
+                            if !conn.supports_autofocus {
+                                ui.label(
+                                    RichText::new(
+                                        "Autofocus head not supported by active driver.",
+                                    )
+                                    .weak(),
+                                );
+                            }
+                            egui::Grid::new("af_monitor_grid")
+                                .num_columns(2)
+                                .striped(true)
+                                .spacing(vec2(18.0, 4.0))
+                                .show(ui, |ui| {
+                                    ui.strong("Focal position");
+                                    ui.label(RichText::new("—").monospace());
+                                    ui.end_row();
+                                    ui.strong("Collimating lens temp");
+                                    ui.label(RichText::new("—").monospace());
+                                    ui.end_row();
+                                    ui.strong("Focusing lens temp");
+                                    ui.label(RichText::new("—").monospace());
+                                    ui.end_row();
+                                    ui.strong("Status");
+                                    ui.label(if !connected {
+                                        RichText::new("—").weak()
+                                    } else if is_faulted {
+                                        RichText::new("FAULT / TRIPPED").color(fault_col)
+                                    } else {
+                                        RichText::new("Connected (unpolled)").color(offline_col)
+                                    });
+                                    ui.end_row();
+                                });
+                        }
+                        MonitorTab::EcEthercat => {
+                            egui::Grid::new("ec_monitor_grid")
+                                .num_columns(2)
+                                .striped(true)
+                                .spacing(vec2(18.0, 4.0))
+                                .show(ui, |ui| {
+                                    ui.strong("EtherCAT bus state");
+                                    ui.label(if !connected {
+                                        RichText::new("—").weak()
+                                    } else if is_faulted {
+                                        RichText::new("FAULT / TRIPPED").color(fault_col)
+                                    } else {
+                                        RichText::new("Connected (no live EtherCAT telemetry)")
+                                            .color(offline_col)
+                                    });
+                                    ui.end_row();
+                                    ui.strong("Laser actual power");
+                                    ui.label(
+                                        RichText::new(if !connected {
+                                            "—"
+                                        } else if tabs_state.live_laser_firing {
+                                            "EMITTING"
+                                        } else {
+                                            "0 W"
+                                        })
+                                        .monospace(),
+                                    );
+                                    ui.end_row();
+                                    ui.strong("Water chiller temp");
+                                    ui.label(RichText::new("—").monospace());
+                                    ui.end_row();
+                                    ui.strong("Shutter / Emission");
+                                    ui.label(if !connected {
+                                        RichText::new("—").weak()
+                                    } else if is_faulted {
+                                        RichText::new("Inhibited (fault)").color(fault_col)
+                                    } else if tabs_state.live_laser_firing {
+                                        RichText::new("EMITTING (active)").color(fault_col)
+                                    } else if is_armed {
+                                        RichText::new("Armed (beam off)").color(offline_col)
+                                    } else {
+                                        RichText::new("Closed / Locked safe").color(ok_col)
+                                    });
+                                    ui.end_row();
+                                });
+                        }
+                        MonitorTab::SafetyIo => {
+                            egui::Grid::new("safety_io_monitor_grid")
+                                .num_columns(2)
+                                .striped(true)
+                                .spacing(vec2(18.0, 4.0))
+                                .show(ui, |ui| {
+                                    let rows: [(&str, &str, Color32); 5] = if !connected {
+                                        [
+                                            ("E-Stop loop", "—", tokens.muted),
+                                            ("Door Interlock", "—", tokens.muted),
+                                            ("Chiller OK", "—", tokens.muted),
+                                            ("Gas Pressure OK", "—", tokens.muted),
+                                            ("Laser Ready", "—", tokens.muted),
+                                        ]
+                                    } else if is_faulted {
+                                        [
+                                            ("E-Stop loop", "FAULT / TRIPPED", fault_col),
+                                            ("Door Interlock", "FAULT / TRIPPED", fault_col),
+                                            ("Chiller OK", "Check interlock", fault_col),
+                                            ("Gas Pressure OK", "Check supply", fault_col),
+                                            ("Laser Ready", "Inhibited (fault)", fault_col),
+                                        ]
+                                    } else {
+                                        let ready_txt = if tabs_state.live_laser_firing {
+                                            "EMITTING"
+                                        } else if is_armed {
+                                            "Armed (beam off)"
+                                        } else {
+                                            "Ready (disarmed)"
+                                        };
+                                        let ready_col = if tabs_state.live_laser_firing {
+                                            fault_col
+                                        } else if is_armed {
+                                            offline_col
+                                        } else {
+                                            ok_col
+                                        };
+                                        [
+                                            ("E-Stop loop", "OK (closed)", ok_col),
+                                            ("Door Interlock", "OK (closed)", ok_col),
+                                            ("Chiller OK", "Nominal", ok_col),
+                                            ("Gas Pressure OK", "Nominal", ok_col),
+                                            ("Laser Ready", ready_txt, ready_col),
+                                        ]
+                                    };
+                                    for (name, status, col) in rows {
+                                        ui.strong(name);
+                                        ui.label(RichText::new(status).color(col));
+                                        ui.end_row();
+                                    }
+                                });
+                        }
+                    }
+                });
         }
 
         // Tab 4 — Full 1,129-Parameter Editor
@@ -3293,11 +3907,21 @@ pub fn show_machine_workspace_full(
                     }
 
                     if rows.is_empty() {
-                        ui.label("No active or historical controller alarms.");
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                            ui.set_min_width((ui.available_width() - 4.0).max(200.0));
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(10.0);
+                                ui.label(
+                                    RichText::new("No active or historical controller alarms.")
+                                        .weak()
+                                        .italics(),
+                                );
+                                ui.add_space(10.0);
+                            });
+                        });
                     } else {
-                        egui::ScrollArea::vertical()
-                            .id_salt("alarm_history_scroll")
-                            .max_height(260.0)
+                        egui::ScrollArea::horizontal()
+                            .id_salt("alarm_history_hscroll")
                             .show(ui, |ui| {
                                 egui::Grid::new("alarm_history_grid")
                                     .num_columns(5)

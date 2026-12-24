@@ -634,6 +634,16 @@ impl LeadDiagram {
                     "{:.1} mm · {:.0}° · r {:.1}",
                     self.length_mm, self.angle_deg, self.radius_mm
                 )
+            } else if self.kind == 2 {
+                let eff_r = if self.angle_deg > 0.1 {
+                    (self.length_mm / (self.angle_deg.to_radians() * 0.5).tan()).max(0.05)
+                } else {
+                    self.radius_mm
+                };
+                format!(
+                    "{:.1} mm · {:.0}° · r {:.1}",
+                    self.length_mm, self.angle_deg, eff_r
+                )
             } else {
                 format!("{:.1} mm @ {:.0}°", self.length_mm, self.angle_deg)
             }
@@ -754,6 +764,17 @@ impl DayChart {
             ui.label(RichText::new("No production records yet.").weak());
             return;
         }
+        let labels: Vec<String> = self
+            .bars
+            .iter()
+            .map(|b| {
+                if b.day.len() >= 10 && b.day.as_bytes().get(4) == Some(&b'-') {
+                    b.day[5..10].to_string()
+                } else {
+                    b.day.clone()
+                }
+            })
+            .collect();
         let bars: Vec<Bar> = self
             .bars
             .iter()
@@ -761,6 +782,7 @@ impl DayChart {
             .map(|(idx, b)| {
                 Bar::new(idx as f64, b.cut_m)
                     .width(0.72)
+                    .name(&b.day)
                     .fill(Color32::from_rgb(0x4D, 0x8F, 0xF0))
             })
             .collect();
@@ -768,6 +790,18 @@ impl DayChart {
             .height(200.0)
             .show_axes([true, true])
             .show_grid([false, true])
+            .x_axis_formatter(move |mark, _range| {
+                let rounded = mark.value.round();
+                if (mark.value - rounded).abs() > 1e-4 {
+                    return String::new();
+                }
+                let idx = rounded as isize;
+                if idx >= 0 && (idx as usize) < labels.len() {
+                    labels[idx as usize].clone()
+                } else {
+                    String::new()
+                }
+            })
             .show(ui, |plot_ui| {
                 plot_ui.bar_chart(BarChart::new("Cut meters", bars));
             });
@@ -1913,15 +1947,22 @@ impl PartList {
     ) -> Option<PartListAction> {
         let mut action = None;
 
+        let vis = self.filtered_indices_with(extras).len();
+        let avail_filter_w = ui.available_width();
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let count_txt = format!("{vis}");
+            let badge_reserve = (count_txt.len() as f32 * 8.0 + 18.0).max(32.0);
             let filter_resp = ui.add(
                 egui::TextEdit::singleline(&mut self.filter)
                     .hint_text("Filter (#2, >150, <150, name)…")
-                    .desired_width((ui.available_width() - 56.0).max(72.0)),
+                    .desired_width((avail_filter_w - badge_reserve).max(72.0)),
             );
             filter_resp.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Filter parts"));
-            let vis = self.filtered_indices_with(extras).len();
-            ui.label(RichText::new(format!("{vis}")).monospace().small());
+            ui.add(
+                egui::Label::new(RichText::new(count_txt).monospace().small())
+                    .wrap_mode(egui::TextWrapMode::Extend),
+            );
         });
 
         ui.horizontal_wrapped(|ui| {
@@ -1957,12 +1998,12 @@ impl PartList {
         let mods = ui.input(|i| i.modifiers);
 
         let headers = [
-            (PartSortColumn::Num, "#", 28.0_f32),
-            (PartSortColumn::Name, "Name", 92.0),
+            (PartSortColumn::Num, "#", 26.0_f32),
+            (PartSortColumn::Name, "Name", 104.0),
             (PartSortColumn::Layer, "Layer", 46.0),
-            (PartSortColumn::Tech, "Tech", 58.0),
-            (PartSortColumn::State, "State", 44.0),
-            (PartSortColumn::Size, "Size", 68.0),
+            (PartSortColumn::Tech, "Tech", 62.0),
+            (PartSortColumn::State, "State", 46.0),
+            (PartSortColumn::Size, "Size", 70.0),
             (PartSortColumn::Order, "Order", 42.0),
             (PartSortColumn::Contours, "Contours", 58.0),
         ];
@@ -1976,7 +2017,7 @@ impl PartList {
                     .resizable(false)
                     .cell_layout(egui::Layout::left_to_right(egui::Align::Center));
                 for &(_, _, w) in &headers {
-                    table = table.column(Column::exact(w));
+                    table = table.column(Column::exact(w).clip(true));
                 }
 
                 table
@@ -2019,7 +2060,10 @@ impl PartList {
                             });
                             // Name
                             row.col(|ui| {
-                                if ui.selectable_label(selected, &item.name).clicked() {
+                                let resp = ui
+                                    .add(egui::Button::selectable(selected, &item.name).truncate())
+                                    .on_hover_text(&item.name);
+                                if resp.clicked() {
                                     row_clicked = true;
                                 }
                             });
@@ -2040,7 +2084,9 @@ impl PartList {
                                     .map(|m| m.tech.as_str())
                                     .filter(|s| !s.is_empty())
                                     .unwrap_or("—");
-                                ui.label(RichText::new(tech_txt).small());
+                                ui.add(
+                                    egui::Label::new(RichText::new(tech_txt).small()).truncate(),
+                                );
                             });
                             // State
                             row.col(|ui| {
@@ -2055,7 +2101,10 @@ impl PartList {
                                     ),
                                     _ => ("OK", Color32::from_gray(170)),
                                 };
-                                ui.label(RichText::new(txt).small().color(col));
+                                ui.add(
+                                    egui::Label::new(RichText::new(txt).small().color(col))
+                                        .truncate(),
+                                );
                             });
                             // Size
                             row.col(|ui| {
@@ -2631,7 +2680,7 @@ fn render_speed_curve_editor(
                 nodes.pop();
                 changed = true;
             }
-            if !read_only && ui.small_button("Reset").clicked() {
+            if !read_only && ui.small_button("Reset curve").clicked() {
                 nodes = vec![[0.0, 20.0], [50.0, 60.0], [100.0, 100.0]];
                 changed = true;
             }
@@ -2794,10 +2843,27 @@ impl TechForm {
         let _ = self.show_interactive(ui, false);
     }
 
-    /// Render the grouped, searchable 164-parameter editor with real `ComboBox` enum dropdowns,
-    /// `CheckBox` booleans, numeric editors with range hints, `"Show all"` toggle, and 4-level
-    /// `ValueSourceTag` override chips with one-click `"Reset"`.
+    /// Render the grouped, searchable 164-parameter editor wrapped in a vertical `ScrollArea`.
     pub fn show_interactive(&mut self, ui: &mut egui::Ui, read_only: bool) -> Vec<TechFormEvent> {
+        self.show_interactive_impl(ui, read_only, true)
+    }
+
+    /// Render the grouped, searchable 164-parameter editor without adding an inner `ScrollArea`
+    /// (for callers that already wrap the panel inside their own vertical scroll container).
+    pub fn show_interactive_unscrolled(
+        &mut self,
+        ui: &mut egui::Ui,
+        read_only: bool,
+    ) -> Vec<TechFormEvent> {
+        self.show_interactive_impl(ui, read_only, false)
+    }
+
+    fn show_interactive_impl(
+        &mut self,
+        ui: &mut egui::Ui,
+        read_only: bool,
+        with_scroll: bool,
+    ) -> Vec<TechFormEvent> {
         let mut events = Vec::new();
         self.next_input_ids.clear();
         let override_count = self
@@ -2806,26 +2872,37 @@ impl TechForm {
             .filter(|p| p.origin != ValueSourceTag::Recipe || p.overridden_from.is_some())
             .count();
 
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
+            let search_w = (ui.available_width() - 96.0).max(120.0);
             let search = ui.add(
                 egui::TextEdit::singleline(&mut self.filter)
                     .hint_text("Search 164 GP.* parameters…")
-                    .desired_width((ui.available_width() - 180.0).max(100.0)),
+                    .desired_width(search_w),
             );
             self.next_input_ids.push(search.id);
             search.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Search parameters"));
             ui.checkbox(&mut self.show_all, "Show all");
-            ui.label(
-                RichText::new(format!("{} params", self.params.len()))
-                    .small()
-                    .weak(),
+        });
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("{} params", self.params.len()))
+                        .small()
+                        .weak(),
+                )
+                .wrap_mode(egui::TextWrapMode::Extend),
             );
             if override_count > 0 {
                 let tokens = ThemeTokens::for_theme(current_theme_from_ctx(ui.ctx()));
-                ui.label(
-                    RichText::new(format!("{override_count} overridden"))
-                        .small()
-                        .color(tokens.warning),
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("{override_count} overridden"))
+                            .small()
+                            .strong()
+                            .color(tokens.warning),
+                    )
+                    .wrap_mode(egui::TextWrapMode::Extend),
                 );
             }
         });
@@ -2875,163 +2952,225 @@ impl TechForm {
             "Advanced",
         ];
 
-        egui::ScrollArea::vertical()
-            .id_salt(("tech_form_scroll", ui.scope_id()))
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for group in all_groups {
-                    if !self.show_all && q.is_empty() && group == "Advanced" {
-                        continue;
-                    }
-                    let idxs: Vec<usize> = self
-                        .params
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, p)| {
-                            if p.group != group {
-                                return None;
-                            }
-                            if !q.is_empty() {
-                                let matches = p.label.to_ascii_lowercase().contains(&q)
-                                    || p.key.to_ascii_lowercase().contains(&q)
-                                    || p.group.to_ascii_lowercase().contains(&q);
-                                return matches.then_some(i);
-                            }
-                            if let Some(st) = p.stage
-                                && !self.show_all
-                                && st >= active_stages
-                            {
-                                return None;
-                            }
-                            if let Some(parent_key) = parent_switch_for(&p.key)
-                                && !self.show_all
-                                && !parent_states.get(parent_key).copied().unwrap_or(false)
-                            {
-                                return None;
-                            }
-                            let is_overridden =
-                                p.origin != ValueSourceTag::Recipe || p.overridden_from.is_some();
-                            if self.show_all || p.primary || is_overridden {
-                                Some(i)
-                            } else {
-                                None
-                            }
-                        })
-                        .collect();
-                    if idxs.is_empty() {
-                        continue;
-                    }
-                    let open = !q.is_empty()
-                        || matches!(
-                            group,
-                            "Cut"
-                                | "Pierce"
-                                | "Pierce Stage 1"
-                                | "Gas & Nozzle"
-                                | "Height Follower"
-                        )
-                        || (group == "Corner / Speed Curve" && (power_curve_on || freq_curve_on));
-                    egui::CollapsingHeader::new(format!("{group} ({})", idxs.len()))
-                        .id_salt(("tech_sec", group))
-                        .default_open(open)
-                        .show(ui, |ui| {
-                            egui::Grid::new(("tech_group_grid", group))
-                                .num_columns(4)
-                                .spacing(vec2(8.0, 4.0))
-                                .show(ui, |ui| {
-                                    for i in idxs {
-                                        let entry = &mut self.params[i];
-                                        let parent_req = parent_switch_for(&entry.key);
-                                        let dep_enabled = parent_req.is_none_or(|pk| {
-                                            parent_states.get(pk).copied().unwrap_or(false)
-                                        });
-                                        let row_editable = !read_only && dep_enabled;
-                                        let (unit_factor, display_unit) =
-                                            tech_unit_conversion(&entry.unit, &units_snapshot);
-                                        let scaled = (unit_factor - 1.0).abs() > 1e-9
-                                            && matches!(entry.type_name.as_str(), "double" | "int");
-                                        let hover_txt = match (entry.min, entry.max) {
-                                            (Some(lo), Some(hi)) if hi > lo => {
-                                                let base = format!(
-                                                    "{}\nRange: {} .. {} {}",
-                                                    entry.key,
-                                                    format_trimmed(lo * unit_factor, '.'),
-                                                    format_trimmed(hi * unit_factor, '.'),
-                                                    display_unit
-                                                );
-                                                if let Some(pk) =
-                                                    parent_req.filter(|_| !dep_enabled)
-                                                {
-                                                    format!("{base}\nRequires {pk}")
-                                                } else {
-                                                    base
-                                                }
-                                            }
-                                            _ => {
-                                                if let Some(pk) =
-                                                    parent_req.filter(|_| !dep_enabled)
-                                                {
-                                                    format!("{}\nRequires {pk}", entry.key)
-                                                } else {
-                                                    entry.key.clone()
-                                                }
-                                            }
-                                        };
-                                        ui.horizontal(|ui| {
-                                            let lbl_rt = if dep_enabled {
-                                                RichText::new(&entry.label)
+        let mut render_groups = |ui: &mut egui::Ui| {
+            for group in all_groups {
+                if !self.show_all && q.is_empty() && group == "Advanced" {
+                    continue;
+                }
+                let idxs: Vec<usize> = self
+                    .params
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, p)| {
+                        if p.group != group {
+                            return None;
+                        }
+                        if !q.is_empty() {
+                            let matches = p.label.to_ascii_lowercase().contains(&q)
+                                || p.key.to_ascii_lowercase().contains(&q)
+                                || p.group.to_ascii_lowercase().contains(&q);
+                            return matches.then_some(i);
+                        }
+                        if let Some(st) = p.stage
+                            && !self.show_all
+                            && st >= active_stages
+                        {
+                            return None;
+                        }
+                        if let Some(parent_key) = parent_switch_for(&p.key)
+                            && !self.show_all
+                            && !parent_states.get(parent_key).copied().unwrap_or(false)
+                        {
+                            return None;
+                        }
+                        let is_overridden =
+                            p.origin != ValueSourceTag::Recipe || p.overridden_from.is_some();
+                        if self.show_all || p.primary || is_overridden {
+                            Some(i)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                if idxs.is_empty() {
+                    continue;
+                }
+                let open = !q.is_empty()
+                    || matches!(
+                        group,
+                        "Cut" | "Pierce" | "Pierce Stage 1" | "Gas & Nozzle" | "Height Follower"
+                    )
+                    || (group == "Corner / Speed Curve" && (power_curve_on || freq_curve_on));
+                egui::CollapsingHeader::new(format!("{group} ({})", idxs.len()))
+                    .id_salt(("tech_sec", group))
+                    .default_open(open)
+                    .show(ui, |ui| {
+                        egui::Grid::new(("tech_group_grid", group))
+                            .num_columns(4)
+                            .spacing(vec2(8.0, 4.0))
+                            .show(ui, |ui| {
+                                for i in idxs {
+                                    let entry = &mut self.params[i];
+                                    let parent_req = parent_switch_for(&entry.key);
+                                    let dep_enabled = parent_req.is_none_or(|pk| {
+                                        parent_states.get(pk).copied().unwrap_or(false)
+                                    });
+                                    let row_editable = !read_only && dep_enabled;
+                                    let (unit_factor, display_unit) =
+                                        tech_unit_conversion(&entry.unit, &units_snapshot);
+                                    let scaled = (unit_factor - 1.0).abs() > 1e-9
+                                        && matches!(entry.type_name.as_str(), "double" | "int");
+                                    let hover_txt = match (entry.min, entry.max) {
+                                        (Some(lo), Some(hi)) if hi > lo => {
+                                            let base = format!(
+                                                "{}\nRange: {} .. {} {}",
+                                                entry.key,
+                                                format_trimmed(lo * unit_factor, '.'),
+                                                format_trimmed(hi * unit_factor, '.'),
+                                                display_unit
+                                            );
+                                            if let Some(pk) = parent_req.filter(|_| !dep_enabled) {
+                                                format!("{base}\nRequires {pk}")
                                             } else {
-                                                RichText::new(&entry.label).weak()
-                                            };
-                                            ui.label(lbl_rt).on_hover_text(&hover_txt);
-                                            if entry.origin != ValueSourceTag::Recipe
-                                                || entry.overridden_from.is_some()
-                                            {
-                                                show_source_tag_badge(ui, entry.origin);
+                                                base
                                             }
-                                        });
+                                        }
+                                        _ => {
+                                            if let Some(pk) = parent_req.filter(|_| !dep_enabled) {
+                                                format!("{}\nRequires {pk}", entry.key)
+                                            } else {
+                                                entry.key.clone()
+                                            }
+                                        }
+                                    };
+                                    ui.horizontal(|ui| {
+                                        let lbl_rt = if dep_enabled {
+                                            RichText::new(&entry.label)
+                                        } else {
+                                            RichText::new(&entry.label).weak()
+                                        };
+                                        ui.label(lbl_rt).on_hover_text(&hover_txt);
+                                        if entry.origin != ValueSourceTag::Recipe
+                                            || entry.overridden_from.is_some()
+                                        {
+                                            show_source_tag_badge(ui, entry.origin);
+                                        }
+                                    });
 
-                                        if !entry.options.is_empty() {
-                                            let cur_key = entry.value.trim().to_string();
-                                            let cur_label = entry
-                                                .options
-                                                .get(&cur_key)
-                                                .cloned()
-                                                .unwrap_or_else(|| cur_key.clone());
-                                            let combo_id =
-                                                egui::Id::unique(("tech_cb", &entry.key));
-                                            let selected_disp = cur_label.to_string();
-                                            let combo = egui::ComboBox::from_id_salt(combo_id)
-                                                .selected_text(&selected_disp)
-                                                .width(136.0);
-                                            let inner = ui.add_enabled_ui(row_editable, |ui| {
-                                                combo.show_ui(ui, |ui| {
-                                                    let mut chosen = None;
-                                                    for (opt_k, opt_v) in &entry.options {
-                                                        let sel = *opt_k == cur_key;
-                                                        if ui.selectable_label(sel, opt_v).clicked()
-                                                        {
-                                                            chosen = Some(opt_k.clone());
-                                                        }
+                                    if !entry.options.is_empty() {
+                                        let cur_key = entry.value.trim().to_string();
+                                        let cur_label = entry
+                                            .options
+                                            .get(&cur_key)
+                                            .cloned()
+                                            .unwrap_or_else(|| cur_key.clone());
+                                        let combo_id = egui::Id::unique(("tech_cb", &entry.key));
+                                        let selected_disp = cur_label.to_string();
+                                        let combo = egui::ComboBox::from_id_salt(combo_id)
+                                            .selected_text(&selected_disp)
+                                            .width(136.0);
+                                        let inner = ui.add_enabled_ui(row_editable, |ui| {
+                                            combo.show_ui(ui, |ui| {
+                                                let mut chosen = None;
+                                                for (opt_k, opt_v) in &entry.options {
+                                                    let sel = *opt_k == cur_key;
+                                                    if ui.selectable_label(sel, opt_v).clicked() {
+                                                        chosen = Some(opt_k.clone());
                                                     }
-                                                    chosen
-                                                })
+                                                }
+                                                chosen
+                                            })
+                                        });
+                                        let a11y_label = format!("{} ({})", entry.label, cur_label);
+                                        inner.inner.response.widget_info(move || {
+                                            WidgetInfo::labeled(
+                                                Role::ComboBox,
+                                                row_editable,
+                                                a11y_label.clone(),
+                                            )
+                                        });
+                                        if let Some(Some(new_k)) = inner.inner.inner
+                                            && new_k != entry.value
+                                        {
+                                            entry.value = new_k.clone();
+                                            if let Ok(jv) = parse_param_str_to_json(entry, &new_k) {
+                                                events.push(TechFormEvent::ValueChanged {
+                                                    key: entry.key.clone(),
+                                                    value: jv,
+                                                });
+                                            }
+                                        }
+                                    } else if entry.type_name == "bool" {
+                                        let mut flag = matches!(
+                                            entry.value.trim().to_ascii_lowercase().as_str(),
+                                            "1" | "true" | "yes" | "on"
+                                        );
+                                        let cb = ui.add_enabled(
+                                            row_editable,
+                                            egui::Checkbox::without_text(&mut flag),
+                                        );
+                                        let lbl = entry.label.clone();
+                                        cb.widget_info(move || {
+                                            WidgetInfo::labeled(
+                                                Role::CheckBox,
+                                                row_editable,
+                                                lbl.clone(),
+                                            )
+                                        });
+                                        if cb.changed() {
+                                            entry.value = if flag { "1" } else { "0" }.to_string();
+                                            events.push(TechFormEvent::ValueChanged {
+                                                key: entry.key.clone(),
+                                                value: Value::Bool(flag),
                                             });
-                                            let a11y_label =
-                                                format!("{} ({})", entry.label, cur_label);
-                                            inner.inner.response.widget_info(move || {
-                                                WidgetInfo::labeled(
-                                                    Role::ComboBox,
-                                                    row_editable,
-                                                    a11y_label.clone(),
-                                                )
+                                        }
+                                    } else if scaled {
+                                        let canonical_val = entry
+                                            .value
+                                            .trim()
+                                            .replace(',', ".")
+                                            .parse::<f64>()
+                                            .unwrap_or(0.0);
+                                        let disp_buf = self
+                                            .display_drafts
+                                            .entry(entry.key.clone())
+                                            .or_insert_with(|| {
+                                                format_trimmed(canonical_val * unit_factor, '.')
                                             });
-                                            if let Some(Some(new_k)) = inner.inner.inner
-                                                && new_k != entry.value
+                                        let edit = ui.add_enabled(
+                                            row_editable,
+                                            egui::TextEdit::singleline(disp_buf)
+                                                .desired_width(96.0)
+                                                .min_size(vec2(78.0, 20.0)),
+                                        );
+                                        self.next_input_ids.push(edit.id);
+                                        let param_label = entry.label.clone();
+                                        edit.widget_info(move || {
+                                            WidgetInfo::labeled(
+                                                Role::TextInput,
+                                                row_editable,
+                                                param_label.clone(),
+                                            )
+                                        });
+                                        let committed = edit.lost_focus()
+                                            || (edit.has_focus()
+                                                && ui.input(|inp| {
+                                                    inp.key_pressed(egui::Key::Enter)
+                                                }));
+                                        if committed {
+                                            if let Ok(dv) =
+                                                disp_buf.trim().replace(',', ".").parse::<f64>()
+                                                && dv.is_finite()
                                             {
-                                                entry.value = new_k.clone();
+                                                let canon = dv / unit_factor;
+                                                let canon_str = if entry.type_name == "int" {
+                                                    (canon.round_ties_even() as i64).to_string()
+                                                } else {
+                                                    format_trimmed(canon, '.')
+                                                };
+                                                entry.value = canon_str.clone();
                                                 if let Ok(jv) =
-                                                    parse_param_str_to_json(entry, &new_k)
+                                                    parse_param_str_to_json(entry, &canon_str)
                                                 {
                                                     events.push(TechFormEvent::ValueChanged {
                                                         key: entry.key.clone(),
@@ -3039,193 +3178,114 @@ impl TechForm {
                                                     });
                                                 }
                                             }
-                                        } else if entry.type_name == "bool" {
-                                            let mut flag = matches!(
-                                                entry.value.trim().to_ascii_lowercase().as_str(),
-                                                "1" | "true" | "yes" | "on"
-                                            );
-                                            let cb = ui.add_enabled(
-                                                row_editable,
-                                                egui::Checkbox::without_text(&mut flag),
-                                            );
-                                            let lbl = entry.label.clone();
-                                            cb.widget_info(move || {
-                                                WidgetInfo::labeled(
-                                                    Role::CheckBox,
-                                                    row_editable,
-                                                    lbl.clone(),
-                                                )
-                                            });
-                                            if cb.changed() {
-                                                entry.value =
-                                                    if flag { "1" } else { "0" }.to_string();
-                                                events.push(TechFormEvent::ValueChanged {
-                                                    key: entry.key.clone(),
-                                                    value: Value::Bool(flag),
-                                                });
-                                            }
-                                        } else if scaled {
-                                            let canonical_val = entry
-                                                .value
-                                                .trim()
-                                                .replace(',', ".")
-                                                .parse::<f64>()
-                                                .unwrap_or(0.0);
-                                            let disp_buf = self
-                                                .display_drafts
-                                                .entry(entry.key.clone())
-                                                .or_insert_with(|| {
-                                                    format_trimmed(canonical_val * unit_factor, '.')
-                                                });
-                                            let edit = ui.add_enabled(
-                                                row_editable,
-                                                egui::TextEdit::singleline(disp_buf)
-                                                    .desired_width(88.0),
-                                            );
-                                            self.next_input_ids.push(edit.id);
-                                            let param_label = entry.label.clone();
-                                            edit.widget_info(move || {
-                                                WidgetInfo::labeled(
-                                                    Role::TextInput,
-                                                    row_editable,
-                                                    param_label.clone(),
-                                                )
-                                            });
-                                            let committed = edit.lost_focus()
-                                                || (edit.has_focus()
-                                                    && ui.input(|inp| {
-                                                        inp.key_pressed(egui::Key::Enter)
-                                                    }));
-                                            if committed {
-                                                if let Ok(dv) =
-                                                    disp_buf.trim().replace(',', ".").parse::<f64>()
-                                                    && dv.is_finite()
-                                                {
-                                                    let canon = dv / unit_factor;
-                                                    let canon_str = if entry.type_name == "int" {
-                                                        (canon.round_ties_even() as i64).to_string()
-                                                    } else {
-                                                        format_trimmed(canon, '.')
-                                                    };
-                                                    entry.value = canon_str.clone();
-                                                    if let Ok(jv) =
-                                                        parse_param_str_to_json(entry, &canon_str)
-                                                    {
-                                                        events.push(TechFormEvent::ValueChanged {
-                                                            key: entry.key.clone(),
-                                                            value: jv,
-                                                        });
-                                                    }
-                                                }
-                                                self.display_drafts.shift_remove(&entry.key);
-                                            } else if !edit.has_focus() {
-                                                *disp_buf = format_trimmed(
-                                                    canonical_val * unit_factor,
-                                                    '.',
-                                                );
-                                            }
-                                        } else {
-                                            let edit = ui.add_enabled(
-                                                row_editable,
-                                                egui::TextEdit::singleline(&mut entry.value)
-                                                    .desired_width(88.0),
-                                            );
-                                            self.next_input_ids.push(edit.id);
-                                            let param_label = entry.label.clone();
-                                            edit.widget_info(move || {
-                                                WidgetInfo::labeled(
-                                                    Role::TextInput,
-                                                    row_editable,
-                                                    param_label.clone(),
-                                                )
-                                            });
-                                            if (edit.lost_focus()
-                                                || (edit.has_focus()
-                                                    && ui.input(|inp| {
-                                                        inp.key_pressed(egui::Key::Enter)
-                                                    })))
-                                                && let Ok(jv) =
-                                                    parse_param_str_to_json(entry, &entry.value)
-                                            {
-                                                events.push(TechFormEvent::ValueChanged {
-                                                    key: entry.key.clone(),
-                                                    value: jv,
-                                                });
-                                            }
+                                            self.display_drafts.shift_remove(&entry.key);
+                                        } else if !edit.has_focus() {
+                                            *disp_buf =
+                                                format_trimmed(canonical_val * unit_factor, '.');
                                         }
-
-                                        ui.label(RichText::new(display_unit).small().weak());
-
-                                        if !read_only
-                                            && (entry.origin != ValueSourceTag::Recipe
-                                                || entry.overridden_from.is_some())
+                                    } else {
+                                        let edit = ui.add_enabled(
+                                            row_editable,
+                                            egui::TextEdit::singleline(&mut entry.value)
+                                                .desired_width(96.0)
+                                                .min_size(vec2(78.0, 20.0)),
+                                        );
+                                        self.next_input_ids.push(edit.id);
+                                        let param_label = entry.label.clone();
+                                        edit.widget_info(move || {
+                                            WidgetInfo::labeled(
+                                                Role::TextInput,
+                                                row_editable,
+                                                param_label.clone(),
+                                            )
+                                        });
+                                        if (edit.lost_focus()
+                                            || (edit.has_focus()
+                                                && ui.input(|inp| {
+                                                    inp.key_pressed(egui::Key::Enter)
+                                                })))
+                                            && let Ok(jv) =
+                                                parse_param_str_to_json(entry, &entry.value)
                                         {
-                                            let btn_lbl = if matches!(
-                                                entry.origin,
-                                                ValueSourceTag::Part | ValueSourceTag::Contour
-                                            ) {
-                                                "Reset"
-                                            } else {
-                                                "Revert"
-                                            };
-                                            let rbtn = ui
-                                                .small_button(btn_lbl)
-                                                .on_hover_text(format!("Reset {}", entry.key));
-                                            if rbtn.clicked() {
-                                                events.push(TechFormEvent::ResetKey {
-                                                    key: entry.key.clone(),
-                                                });
-                                            }
-                                        } else {
-                                            ui.label("");
+                                            events.push(TechFormEvent::ValueChanged {
+                                                key: entry.key.clone(),
+                                                value: jv,
+                                            });
                                         }
-
-                                        ui.end_row();
                                     }
-                                });
 
-                            // Interactive Speed-vs-Power / Speed-vs-Frequency curve editors
-                            if group == "Corner / Speed Curve" {
-                                if power_curve_on
-                                    && let Some(entry) =
-                                        self.params.iter_mut().find(|p| p.key == "GP.PWMCurveNodes")
-                                    && let Some(serialized) = render_speed_curve_editor(
-                                        ui,
-                                        "pwm_speed_curve",
-                                        "PWM Power vs Speed Curve (%)",
-                                        "Power %",
-                                        &mut entry.value,
-                                        read_only,
-                                    )
-                                {
-                                    events.push(TechFormEvent::ValueChanged {
-                                        key: "GP.PWMCurveNodes".to_string(),
-                                        value: Value::String(serialized),
-                                    });
+                                    ui.label(RichText::new(display_unit).small().weak());
+
+                                    if !read_only
+                                        && (entry.origin != ValueSourceTag::Recipe
+                                            || entry.overridden_from.is_some())
+                                    {
+                                        let rbtn = ui
+                                            .small_button("Reset")
+                                            .on_hover_text(format!("Reset {}", entry.key));
+                                        if rbtn.clicked() {
+                                            events.push(TechFormEvent::ResetKey {
+                                                key: entry.key.clone(),
+                                            });
+                                        }
+                                    } else {
+                                        ui.label("");
+                                    }
+
+                                    ui.end_row();
                                 }
-                                if freq_curve_on
-                                    && let Some(entry) = self
-                                        .params
-                                        .iter_mut()
-                                        .find(|p| p.key == "GP.FreqCurveNodes")
-                                    && let Some(serialized) = render_speed_curve_editor(
-                                        ui,
-                                        "freq_speed_curve",
-                                        "PWM Frequency vs Speed Curve (%)",
-                                        "Frequency %",
-                                        &mut entry.value,
-                                        read_only,
-                                    )
-                                {
-                                    events.push(TechFormEvent::ValueChanged {
-                                        key: "GP.FreqCurveNodes".to_string(),
-                                        value: Value::String(serialized),
-                                    });
-                                }
+                            });
+
+                        // Interactive Speed-vs-Power / Speed-vs-Frequency curve editors
+                        if group == "Corner / Speed Curve" {
+                            if power_curve_on
+                                && let Some(entry) =
+                                    self.params.iter_mut().find(|p| p.key == "GP.PWMCurveNodes")
+                                && let Some(serialized) = render_speed_curve_editor(
+                                    ui,
+                                    "pwm_speed_curve",
+                                    "PWM Power vs Speed Curve (%)",
+                                    "Power %",
+                                    &mut entry.value,
+                                    read_only,
+                                )
+                            {
+                                events.push(TechFormEvent::ValueChanged {
+                                    key: "GP.PWMCurveNodes".to_string(),
+                                    value: Value::String(serialized),
+                                });
                             }
-                        });
-                }
-            });
+                            if freq_curve_on
+                                && let Some(entry) = self
+                                    .params
+                                    .iter_mut()
+                                    .find(|p| p.key == "GP.FreqCurveNodes")
+                                && let Some(serialized) = render_speed_curve_editor(
+                                    ui,
+                                    "freq_speed_curve",
+                                    "PWM Frequency vs Speed Curve (%)",
+                                    "Frequency %",
+                                    &mut entry.value,
+                                    read_only,
+                                )
+                            {
+                                events.push(TechFormEvent::ValueChanged {
+                                    key: "GP.FreqCurveNodes".to_string(),
+                                    value: Value::String(serialized),
+                                });
+                            }
+                        }
+                    });
+            }
+        };
+        if with_scroll {
+            egui::ScrollArea::vertical()
+                .id_salt(("tech_form_scroll", ui.scope_id()))
+                .auto_shrink([false, false])
+                .show(ui, |ui| render_groups(ui));
+        } else {
+            render_groups(ui);
+        }
 
         std::mem::swap(&mut self.input_ids, &mut self.next_input_ids);
         self.next_input_ids.clear();

@@ -7,7 +7,7 @@ use crate::design_ui::{
     show_empty_canvas_welcome_if_empty,
 };
 use crate::dialogs_wizards::WizardKind;
-use crate::icons::icon_text_button;
+use crate::icons::{icon_only_button, icon_text_button};
 use crate::plugin_host_ui::{
     PluginHostUiState, render_plugin_panel_inline, show_slot_contribution_pill,
 };
@@ -260,261 +260,379 @@ pub fn show_design_workspace_full(
 ) -> Vec<WorkspaceAction> {
     let mut actions = Vec::new();
 
-    let tint = ui.visuals().text_color();
-    let active_tint = ui.visuals().selection.stroke.color;
-    let tool_btn = |ui: &mut egui::Ui, icon: &str, label: &str, tip: &str, selected: bool| {
-        icon_text_button(
-            ui,
-            icon,
-            14.0,
-            label,
-            if selected { active_tint } else { tint },
-            vec2(0.0, 22.0),
-            None,
-            None,
-            selected,
-        )
-        .on_hover_text(tip)
-        .clicked()
+    let tokens = ThemeTokens::for_theme(current_theme_from_ctx(ui.ctx()));
+    let tint = tokens.text;
+    let active_tint = tokens.accent;
+
+    // Single-row 32px contextual toolbar (Undo/Redo | Array/Offset/Align/Size/Text/QR | Leads)
+    let bar_w = ui.available_width();
+    egui::Frame::new()
+        .fill(tokens.alt_base)
+        .stroke(Stroke::new(1.0, tokens.border))
+        .inner_margin(egui::Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.set_min_width((bar_w - 12.0).max(100.0));
+            egui::ScrollArea::horizontal()
+                .id_salt("design_top_bar_scroll")
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.allocate_ui_with_layout(
+                        vec2(ui.available_width(), 28.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
+                            if icon_text_button(
+                                ui,
+                                "arrow-back-up",
+                                15.0,
+                                "Undo",
+                                tint,
+                                vec2(0.0, 26.0),
+                                None,
+                                None,
+                                false,
+                            )
+                            .on_hover_text("Undo last edit (Ctrl+Z)")
+                            .clicked()
+                            {
+                                actions.push(WorkspaceAction::RunCommand("edit.undo".to_string()));
+                            }
+                            if icon_text_button(
+                                ui,
+                                "arrow-forward-up",
+                                15.0,
+                                "Redo",
+                                tint,
+                                vec2(0.0, 26.0),
+                                None,
+                                None,
+                                false,
+                            )
+                            .on_hover_text("Redo last edit (Ctrl+Y)")
+                            .clicked()
+                            {
+                                actions.push(WorkspaceAction::RunCommand("edit.redo".to_string()));
+                            }
+                            ui.separator();
+                            show_cad_quick_bar(ui, cad_dialogs);
+                            ui.separator();
+                            if icon_text_button(
+                                ui,
+                                "arrow-ramp-right",
+                                15.0,
+                                "Leads…",
+                                tint,
+                                vec2(0.0, 26.0),
+                                None,
+                                None,
+                                false,
+                            )
+                            .on_hover_text("Configure lead-in / lead-out settings (craft.lead)")
+                            .clicked()
+                            {
+                                actions.push(WorkspaceAction::RunCommand("craft.lead".to_string()));
+                            }
+                        },
+                    );
+                });
+        });
+    ui.add_space(2.0);
+
+    let render_cad_palette = |ui: &mut egui::Ui,
+                              canvas: &mut CadCanvasState,
+                              ws: &mut DesignWorkspace,
+                              palette_w: f32,
+                              palette_h: f32| {
+        let draw_pair_grid =
+            |ui: &mut egui::Ui, items: &[(&str, &str, &str, bool)]| -> Option<usize> {
+                let mut picked = None;
+                egui::Grid::new(("cad_pal_grp", items.first().map(|x| x.1).unwrap_or("")))
+                    .num_columns(2)
+                    .spacing(vec2(3.0, 3.0))
+                    .show(ui, |ui| {
+                        for (i, &(icon, label, tip, selected)) in items.iter().enumerate() {
+                            let btn_tint = if selected { active_tint } else { tint };
+                            if icon_only_button(
+                                ui,
+                                icon,
+                                16.0,
+                                label,
+                                btn_tint,
+                                vec2(28.0, 28.0),
+                                selected,
+                            )
+                            .on_hover_text(tip)
+                            .clicked()
+                            {
+                                picked = Some(i);
+                            }
+                            if i % 2 == 1 {
+                                ui.end_row();
+                            }
+                        }
+                    });
+                picked
+            };
+
+        egui::Frame::new()
+            .fill(tokens.window)
+            .stroke(Stroke::new(1.0, tokens.border))
+            .corner_radius(CornerRadius::same(4))
+            .inner_margin(egui::Margin::symmetric(4, 4))
+            .show(ui, |ui| {
+                ui.set_width((palette_w - 8.0).max(56.0));
+                ui.set_height((palette_h - 8.0).max(160.0));
+                egui::ScrollArea::vertical()
+                    .id_salt("design_cad_palette_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        // Mode tools
+                        let mode_items = [
+                            (
+                                "pointer",
+                                "Select",
+                                "Select & move parts (Esc)",
+                                canvas.tools.active.is_none() && canvas.mode == CanvasMode::Select,
+                            ),
+                            (
+                                "arrows-move",
+                                "Pan",
+                                "Pan canvas view",
+                                canvas.tools.active.is_none() && canvas.mode == CanvasMode::Pan,
+                            ),
+                            (
+                                "vector",
+                                "Node",
+                                "Edit contour nodes & bulges",
+                                canvas.tools.active.is_none() && canvas.mode == CanvasMode::Node,
+                            ),
+                        ];
+                        if let Some(idx) = draw_pair_grid(ui, &mode_items) {
+                            canvas.tools.cancel();
+                            match idx {
+                                0 => {
+                                    canvas.mode = CanvasMode::Select;
+                                    ws.status = "Select tool".to_string();
+                                }
+                                1 => {
+                                    canvas.mode = CanvasMode::Pan;
+                                    ws.status = "Pan tool".to_string();
+                                }
+                                _ => {
+                                    canvas.mode = CanvasMode::Node;
+                                    ws.status = "Node edit tool".to_string();
+                                }
+                            }
+                        }
+                        ui.separator();
+
+                        // Draw tools (13)
+                        let draw_specs = [
+                            (DrawToolKind::Line, "line", "Line", "Draw line"),
+                            (DrawToolKind::Polyline, "timeline", "Poly", "Draw polyline"),
+                            (DrawToolKind::Rect, "square", "Rect", "Draw rectangle"),
+                            (
+                                DrawToolKind::RoundRect,
+                                "square-rounded",
+                                "RRct",
+                                "Draw rounded rectangle",
+                            ),
+                            (DrawToolKind::Circle, "circle", "Circ", "Draw circle"),
+                            (
+                                DrawToolKind::Circle3Pt,
+                                "circle-dotted",
+                                "C3Pt",
+                                "Draw 3-point circle",
+                            ),
+                            (
+                                DrawToolKind::Arc3Pt,
+                                "chart-arcs",
+                                "Arc",
+                                "Draw 3-point arc",
+                            ),
+                            (
+                                DrawToolKind::ScanArc,
+                                "chart-arcs-3",
+                                "SArc",
+                                "Draw scan arc",
+                            ),
+                            (DrawToolKind::Ellipse, "oval", "Ellp", "Draw ellipse"),
+                            (DrawToolKind::Polygon, "hexagon", "Pgon", "Draw polygon"),
+                            (DrawToolKind::Star, "star", "Star", "Draw star"),
+                            (
+                                DrawToolKind::SplineCurve,
+                                "vector-spline",
+                                "Spln",
+                                "Draw spline curve",
+                            ),
+                            (DrawToolKind::Point, "point", "Pt", "Draw point"),
+                        ];
+                        let draw_items: Vec<(&str, &str, &str, bool)> = draw_specs
+                            .iter()
+                            .map(|&(tool, icon, name, tip)| {
+                                let active = matches!(
+                                    canvas.tools.active,
+                                    Some(CanvasTool::Draw { kind, .. }) if kind == tool
+                                );
+                                (icon, name, tip, active)
+                            })
+                            .collect();
+                        if let Some(idx) = draw_pair_grid(ui, &draw_items) {
+                            let (tool, _, name, _) = draw_specs[idx];
+                            canvas.mode = CanvasMode::Select;
+                            canvas.tools.install(CanvasTool::draw(tool));
+                            ws.status = format!("Tool: {name}");
+                        }
+                        ui.separator();
+
+                        // Edit / Utility tools (5)
+                        let edit_items = [
+                            (
+                                "cut",
+                                "Trim",
+                                "Trim segment to intersection",
+                                matches!(
+                                    canvas.tools.active,
+                                    Some(CanvasTool::EditPick {
+                                        kind: EditPickKind::Trim,
+                                        ..
+                                    })
+                                ),
+                            ),
+                            (
+                                "arrow-bar-right",
+                                "Extend",
+                                "Extend segment to boundary",
+                                matches!(
+                                    canvas.tools.active,
+                                    Some(CanvasTool::EditPick {
+                                        kind: EditPickKind::Extend,
+                                        ..
+                                    })
+                                ),
+                            ),
+                            (
+                                "slice",
+                                "Split",
+                                "Split contour at pick point",
+                                matches!(
+                                    canvas.tools.active,
+                                    Some(CanvasTool::EditPick {
+                                        kind: EditPickKind::Split,
+                                        ..
+                                    })
+                                ),
+                            ),
+                            (
+                                "ruler-measure",
+                                "Measure",
+                                "Measure distance & angle",
+                                matches!(canvas.tools.active, Some(CanvasTool::Measure { .. })),
+                            ),
+                            (
+                                "hand-click",
+                                "Sort",
+                                "Manual cut-order sort (Enter commits)",
+                                matches!(canvas.tools.active, Some(CanvasTool::ManualSort { .. })),
+                            ),
+                        ];
+                        if let Some(idx) = draw_pair_grid(ui, &edit_items) {
+                            canvas.mode = CanvasMode::Select;
+                            match idx {
+                                0 => {
+                                    canvas
+                                        .tools
+                                        .install(CanvasTool::edit_pick(EditPickKind::Trim));
+                                    ws.status = "Tool: Trim".to_string();
+                                }
+                                1 => {
+                                    canvas
+                                        .tools
+                                        .install(CanvasTool::edit_pick(EditPickKind::Extend));
+                                    ws.status = "Tool: Extend".to_string();
+                                }
+                                2 => {
+                                    canvas
+                                        .tools
+                                        .install(CanvasTool::edit_pick(EditPickKind::Split));
+                                    ws.status = "Tool: Split".to_string();
+                                }
+                                3 => {
+                                    canvas.tools.install(CanvasTool::measure());
+                                    ws.status = "Measure tool".to_string();
+                                }
+                                _ => {
+                                    canvas.tools.install(CanvasTool::manual_sort());
+                                    ws.status = "Manual sort tool".to_string();
+                                }
+                            }
+                        }
+                        ui.separator();
+
+                        // Craft tools (7)
+                        let craft_specs = [
+                            (
+                                CraftPickKind::StartPoint,
+                                "map-pin",
+                                "Start",
+                                "Pick contour start / pierce point",
+                            ),
+                            (
+                                CraftPickKind::LeadManual,
+                                "arrow-ramp-right",
+                                "Lead",
+                                "Place manual lead-in",
+                            ),
+                            (
+                                CraftPickKind::Bridge,
+                                "building-bridge",
+                                "Bridge",
+                                "Place bridge between parts",
+                            ),
+                            (
+                                CraftPickKind::MicroJointManual,
+                                "link",
+                                "Joint",
+                                "Place manual micro-joint",
+                            ),
+                            (
+                                CraftPickKind::CoolPoint,
+                                "snowflake",
+                                "Cool",
+                                "Place cooling point",
+                            ),
+                            (
+                                CraftPickKind::Segment,
+                                "slice",
+                                "Seg",
+                                "Edit single segment",
+                            ),
+                            (
+                                CraftPickKind::HomeRef,
+                                "home-dot",
+                                "HomeRef",
+                                "Pick home reference point",
+                            ),
+                        ];
+                        let craft_items: Vec<(&str, &str, &str, bool)> = craft_specs
+                            .iter()
+                            .map(|&(c, icon, name, tip)| {
+                                let active = matches!(
+                                    canvas.tools.active,
+                                    Some(CanvasTool::CraftPick { kind, .. }) if kind == c
+                                );
+                                (icon, name, tip, active)
+                            })
+                            .collect();
+                        if let Some(idx) = draw_pair_grid(ui, &craft_items) {
+                            let (c, _, name, _) = craft_specs[idx];
+                            canvas.mode = CanvasMode::Select;
+                            canvas.tools.install(CanvasTool::craft_pick(c));
+                            ws.status = format!("Tool: {name}");
+                        }
+                    });
+            });
     };
-
-    // 2-row priority label-shedding toolbar (Select/Pan/Node/Edit/Measure/Sort + 13 CAD + 7 craft tools + quick CAD popovers)
-    let compact = fold.toolbar_overflow_menu || ui.available_width() < 900.0;
-    ui.horizontal_wrapped(|ui| {
-        let sel_active = canvas.tools.active.is_none() && canvas.mode == CanvasMode::Select;
-        if tool_btn(
-            ui,
-            "pointer",
-            if compact { "Ptr" } else { "Select" },
-            "Select & move parts (Esc)",
-            sel_active,
-        ) {
-            canvas.tools.cancel();
-            canvas.mode = CanvasMode::Select;
-            ws.status = "Select tool".to_string();
-        }
-        let pan_active = canvas.tools.active.is_none() && canvas.mode == CanvasMode::Pan;
-        if tool_btn(ui, "arrows-move", "Pan", "Pan canvas view", pan_active) {
-            canvas.tools.cancel();
-            canvas.mode = CanvasMode::Pan;
-            ws.status = "Pan tool".to_string();
-        }
-        let node_active = canvas.tools.active.is_none() && canvas.mode == CanvasMode::Node;
-        if tool_btn(ui, "vector", "Node", "Edit contour nodes & bulges", node_active) {
-            canvas.tools.cancel();
-            canvas.mode = CanvasMode::Node;
-            ws.status = "Node edit tool".to_string();
-        }
-        ui.separator();
-
-        let draw_tools = [
-            (DrawToolKind::Line, "Line", "line", "Draw line"),
-            (DrawToolKind::Polyline, "Poly", "timeline", "Draw polyline"),
-            (DrawToolKind::Rect, "Rect", "square", "Draw rectangle"),
-            (DrawToolKind::Circle, "Circ", "circle", "Draw circle"),
-            (DrawToolKind::Circle3Pt, "C3Pt", "circle-dotted", "Draw 3-point circle"),
-            (DrawToolKind::Arc3Pt, "Arc", "chart-arcs", "Draw 3-point arc"),
-            (DrawToolKind::ScanArc, "SArc", "chart-arcs-3", "Draw scan arc"),
-            (DrawToolKind::Ellipse, "Ellp", "oval", "Draw ellipse"),
-            (DrawToolKind::Polygon, "Pgon", "hexagon", "Draw polygon"),
-            (DrawToolKind::Point, "Pt", "point", "Draw point"),
-            (DrawToolKind::SplineCurve, "Spln", "vector-spline", "Draw spline curve"),
-            (DrawToolKind::RoundRect, "RRct", "square-rounded", "Draw rounded rectangle"),
-            (DrawToolKind::Star, "Star", "star", "Draw star"),
-        ];
-        if compact {
-            ui.menu_button("Draw", |ui| {
-                for (tool, name, icon, tip) in draw_tools {
-                    if tool_btn(ui, icon, name, tip, matches!(canvas.tools.active, Some(CanvasTool::Draw { kind, .. }) if kind == tool)) {
-                        canvas.mode = CanvasMode::Select;
-                        canvas.tools.install(CanvasTool::draw(tool));
-                        ws.status = format!("Tool: {name}");
-                        ui.close();
-                    }
-                }
-            });
-        } else {
-            for (tool, name, icon, tip) in draw_tools {
-                let active = matches!(
-                    canvas.tools.active,
-                    Some(CanvasTool::Draw { kind, .. }) if kind == tool
-                );
-                if tool_btn(ui, icon, name, tip, active) {
-                    canvas.mode = CanvasMode::Select;
-                    canvas.tools.install(CanvasTool::draw(tool));
-                    ws.status = format!("Tool: {name}");
-                }
-            }
-        }
-    });
-    ui.horizontal_wrapped(|ui| {
-        let edit_tools = [
-            (
-                EditPickKind::Trim,
-                "Trim",
-                "cut",
-                "Trim segment to intersection",
-            ),
-            (
-                EditPickKind::Extend,
-                "Extend",
-                "arrow-bar-right",
-                "Extend segment to boundary",
-            ),
-            (
-                EditPickKind::Split,
-                "Split",
-                "slice",
-                "Split contour at pick point",
-            ),
-        ];
-        if compact {
-            ui.menu_button("Edit", |ui| {
-                for (ek, name, icon, tip) in edit_tools {
-                    let active = matches!(
-                        canvas.tools.active,
-                        Some(CanvasTool::EditPick { kind, .. }) if kind == ek
-                    );
-                    if tool_btn(ui, icon, name, tip, active) {
-                        canvas.mode = CanvasMode::Select;
-                        canvas.tools.install(CanvasTool::edit_pick(ek));
-                        ws.status = format!("Tool: {name}");
-                        ui.close();
-                    }
-                }
-            });
-        } else {
-            for (ek, name, icon, tip) in edit_tools {
-                let active = matches!(
-                    canvas.tools.active,
-                    Some(CanvasTool::EditPick { kind, .. }) if kind == ek
-                );
-                if tool_btn(ui, icon, name, tip, active) {
-                    canvas.mode = CanvasMode::Select;
-                    canvas.tools.install(CanvasTool::edit_pick(ek));
-                    ws.status = format!("Tool: {name}");
-                }
-            }
-        }
-        let measure_active = matches!(canvas.tools.active, Some(CanvasTool::Measure { .. }));
-        if tool_btn(
-            ui,
-            "ruler-measure",
-            "Measure",
-            "Measure distance & angle",
-            measure_active,
-        ) {
-            canvas.mode = CanvasMode::Select;
-            canvas.tools.install(CanvasTool::measure());
-            ws.status = "Measure tool".to_string();
-        }
-        let sort_active = matches!(canvas.tools.active, Some(CanvasTool::ManualSort { .. }));
-        if tool_btn(
-            ui,
-            "hand-click",
-            "Sort",
-            "Manual cut-order sort (Enter commits)",
-            sort_active,
-        ) {
-            canvas.mode = CanvasMode::Select;
-            canvas.tools.install(CanvasTool::manual_sort());
-            ws.status = "Manual sort tool".to_string();
-        }
-        ui.separator();
-
-        let craft_tools = [
-            (
-                CraftPickKind::StartPoint,
-                "Start",
-                "map-pin",
-                "Pick contour start / pierce point",
-            ),
-            (
-                CraftPickKind::LeadManual,
-                "Lead",
-                "arrow-ramp-right",
-                "Place manual lead-in",
-            ),
-            (
-                CraftPickKind::Bridge,
-                "Bridge",
-                "building-bridge",
-                "Place bridge between parts",
-            ),
-            (
-                CraftPickKind::MicroJointManual,
-                "Joint",
-                "link",
-                "Place manual micro-joint",
-            ),
-            (
-                CraftPickKind::CoolPoint,
-                "Cool",
-                "snowflake",
-                "Place cooling point",
-            ),
-            (
-                CraftPickKind::Segment,
-                "Seg",
-                "slice",
-                "Edit single segment",
-            ),
-            (
-                CraftPickKind::HomeRef,
-                "HomeRef",
-                "home-dot",
-                "Pick home reference point",
-            ),
-        ];
-        if compact {
-            ui.menu_button("Craft", |ui| {
-                for (c, name, icon, tip) in craft_tools {
-                    let active = matches!(
-                        canvas.tools.active,
-                        Some(CanvasTool::CraftPick { kind, .. }) if kind == c
-                    );
-                    if tool_btn(ui, icon, name, tip, active) {
-                        canvas.mode = CanvasMode::Select;
-                        canvas.tools.install(CanvasTool::craft_pick(c));
-                        ui.close();
-                    }
-                }
-            });
-        } else {
-            for (c, name, icon, tip) in craft_tools {
-                let active = matches!(
-                    canvas.tools.active,
-                    Some(CanvasTool::CraftPick { kind, .. }) if kind == c
-                );
-                if tool_btn(ui, icon, name, tip, active) {
-                    canvas.mode = CanvasMode::Select;
-                    canvas.tools.install(CanvasTool::craft_pick(c));
-                }
-            }
-        }
-        ui.separator();
-        if tool_btn(ui, "arrows-maximize", "Fit", "Zoom to fit drawing", false) {
-            canvas.fit_drawing(28.0);
-        }
-        if tool_btn(
-            ui,
-            "layout-grid",
-            "Table",
-            "Zoom to fit machine table",
-            false,
-        ) {
-            canvas.fit_table(28.0);
-        }
-        if tool_btn(ui, "arrow-back-up", "Undo", "Undo last edit", false) {
-            actions.push(WorkspaceAction::RunCommand("edit.undo".to_string()));
-        }
-        if tool_btn(ui, "arrow-forward-up", "Redo", "Redo last edit", false) {
-            actions.push(WorkspaceAction::RunCommand("edit.redo".to_string()));
-        }
-        ui.separator();
-        show_cad_quick_bar(ui, cad_dialogs);
-    });
-    ui.separator();
 
     if fold.side_folded {
         let labels = ["Canvas", "Layers", "Parts", "Props", "Jog", "Log"];
@@ -620,71 +738,121 @@ pub fn show_design_workspace_full(
         };
         tree.ui(&mut behavior, ui);
     } else {
+        let log_open_id = egui::Id::unique("design_log_drawer_open");
+        let mut log_open = ui
+            .ctx()
+            .data(|d| d.get_temp::<bool>(log_open_id))
+            .unwrap_or(false);
+        let log_h = if fold.bottom_folded {
+            0.0
+        } else if log_open {
+            116.0
+        } else {
+            26.0
+        };
+
         let total_w = ui.available_width();
-        let side_w = (total_w * 0.22).clamp(220.0, 290.0);
-        let center_w = (total_w - side_w * 2.0 - 20.0).max(280.0);
+        let palette_w = 72.0_f32;
+        let side_w = ((total_w - palette_w) * 0.22).clamp(210.0, 276.0);
+        let item_gap = ui.spacing().item_spacing.x;
+        let chrome_reserve = (item_gap * 6.0 + 30.0).max(52.0);
+        let center_w = (total_w - side_w * 2.0 - palette_w - chrome_reserve).max(260.0);
         let main_h =
-            (ui.available_height() - if fold.bottom_folded { 0.0 } else { 116.0 }).max(240.0);
+            (ui.available_height() - log_h - if fold.bottom_folded { 0.0 } else { 4.0 }).max(240.0);
 
         ui.horizontal_top(|ui| {
-            // Left dock: 11-layer swatch list + 8-column virtualized PartList
-            ui.vertical(|ui| {
-                ui.set_width(side_w);
-                ui.set_height(main_h);
-                ui.strong("Layers");
-                ui.push_id("design_layer_panel", |ui| {
-                    show_layer_panel_for_doc(ui, document, ws, &mut actions);
-                });
-                ui.separator();
-                ui.strong("Parts");
-                ui.push_id("design_part_list", |ui| {
-                    if let Some(PartListAction::SelectionChanged(idxs)) =
-                        part_list.show_with_extras(ui, part_list_extras)
-                    {
-                        actions.push(WorkspaceAction::PartListSelection(idxs));
-                    }
-                });
-            });
-            ui.separator();
-            // Center CAD canvas + empty-canvas welcome actions
-            ui.vertical(|ui| {
-                ui.set_width(center_w);
-                ui.set_height(main_h);
-                let resp = canvas.show(ui, Some(vec2(center_w, main_h)));
-                if let Some(cmd) = show_empty_canvas_welcome_if_empty(ui, document, resp.rect) {
-                    actions.push(WorkspaceAction::RunCommand(cmd));
-                }
-            });
-            ui.separator();
-            // Right dock: mode-aware PropertiesPanel + Quick Jog
-            ui.vertical(|ui| {
-                ui.set_width(side_w);
-                ui.set_height(main_h);
-                ui.strong("Properties");
-                let ins = design_inspector.show(ui, document, lead_diagram, inherited_fields);
-                if !ins.is_empty() {
-                    actions.push(WorkspaceAction::InspectorActions(ins));
-                }
-                ui.separator();
-                ui.strong("Quick Jog");
-                for contrib in pendant_contribs {
-                    if show_slot_contribution_pill(ui, contrib) {
-                        actions.push(WorkspaceAction::OpenPluginWorkspace {
-                            plugin_id: contrib.plugin_id.clone(),
-                            workspace_id: contrib.workspace.id.clone(),
+            // Left dock: 11-layer swatch list + 8-column virtualized PartList (scrollable)
+            ui.allocate_ui_with_layout(
+                vec2(side_w, main_h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_max_width(side_w);
+                    egui::ScrollArea::vertical()
+                        .id_salt("design_left_dock_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.strong("Layers");
+                            ui.push_id("design_layer_panel", |ui| {
+                                show_layer_panel_for_doc(ui, document, ws, &mut actions);
+                            });
+                            ui.separator();
+                            ui.strong("Parts");
+                            ui.push_id("design_part_list", |ui| {
+                                if let Some(PartListAction::SelectionChanged(idxs)) =
+                                    part_list.show_with_extras(ui, part_list_extras)
+                                {
+                                    actions.push(WorkspaceAction::PartListSelection(idxs));
+                                }
+                            });
                         });
+                },
+            );
+            ui.separator();
+
+            // Vertical 2-col CAD tool palette
+            ui.allocate_ui_with_layout(
+                vec2(palette_w, main_h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    render_cad_palette(ui, canvas, ws, palette_w, main_h);
+                },
+            );
+            ui.separator();
+
+            // Center CAD canvas + empty-canvas welcome actions
+            ui.allocate_ui_with_layout(
+                vec2(center_w, main_h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    let resp = canvas.show(ui, Some(vec2(center_w, main_h)));
+                    if let Some(cmd) = show_empty_canvas_welcome_if_empty(ui, document, resp.rect) {
+                        actions.push(WorkspaceAction::RunCommand(cmd));
                     }
-                }
-                if let Some(evt) = jog_pad.show(ui, now_ms) {
-                    actions.push(WorkspaceAction::Safety(evt));
-                }
-            });
+                },
+            );
+            ui.separator();
+
+            // Right dock: mode-aware PropertiesPanel + collapsed-by-default Quick Jog (scrollable)
+            ui.allocate_ui_with_layout(
+                vec2(side_w, main_h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_max_width(side_w);
+                    egui::ScrollArea::vertical()
+                        .id_salt("design_right_dock_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.strong("Properties");
+                            let ins =
+                                design_inspector.show(ui, document, lead_diagram, inherited_fields);
+                            if !ins.is_empty() {
+                                actions.push(WorkspaceAction::InspectorActions(ins));
+                            }
+                            ui.separator();
+                            egui::CollapsingHeader::new(RichText::new("Quick Jog").strong())
+                                .id_salt("design_quick_jog_header")
+                                .default_open(false)
+                                .show(ui, |ui| {
+                                    for contrib in pendant_contribs {
+                                        if show_slot_contribution_pill(ui, contrib) {
+                                            actions.push(WorkspaceAction::OpenPluginWorkspace {
+                                                plugin_id: contrib.plugin_id.clone(),
+                                                workspace_id: contrib.workspace.id.clone(),
+                                            });
+                                        }
+                                    }
+                                    if let Some(evt) = jog_pad.show(ui, now_ms) {
+                                        actions.push(WorkspaceAction::Safety(evt));
+                                    }
+                                });
+                        });
+                },
+            );
         });
 
         if !fold.bottom_folded {
-            ui.separator();
-            ui.strong("Log");
-            show_log_panel(ui, log_lines);
+            ui.add_space(2.0);
+            show_collapsible_log_drawer(ui, log_lines, log_open_id, &mut log_open);
         }
     }
 
@@ -776,16 +944,6 @@ fn show_layer_panel_for_doc(
             }
         }
     });
-    // Compact legend of non-empty layer counts
-    let used: Vec<String> = counts
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| **c > 0)
-        .map(|(l, c)| format!("L{l}:{c}"))
-        .collect();
-    if !used.is_empty() {
-        ui.label(RichText::new(used.join("  ")).small().weak().monospace());
-    }
 }
 
 /// Render the **Design** workspace (`Ctrl+1`): CAD/CAM canvas (`rslaser_canvas`),
@@ -979,57 +1137,92 @@ pub fn show_design_workspace(
         tree.ui(&mut behavior, ui);
     } else {
         // Full side-by-side layout: left (Layers/Parts) | center (CadCanvasWidget) | right (Props/Jog)
+        let log_open_id = egui::Id::unique("design_legacy_log_drawer_open");
+        let mut log_open = ui
+            .ctx()
+            .data(|d| d.get_temp::<bool>(log_open_id))
+            .unwrap_or(false);
+        let log_h = if fold.bottom_folded {
+            0.0
+        } else if log_open {
+            116.0
+        } else {
+            26.0
+        };
         let total_w = ui.available_width();
         let side_w = (total_w * 0.21).clamp(200.0, 270.0);
-        let center_w = (total_w - side_w * 2.0 - 20.0).max(280.0);
+        let item_gap = ui.spacing().item_spacing.x;
+        let chrome_reserve = (item_gap * 4.0 + 20.0).max(48.0);
+        let center_w = (total_w - side_w * 2.0 - chrome_reserve).max(260.0);
         let main_h =
-            (ui.available_height() - if fold.bottom_folded { 0.0 } else { 116.0 }).max(220.0);
+            (ui.available_height() - log_h - if fold.bottom_folded { 0.0 } else { 4.0 }).max(220.0);
 
         ui.horizontal_top(|ui| {
             // Left dock
-            ui.vertical(|ui| {
-                ui.set_width(side_w);
-                ui.set_height(main_h);
-                ui.strong("Layers");
-                show_layer_panel(ui);
-                ui.separator();
-                ui.strong("Parts (virtualized)");
-                part_list.show(ui);
-            });
+            ui.allocate_ui_with_layout(
+                vec2(side_w, main_h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_max_width(side_w);
+                    egui::ScrollArea::vertical()
+                        .id_salt("design_legacy_left_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.strong("Layers");
+                            show_layer_panel(ui);
+                            ui.separator();
+                            ui.strong("Parts (virtualized)");
+                            part_list.show(ui);
+                        });
+                },
+            );
             ui.separator();
             // Center CAD canvas
-            ui.vertical(|ui| {
-                ui.set_width(center_w);
-                ui.set_height(main_h);
-                canvas.show(ui, Some(vec2(center_w, main_h)));
-            });
+            ui.allocate_ui_with_layout(
+                vec2(center_w, main_h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    canvas.show(ui, Some(vec2(center_w, main_h)));
+                },
+            );
             ui.separator();
             // Right dock
-            ui.vertical(|ui| {
-                ui.set_width(side_w);
-                ui.set_height(main_h);
-                ui.strong("Properties");
-                show_properties_panel(ui, inherited_fields);
-                ui.separator();
-                ui.strong("Quick Jog");
-                for contrib in pendant_contribs {
-                    if show_slot_contribution_pill(ui, contrib) {
-                        action = Some(WorkspaceAction::OpenPluginWorkspace {
-                            plugin_id: contrib.plugin_id.clone(),
-                            workspace_id: contrib.workspace.id.clone(),
+            ui.allocate_ui_with_layout(
+                vec2(side_w, main_h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_max_width(side_w);
+                    egui::ScrollArea::vertical()
+                        .id_salt("design_legacy_right_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.strong("Properties");
+                            show_properties_panel(ui, inherited_fields);
+                            ui.separator();
+                            egui::CollapsingHeader::new(RichText::new("Quick Jog").strong())
+                                .id_salt("design_legacy_quick_jog")
+                                .default_open(false)
+                                .show(ui, |ui| {
+                                    for contrib in pendant_contribs {
+                                        if show_slot_contribution_pill(ui, contrib) {
+                                            action = Some(WorkspaceAction::OpenPluginWorkspace {
+                                                plugin_id: contrib.plugin_id.clone(),
+                                                workspace_id: contrib.workspace.id.clone(),
+                                            });
+                                        }
+                                    }
+                                    if let Some(evt) = jog_pad.show(ui, now_ms) {
+                                        action = Some(WorkspaceAction::Safety(evt));
+                                    }
+                                });
                         });
-                    }
-                }
-                if let Some(evt) = jog_pad.show(ui, now_ms) {
-                    action = Some(WorkspaceAction::Safety(evt));
-                }
-            });
+                },
+            );
         });
 
         if !fold.bottom_folded {
-            ui.separator();
-            ui.strong("Log");
-            show_log_panel(ui, log_lines);
+            ui.add_space(2.0);
+            show_collapsible_log_drawer(ui, log_lines, log_open_id, &mut log_open);
         }
     }
 
@@ -1060,6 +1253,59 @@ fn show_properties_panel(ui: &mut egui::Ui, fields: &mut [InheritedField]) {
             f.show(ui);
         }
     }
+}
+
+fn show_collapsible_log_drawer(
+    ui: &mut egui::Ui,
+    lines: &[String],
+    open_id: egui::Id,
+    open: &mut bool,
+) {
+    let tokens = ThemeTokens::for_theme(current_theme_from_ctx(ui.ctx()));
+    let last_msg = lines.last().map(String::as_str).unwrap_or("No events");
+    let arrow = if *open { "v" } else { ">" };
+    let hdr_w = ui.available_width();
+    egui::Frame::new()
+        .fill(tokens.alt_base)
+        .stroke(Stroke::new(1.0, tokens.border))
+        .inner_margin(egui::Margin::symmetric(8, 2))
+        .show(ui, |ui| {
+            ui.set_min_width((hdr_w - 16.0).max(80.0));
+            let resp = ui
+                .allocate_ui_with_layout(
+                    vec2((hdr_w - 16.0).max(80.0), 18.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let toggle = ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("{arrow} Event Log")).strong().small(),
+                            )
+                            .sense(egui::Sense::click()),
+                        );
+                        let preview = ui.add(
+                            egui::Label::new(
+                                RichText::new(last_msg)
+                                    .monospace()
+                                    .small()
+                                    .color(tokens.muted),
+                            )
+                            .truncate()
+                            .sense(egui::Sense::click()),
+                        );
+                        toggle.union(preview)
+                    },
+                )
+                .inner;
+            if resp.on_hover_text("Toggle Event Log drawer").clicked() {
+                *open = !*open;
+                ui.ctx().data_mut(|d| d.insert_temp(open_id, *open));
+            }
+            if *open {
+                ui.separator();
+                show_log_panel(ui, lines);
+            }
+        });
 }
 
 fn show_log_panel(ui: &mut egui::Ui, lines: &[String]) {

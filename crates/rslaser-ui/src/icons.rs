@@ -908,7 +908,7 @@ pub const COMMAND_ICONS: &[(&str, &str)] = &[
     ("nest.open", "folder-open"),
     ("nest.save", "device-floppy"),
     ("nest.save_as", "file-pencil"),
-    ("nest.import_part", "puzzle"),
+    ("nest.import_part", "file-import"),
     ("nest.import_sheet", "square-plus"),
     ("nest.add_sheet", "square-plus"),
     ("nest.run", "layout-board-split"),
@@ -1441,6 +1441,113 @@ pub fn icon_text_button(
     resp
 }
 
+/// Render a left-aligned menu/popup row with a flush-left `20px` icon gutter, label, and
+/// right-aligned monospace shortcut.
+#[allow(clippy::too_many_arguments)]
+pub fn menu_row_button(
+    ui: &mut Ui,
+    icon_name: &str,
+    icon_size: f32,
+    label: &str,
+    shortcut: &str,
+    icon_tint: Color32,
+    min_width: f32,
+    selected: bool,
+) -> Response {
+    let text_font = FontId::proportional(13.0);
+    let label_g =
+        ui.painter()
+            .layout_no_wrap(label.to_string(), text_font, ui.visuals().text_color());
+    let shortcut_font = FontId::monospace(11.0);
+    let sc_color = ui.visuals().weak_text_color();
+    let sc_g = if shortcut.is_empty() {
+        None
+    } else {
+        Some(
+            ui.painter()
+                .layout_no_wrap(shortcut.to_string(), shortcut_font, sc_color),
+        )
+    };
+    let gutter_w = 20.0_f32;
+    let left_pad = 6.0_f32;
+    let icon_gap = 6.0_f32;
+    let sc_gap = if sc_g.is_some() { 20.0 } else { 0.0 };
+    let sc_w = sc_g.as_ref().map(|g| g.size().x).unwrap_or(0.0);
+    let right_pad = 8.0_f32;
+    let content_w = left_pad + gutter_w + icon_gap + label_g.size().x + sc_gap + sc_w + right_pad;
+    let row_h = icon_size.max(label_g.size().y).max(18.0) + 6.0;
+    let desired = vec2(
+        content_w
+            .max(min_width)
+            .max(ui.available_width().min(420.0)),
+        row_h,
+    );
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    let enabled = ui.is_enabled();
+    let acc = label.to_string();
+    resp.widget_info(move || egui::WidgetInfo::labeled(egui::Role::Button, enabled, acc.clone()));
+    if ui.is_rect_visible(rect) {
+        let visuals = ui.style().interact_selectable(&resp, selected);
+        let fill = if selected {
+            ui.visuals().selection.bg_fill.gamma_multiply(0.28)
+        } else if resp.hovered() && enabled {
+            visuals.bg_fill
+        } else {
+            Color32::TRANSPARENT
+        };
+        let stroke = if selected {
+            Stroke::new(1.0, ui.visuals().selection.bg_fill.gamma_multiply(0.6))
+        } else {
+            Stroke::NONE
+        };
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(3),
+            fill,
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+        let icon_rect = Rect::from_center_size(
+            pos2(rect.min.x + left_pad + gutter_w * 0.5, rect.center().y),
+            vec2(icon_size, icon_size),
+        );
+        let tint = if enabled {
+            icon_tint
+        } else {
+            icon_tint.gamma_multiply(0.45)
+        };
+        paint_icon_at(ui.ctx(), ui.painter(), icon_rect, icon_name, tint);
+        let text_color = if enabled {
+            ui.visuals().text_color()
+        } else {
+            ui.visuals().weak_text_color()
+        };
+        ui.painter().galley(
+            pos2(
+                rect.min.x + left_pad + gutter_w + icon_gap,
+                rect.center().y - label_g.size().y * 0.5,
+            ),
+            label_g,
+            text_color,
+        );
+        if let Some(sg) = sc_g {
+            ui.painter().galley(
+                pos2(
+                    rect.max.x - right_pad - sg.size().x,
+                    rect.center().y - sg.size().y * 0.5,
+                ),
+                sg,
+                if enabled {
+                    sc_color
+                } else {
+                    sc_color.gamma_multiply(0.5)
+                },
+            );
+        }
+    }
+    resp
+}
+
 /// Render a vertical ribbon/rail button with a crisp Tabler SVG icon stacked above a caption.
 #[allow(clippy::too_many_arguments)]
 pub fn icon_under_label_button(
@@ -1460,16 +1567,28 @@ pub fn icon_under_label_button(
     } else {
         label.to_string()
     };
-    let galley = ui.painter().layout_no_wrap(
-        display_text,
-        FontId::proportional(font_size),
-        ui.visuals().text_color(),
-    );
+    let line_gap = 1.0_f32;
+    let line_galleys: Vec<_> = display_text
+        .lines()
+        .map(|line| {
+            ui.painter().layout_no_wrap(
+                line.to_string(),
+                FontId::proportional(font_size),
+                ui.visuals().text_color(),
+            )
+        })
+        .collect();
+    let max_line_w = line_galleys
+        .iter()
+        .map(|g| g.size().x)
+        .fold(0.0_f32, f32::max);
+    let total_text_h = line_galleys.iter().map(|g| g.size().y).sum::<f32>()
+        + line_gap * line_galleys.len().saturating_sub(1) as f32;
     let pad = vec2(6.0, 4.0);
     let gap = 3.0;
-    let content_h = icon_size + gap + galley.size().y;
+    let content_h = icon_size + gap + total_text_h;
     let desired = vec2(
-        (icon_size.max(galley.size().x) + pad.x * 2.0).max(min_size.x),
+        (icon_size.max(max_line_w) + pad.x * 2.0).max(min_size.x),
         (content_h + pad.y * 2.0).max(min_size.y),
     );
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
@@ -1515,11 +1634,13 @@ pub fn icon_under_label_button(
         } else {
             ui.visuals().weak_text_color()
         };
-        let text_pos = pos2(
-            rect.center().x - galley.size().x * 0.5,
-            top_y + icon_size + gap,
-        );
-        ui.painter().galley(text_pos, galley, text_color);
+        let mut cursor_y = top_y + icon_size + gap;
+        for g in line_galleys {
+            let lh = g.size().y;
+            let text_pos = pos2(rect.center().x - g.size().x * 0.5, cursor_y);
+            ui.painter().galley(text_pos, g, text_color);
+            cursor_y += lh + line_gap;
+        }
     }
     resp
 }

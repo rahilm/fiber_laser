@@ -390,7 +390,7 @@ fn seed_production_ledger(data_dir: &Path) -> PathBuf {
 }
 
 fn any_label_contains(harness: &Harness<'_, RslaserApp>, needle: &str) -> bool {
-    harness.query_by_label_contains(needle).is_some()
+    harness.query_all_by_label_contains(needle).next().is_some()
 }
 
 // =========================================================================
@@ -1276,7 +1276,7 @@ fn orders_filter_by_material_thickness_and_send_to_nest_attaches_order_ref() {
 
     // Select the SS304 / 3 mm material×thickness group before sending to Nest.
     let group_btn = harness
-        .query_by_label_contains("SS304")
+        .query_by_label_contains("SS304 ·")
         .expect("Orders UI must expose material x thickness group selector for SS304");
     group_btn.click();
     harness.run_steps(2);

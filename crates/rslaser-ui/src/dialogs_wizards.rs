@@ -12,7 +12,7 @@
 use crate::commands_catalog::{self, SETTINGS_PAGES};
 use crate::safety_chrome::STOP_RED_FILL;
 use crate::shell::{ThemeTokens, current_theme_from_ctx};
-use crate::widgets::{CurvePlot, OutlineView};
+use crate::widgets::{CurvePlot, LeadDiagram, OutlineView};
 use egui::{Align, Color32, ColorImage, Layout, RichText, Role, TextureOptions, WidgetInfo, vec2};
 use rslaser_diag_report::bundle::{BundleEntry, BundleSources, contents, write_bundle};
 use rslaser_diag_report::programs::{
@@ -24,19 +24,40 @@ use rslaser_formats_cad::engrave::image_ops::{self, GrayImage};
 use rslaser_formats_cad::engrave::raster::{self, RasterMode, RasterParams};
 use rslaser_formats_cad::params::XmlParamFile;
 use rslaser_machine::SafetyState;
-use rslaser_model::{Contour, Craft, Document, Line, Part, Point, Segment};
-use rslaser_services::config::AppSettings;
+use rslaser_model::{Contour, Craft, Document, LeadParams, Line, Part, Point, Segment};
+use rslaser_services::config::{AppSettings, UnitsConfig};
 use rslaser_services::practice::{PracticeLessonId, PracticeService};
 use rslaser_services::procedures::{
     Procedure, commissioning_procedure, edge_seek_procedure, focus_home_procedure,
     follower_cal_procedure, laser_test_procedure, settings_import_procedure,
 };
-use rslaser_services::repair::{RepairOptions, RepairReport};
+use rslaser_services::repair::{FindingKind, RepairOptions, RepairReport};
 use rslaser_services::usermodes::{UserMode, UserModeService};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+const MODAL_BTN_HEIGHT: f32 = 28.0;
+
+fn modal_bounds(ctx: &egui::Context, default_size: egui::Vec2) -> (egui::Vec2, egui::Vec2) {
+    let max_sz = ctx.content_rect().size() * 0.92;
+    let def_sz = vec2(default_size.x.min(max_sz.x), default_size.y.min(max_sz.y));
+    (def_sz, max_sz)
+}
+
+fn humanize_finding_kind(kind: FindingKind) -> &'static str {
+    match kind {
+        FindingKind::OpenContour => "Open contour",
+        FindingKind::Duplicate => "Duplicate",
+        FindingKind::Overlap => "Overlap",
+        FindingKind::ZeroLength => "Zero length",
+        FindingKind::TinySegment => "Tiny segment",
+        FindingKind::TinyObject => "Tiny object",
+        FindingKind::SelfIntersection => "Self-intersection",
+        FindingKind::Text => "Text",
+    }
+}
 
 // =============================================================================
 // Guided Procedure Wizards (6 hardware wizards + SettingsImportDialog)
@@ -242,10 +263,13 @@ impl WizardDialog {
         let cur_step = self.procedure.steps[self.step_index].clone();
         let step_num = self.step_index + 1;
 
+        let (def_sz, max_sz) = modal_bounds(ctx, vec2(600.0, 460.0));
         egui::Window::new(format!("Wizard — {}", self.kind.title()))
             .collapsible(false)
             .resizable(true)
-            .default_size(vec2(600.0, 460.0))
+            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .default_size(def_sz)
+            .max_size(max_sz)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
@@ -462,7 +486,7 @@ impl WizardDialog {
                         RichText::new("Abort").strong().color(Color32::WHITE),
                     )
                     .fill(STOP_RED_FILL)
-                    .min_size(vec2(88.0, 34.0));
+                    .min_size(vec2(88.0, MODAL_BTN_HEIGHT));
                     let resp = ui.add(abort_btn);
                     resp.widget_info(|| {
                         WidgetInfo::labeled(Role::Button, true, "Abort wizard and safe halt")
@@ -478,7 +502,10 @@ impl WizardDialog {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let is_last = self.step_index + 1 >= total_steps;
                         if ui
-                            .button(if is_last { "Finish" } else { "Next ->" })
+                            .add(
+                                egui::Button::new(if is_last { "Finish" } else { "Next ->" })
+                                    .min_size(vec2(80.0, MODAL_BTN_HEIGHT)),
+                            )
                             .clicked()
                         {
                             if is_last {
@@ -491,7 +518,11 @@ impl WizardDialog {
                             }
                         }
                         if ui
-                            .add_enabled(self.step_index > 0, egui::Button::new("<- Back"))
+                            .add_enabled(
+                                self.step_index > 0,
+                                egui::Button::new("<- Back")
+                                    .min_size(vec2(76.0, MODAL_BTN_HEIGHT)),
+                            )
                             .on_disabled_hover_text("Already on the first step")
                             .clicked()
                         {
@@ -533,10 +564,13 @@ impl SettingsImportDialog {
             return WizardAction::None;
         }
         let mut action = WizardAction::None;
+        let (def_sz, max_sz) = modal_bounds(ctx, vec2(560.0, 380.0));
         egui::Window::new("Import Machine Settings (CypCut XML)")
             .collapsible(false)
             .resizable(true)
-            .default_size(vec2(560.0, 380.0))
+            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .default_size(def_sz)
+            .max_size(max_sz)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     if ui.button("Browse XML...").clicked() {
@@ -554,7 +588,7 @@ impl SettingsImportDialog {
                 }
                 ui.separator();
                 egui::ScrollArea::vertical()
-                    .max_height(240.0)
+                    .max_height((ui.available_height() - 48.0).clamp(140.0, 340.0))
                     .show(ui, |ui| {
                         egui::Grid::new("settings_import_grid")
                             .num_columns(3)
@@ -573,11 +607,12 @@ impl SettingsImportDialog {
                             });
                     });
                 ui.separator();
-                ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
                         .add_enabled(
                             !self.parsed_entries.is_empty(),
-                            egui::Button::new("Apply Imported Settings"),
+                            egui::Button::new("Apply Imported Settings")
+                                .min_size(vec2(140.0, MODAL_BTN_HEIGHT)),
                         )
                         .on_disabled_hover_text("Browse and load a CypCut XML file first")
                         .clicked()
@@ -585,7 +620,10 @@ impl SettingsImportDialog {
                         action = WizardAction::ApplyImportedParams(self.parsed_entries.clone());
                         self.open = false;
                     }
-                    if ui.button("Close").clicked() {
+                    if ui
+                        .add(egui::Button::new("Close").min_size(vec2(76.0, MODAL_BTN_HEIGHT)))
+                        .clicked()
+                    {
                         self.open = false;
                     }
                 });
@@ -675,12 +713,14 @@ impl SettingsDialog {
         let schema = commands_catalog::config_schema();
         let q = self.search.trim().to_ascii_lowercase();
 
+        let (def_sz, max_sz) = modal_bounds(ctx, vec2(840.0, 580.0));
         egui::Window::new("Settings / Preferences (1,219 settings)")
             .collapsible(false)
             .resizable(true)
             .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
-            .default_size(vec2(840.0, 580.0))
-            .min_size(vec2(620.0, 420.0))
+            .default_size(def_sz)
+            .min_size(vec2(620.0_f32.min(max_sz.x), 420.0_f32.min(max_sz.y)))
+            .max_size(max_sz)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.add(
@@ -1274,17 +1314,26 @@ impl SettingsDialog {
 
                 ui.separator();
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("OK").clicked() {
+                    if ui
+                        .add(egui::Button::new("OK").min_size(vec2(76.0, MODAL_BTN_HEIGHT)))
+                        .clicked()
+                    {
                         self.apply_pins_to(user_modes);
                         closed_with_apply = Some(true);
                         self.open = false;
                     }
-                    if ui.button("Apply").clicked() {
+                    if ui
+                        .add(egui::Button::new("Apply").min_size(vec2(76.0, MODAL_BTN_HEIGHT)))
+                        .clicked()
+                    {
                         self.apply_pins_to(user_modes);
                         self.status_msg = "Applied and queued save to config.toml.".to_string();
                         closed_with_apply = Some(true);
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui
+                        .add(egui::Button::new("Cancel").min_size(vec2(76.0, MODAL_BTN_HEIGHT)))
+                        .clicked()
+                    {
                         closed_with_apply = Some(false);
                         self.open = false;
                     }
@@ -1500,14 +1549,23 @@ impl BitmapDialog {
         let mut action = BitmapDialogAction::None;
         let mut dirty = false;
 
+        let (def_sz, max_sz) = modal_bounds(ctx, vec2(640.0, 520.0));
         egui::Window::new("Bitmap Engraving Settings")
             .collapsible(false)
-            .resizable(false)
+            .resizable(true)
             .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
-            .fixed_size(vec2(580.0, 480.0))
+            .default_size(def_sz)
+            .min_size(vec2(520.0_f32.min(max_sz.x), 380.0_f32.min(max_sz.y)))
+            .max_size(max_sz)
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("Open image...").clicked() {
+                    if ui
+                        .add(
+                            egui::Button::new("Open image...")
+                                .min_size(vec2(0.0, MODAL_BTN_HEIGHT)),
+                        )
+                        .clicked()
+                    {
                         action = BitmapDialogAction::RequestOpenImage;
                     }
                     if let Some(ref p) = self.image_path {
@@ -1522,132 +1580,166 @@ impl BitmapDialog {
                 });
                 ui.separator();
 
-                ui.horizontal_top(|ui| {
-                    ui.vertical(|ui| {
-                        ui.set_width(270.0);
-                        ui.label("Mode:");
-                        ui.horizontal_wrapped(|ui| {
-                            for m in [
-                                "Grayscale",
-                                "Threshold",
-                                "Floyd-Steinberg",
-                                "Atkinson",
-                                "Halftone",
-                            ] {
-                                if ui.selectable_label(self.dither_mode == m, m).clicked() {
-                                    self.dither_mode = m.to_string();
-                                    dirty = true;
-                                }
-                            }
-                        });
-                        dirty |= ui
-                            .add(
-                                egui::Slider::new(&mut self.brightness, 0..=200).text("Brightness"),
-                            )
-                            .changed();
-                        dirty |= ui
-                            .add(egui::Slider::new(&mut self.contrast, 10..=300).text("Contrast"))
-                            .changed();
-                        dirty |= ui
-                            .add(egui::Slider::new(&mut self.threshold, 1..=254).text("Threshold"))
-                            .changed();
-                        ui.horizontal(|ui| {
-                            dirty |= ui.checkbox(&mut self.invert, "Invert").changed();
-                            dirty |= ui.checkbox(&mut self.flip_h, "Flip H").changed();
-                            dirty |= ui.checkbox(&mut self.flip_v, "Flip V").changed();
-                        });
+                let body_h = (ui.available_height() - 62.0).clamp(180.0, 520.0);
+                let total_w = ui.available_width().max(260.0);
+                let overhead = ui.spacing().item_spacing.x * 2.0 + 10.0;
+                let left_w = ((total_w - overhead) * 0.54).clamp(240.0, 340.0);
+                let right_w = (total_w - overhead - left_w).max(160.0);
+                ui.allocate_ui_with_layout(
+                    vec2(total_w, body_h),
+                    Layout::left_to_right(Align::TOP),
+                    |ui| {
+                        ui.allocate_ui_with_layout(
+                            vec2(left_w, body_h),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.set_max_width(left_w);
+                                egui::ScrollArea::vertical()
+                                    .id_salt("bitmap_controls_scroll")
+                                    .auto_shrink([false, false])
+                                    .max_width(left_w)
+                                    .max_height(body_h)
+                                    .show(ui, |ui| {
+                                        ui.set_max_width((left_w - 14.0).max(160.0));
+                                        ui.label("Mode:");
+                                        ui.horizontal_wrapped(|ui| {
+                                            for m in [
+                                                "Grayscale",
+                                                "Threshold",
+                                                "Floyd-Steinberg",
+                                                "Atkinson",
+                                                "Halftone",
+                                            ] {
+                                                if ui
+                                                    .selectable_label(self.dither_mode == m, m)
+                                                    .clicked()
+                                                {
+                                                    self.dither_mode = m.to_string();
+                                                    dirty = true;
+                                                }
+                                            }
+                                        });
+                                        dirty |= ui
+                                            .add(
+                                                egui::Slider::new(&mut self.brightness, 0..=200)
+                                                    .text("Brightness"),
+                                            )
+                                            .changed();
+                                        dirty |= ui
+                                            .add(
+                                                egui::Slider::new(&mut self.contrast, 10..=300)
+                                                    .text("Contrast"),
+                                            )
+                                            .changed();
+                                        dirty |= ui
+                                            .add(
+                                                egui::Slider::new(&mut self.threshold, 1..=254)
+                                                    .text("Threshold"),
+                                            )
+                                            .changed();
+                                        ui.horizontal_wrapped(|ui| {
+                                            dirty |=
+                                                ui.checkbox(&mut self.invert, "Invert").changed();
+                                            dirty |=
+                                                ui.checkbox(&mut self.flip_h, "Flip H").changed();
+                                            dirty |=
+                                                ui.checkbox(&mut self.flip_v, "Flip V").changed();
+                                        });
+                                        ui.separator();
+                                        ui.checkbox(&mut self.lock_aspect, "Lock aspect ratio");
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label("Width:");
+                                            let wr = ui.add(
+                                                egui::DragValue::new(&mut self.width_mm)
+                                                    .range(1.0..=2000.0)
+                                                    .suffix(" mm"),
+                                            );
+                                            if wr.changed()
+                                                && self.lock_aspect
+                                                && self.aspect_ratio > 1e-4
+                                            {
+                                                self.height_mm =
+                                                    (self.width_mm / self.aspect_ratio).max(1.0);
+                                            }
+                                            ui.label("Height:");
+                                            let hr = ui.add(
+                                                egui::DragValue::new(&mut self.height_mm)
+                                                    .range(1.0..=2000.0)
+                                                    .suffix(" mm"),
+                                            );
+                                            if hr.changed()
+                                                && self.lock_aspect
+                                                && self.aspect_ratio > 1e-4
+                                            {
+                                                self.width_mm =
+                                                    (self.height_mm * self.aspect_ratio).max(1.0);
+                                            }
+                                        });
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label("DPI:");
+                                            let dpi_r = ui.add(
+                                                egui::DragValue::new(&mut self.dpi)
+                                                    .range(72.0..=1200.0)
+                                                    .suffix(" DPI"),
+                                            );
+                                            if dpi_r.changed() {
+                                                if let Some(ref src) = self.source_gray {
+                                                    let eff_dpi = self.dpi.max(72.0);
+                                                    self.width_mm = ((src.width.max(1) as f64
+                                                        / eff_dpi)
+                                                        * 25.4)
+                                                        .max(1.0);
+                                                    self.height_mm = ((src.height.max(1) as f64
+                                                        / eff_dpi)
+                                                        * 25.4)
+                                                        .max(1.0);
+                                                }
+                                                dirty = true;
+                                            }
+                                            ui.label("Rho:");
+                                            let rho_r = ui.add(
+                                                egui::DragValue::new(&mut self.rho)
+                                                    .range(1..=20)
+                                                    .suffix(" l/mm"),
+                                            );
+                                            if rho_r.changed() {
+                                                dirty = true;
+                                            }
+                                        });
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label("Power:");
+                                            ui.add(
+                                                egui::DragValue::new(&mut self.max_power_pct)
+                                                    .range(1..=100)
+                                                    .suffix(" %"),
+                                            );
+                                            ui.label("Speed:");
+                                            ui.add(
+                                                egui::DragValue::new(&mut self.scan_speed_mm_s)
+                                                    .range(10.0..=2000.0)
+                                                    .suffix(" mm/s"),
+                                            );
+                                        });
+                                    });
+                            },
+                        );
+
                         ui.separator();
-                        ui.checkbox(&mut self.lock_aspect, "Lock aspect ratio");
-                        ui.horizontal(|ui| {
-                            ui.label("Width:");
-                            let wr = ui.add(
-                                egui::DragValue::new(&mut self.width_mm)
-                                    .range(1.0..=2000.0)
-                                    .suffix(" mm"),
-                            );
-                            if wr.changed() && self.lock_aspect && self.aspect_ratio > 1e-4 {
-                                self.height_mm = (self.width_mm / self.aspect_ratio).max(1.0);
-                            }
-                            ui.label("Height:");
-                            let hr = ui.add(
-                                egui::DragValue::new(&mut self.height_mm)
-                                    .range(1.0..=2000.0)
-                                    .suffix(" mm"),
-                            );
-                            if hr.changed() && self.lock_aspect && self.aspect_ratio > 1e-4 {
-                                self.width_mm = (self.height_mm * self.aspect_ratio).max(1.0);
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("DPI:");
-                            let dpi_r = ui.add(
-                                egui::DragValue::new(&mut self.dpi)
-                                    .range(72.0..=1200.0)
-                                    .suffix(" DPI"),
-                            );
-                            if dpi_r.changed() {
-                                if let Some(ref src) = self.source_gray {
-                                    let eff_dpi = self.dpi.max(72.0);
-                                    self.width_mm =
-                                        ((src.width.max(1) as f64 / eff_dpi) * 25.4).max(1.0);
-                                    self.height_mm =
-                                        ((src.height.max(1) as f64 / eff_dpi) * 25.4).max(1.0);
-                                }
-                                dirty = true;
-                            }
-                            ui.label("Rho:");
-                            let rho_r = ui.add(
-                                egui::DragValue::new(&mut self.rho)
-                                    .range(1..=20)
-                                    .suffix(" l/mm"),
-                            );
-                            if rho_r.changed() {
-                                dirty = true;
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Power:");
-                            ui.add(
-                                egui::DragValue::new(&mut self.max_power_pct)
-                                    .range(1..=100)
-                                    .suffix(" %"),
-                            );
-                            ui.label("Speed:");
-                            ui.add(
-                                egui::DragValue::new(&mut self.scan_speed_mm_s)
-                                    .range(10.0..=2000.0)
-                                    .suffix(" mm/s"),
-                            );
-                        });
-                    });
 
-                    ui.separator();
-
-                    // Live grayscale / dithered preview texture
-                    ui.vertical(|ui| {
-                        ui.strong("Preview");
-                        if let Some(ref prev) = self.preview_gray {
-                            let tex_key = egui::Id::unique("bitmap_preview_tex_cache");
-                            let rev_key = egui::Id::unique("bitmap_preview_tex_rev");
-                            let cached_rev =
-                                ctx.data_mut(|d| d.get_temp::<u64>(rev_key).unwrap_or(u64::MAX));
-                            let tex = if cached_rev != self.preview_rev {
-                                let pixels: Vec<Color32> =
-                                    prev.data.iter().map(|&v| Color32::from_gray(v)).collect();
-                                let cimg = ColorImage::new([prev.width, prev.height], pixels);
-                                let handle = ctx.load_texture(
-                                    "bitmap_engrave_preview",
-                                    cimg,
-                                    TextureOptions::NEAREST,
-                                );
-                                ctx.data_mut(|d| {
-                                    d.insert_temp(tex_key, handle.clone());
-                                    d.insert_temp(rev_key, self.preview_rev);
-                                });
-                                handle
-                            } else {
-                                ctx.data_mut(|d| d.get_temp::<egui::TextureHandle>(tex_key))
-                                    .unwrap_or_else(|| {
+                        // Live grayscale / dithered preview texture
+                        ui.allocate_ui_with_layout(
+                            vec2(right_w, body_h),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.set_max_width(right_w);
+                                ui.strong("Preview");
+                                if let Some(ref prev) = self.preview_gray {
+                                    let tex_key = egui::Id::unique("bitmap_preview_tex_cache");
+                                    let rev_key = egui::Id::unique("bitmap_preview_tex_rev");
+                                    let cached_rev = ctx.data_mut(|d| {
+                                        d.get_temp::<u64>(rev_key).unwrap_or(u64::MAX)
+                                    });
+                                    let tex = if cached_rev != self.preview_rev {
                                         let pixels: Vec<Color32> = prev
                                             .data
                                             .iter()
@@ -1660,37 +1752,70 @@ impl BitmapDialog {
                                             cimg,
                                             TextureOptions::NEAREST,
                                         );
-                                        ctx.data_mut(|d| d.insert_temp(tex_key, handle.clone()));
+                                        ctx.data_mut(|d| {
+                                            d.insert_temp(tex_key, handle.clone());
+                                            d.insert_temp(rev_key, self.preview_rev);
+                                        });
                                         handle
-                                    })
-                            };
-                            let max_dim = 220.0_f32;
-                            let asp = (prev.width.max(1) as f32) / (prev.height.max(1) as f32);
-                            let sz = if asp >= 1.0 {
-                                vec2(max_dim, (max_dim / asp).max(32.0))
-                            } else {
-                                vec2((max_dim * asp).max(32.0), max_dim)
-                            };
-                            ui.image((tex.id(), sz));
-                        } else {
-                            ui.label(
-                                RichText::new("No image loaded. Pick a PNG, JPG, or BMP file.")
-                                    .small()
-                                    .weak(),
-                            );
-                        }
-                    });
-                });
+                                    } else {
+                                        ctx.data_mut(|d| d.get_temp::<egui::TextureHandle>(tex_key))
+                                            .unwrap_or_else(|| {
+                                                let pixels: Vec<Color32> = prev
+                                                    .data
+                                                    .iter()
+                                                    .map(|&v| Color32::from_gray(v))
+                                                    .collect();
+                                                let cimg = ColorImage::new(
+                                                    [prev.width, prev.height],
+                                                    pixels,
+                                                );
+                                                let handle = ctx.load_texture(
+                                                    "bitmap_engrave_preview",
+                                                    cimg,
+                                                    TextureOptions::NEAREST,
+                                                );
+                                                ctx.data_mut(|d| {
+                                                    d.insert_temp(tex_key, handle.clone())
+                                                });
+                                                handle
+                                            })
+                                    };
+                                    let max_dim = right_w.min(240.0).max(80.0);
+                                    let asp =
+                                        (prev.width.max(1) as f32) / (prev.height.max(1) as f32);
+                                    let sz = if asp >= 1.0 {
+                                        vec2(max_dim, (max_dim / asp).max(32.0))
+                                    } else {
+                                        vec2((max_dim * asp).max(32.0), max_dim)
+                                    };
+                                    ui.image((tex.id(), sz));
+                                } else {
+                                    ui.label(
+                                        RichText::new(
+                                            "No image loaded. Pick a PNG, JPG, or BMP file.",
+                                        )
+                                        .small()
+                                        .weak(),
+                                    );
+                                }
+                            },
+                        );
+                    },
+                );
 
                 if !self.status_msg.is_empty() {
                     ui.label(RichText::new(&self.status_msg).small().weak());
                 }
 
                 ui.separator();
-                ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let can_add = self.source_gray.is_some();
                     if ui
-                        .add_enabled(can_add, egui::Button::new("Add to drawing"))
+                        .add_enabled(
+                            can_add,
+                            egui::Button::new("Add to drawing")
+                                .min_size(vec2(110.0, MODAL_BTN_HEIGHT)),
+                        )
                         .on_disabled_hover_text("Load a source image first")
                         .clicked()
                     {
@@ -1702,7 +1827,10 @@ impl BitmapDialog {
                             Err(e) => self.status_msg = e,
                         }
                     }
-                    if ui.button("Close").clicked() {
+                    if ui
+                        .add(egui::Button::new("Close").min_size(vec2(76.0, MODAL_BTN_HEIGHT)))
+                        .clicked()
+                    {
                         self.open = false;
                         if matches!(action, BitmapDialogAction::None) {
                             action = BitmapDialogAction::Close;
@@ -1757,6 +1885,7 @@ fn atkinson_dither(src: &GrayImage, threshold: f32) -> GrayImage {
 #[derive(Debug, Clone)]
 pub enum ImportReviewAction {
     None,
+    BrowseFile,
     Accept {
         doc: Option<Document>,
         target_nest: bool,
@@ -1806,15 +1935,36 @@ impl ImportReviewDialog {
         } else {
             format!("Import Repair Review — {}", self.source_label)
         };
+        let (def_sz, max_sz) = modal_bounds(ctx, vec2(580.0, 400.0));
         egui::Window::new(title)
             .collapsible(false)
             .resizable(true)
-            .default_size(vec2(540.0, 380.0))
+            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .default_size(def_sz)
+            .max_size(max_sz)
             .show(ctx, |ui| {
-                ui.label(
-                    RichText::new(format!("{} geometry findings detected.", self.findings_count))
-                        .strong(),
-                );
+                ui.horizontal_wrapped(|ui| {
+                    let browse_lbl = if self.pending_doc.is_none() {
+                        "Browse DXF/SVG..."
+                    } else {
+                        "Choose Another File..."
+                    };
+                    if ui
+                        .add(egui::Button::new(browse_lbl).min_size(vec2(0.0, MODAL_BTN_HEIGHT)))
+                        .clicked()
+                    {
+                        action = ImportReviewAction::BrowseFile;
+                    }
+                    if self.pending_doc.is_some() {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} geometry findings detected.",
+                                self.findings_count
+                            ))
+                            .strong(),
+                        );
+                    }
+                });
                 ui.horizontal_wrapped(|ui| {
                     ui.checkbox(&mut self.options.fix_open, "Close micro-gaps");
                     ui.checkbox(&mut self.options.merge_connected, "Merge open segments");
@@ -1823,12 +1973,38 @@ impl ImportReviewDialog {
                 });
                 ui.separator();
 
-                if let Some(ref rep) = self.report {
+                let scroll_h = (ui.available_height() - 48.0).clamp(120.0, 320.0);
+                if self.pending_doc.is_none() && self.report.is_none() {
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(12.0);
+                            ui.label(RichText::new("No drawing loaded for review.").strong());
+                            ui.label(
+                                RichText::new(
+                                    "Pick a DXF or SVG file to inspect open contours, duplicates, and micro-gaps before importing.",
+                                )
+                                .small()
+                                .weak(),
+                            );
+                            ui.add_space(8.0);
+                            if ui
+                                .add(
+                                    egui::Button::new("Browse DXF/SVG...")
+                                        .min_size(vec2(140.0, MODAL_BTN_HEIGHT)),
+                                )
+                                .clicked()
+                            {
+                                action = ImportReviewAction::BrowseFile;
+                            }
+                            ui.add_space(12.0);
+                        });
+                    });
+                } else if let Some(ref rep) = self.report {
                     if rep.findings.is_empty() {
                         ui.label("No geometry issues found — ready to import cleanly.");
                     } else {
                         egui::ScrollArea::vertical()
-                            .max_height(200.0)
+                            .max_height(scroll_h)
                             .show(ui, |ui| {
                                 egui::Grid::new("import_findings_grid")
                                     .num_columns(4)
@@ -1840,11 +2016,15 @@ impl ImportReviewDialog {
                                         ui.strong("Auto");
                                         ui.end_row();
                                         for f in &rep.findings {
-                                            ui.label(format!("{:?}", f.kind));
+                                            ui.label(humanize_finding_kind(f.kind));
                                             let loc = if f.part_index == usize::MAX {
                                                 format!("T{}", f.contour_index)
                                             } else {
-                                                format!("P{}/C{}", f.part_index + 1, f.contour_index + 1)
+                                                format!(
+                                                    "P{}/C{}",
+                                                    f.part_index + 1,
+                                                    f.contour_index + 1
+                                                )
                                             };
                                             ui.label(RichText::new(loc).monospace().small());
                                             ui.label(&f.message);
@@ -1859,8 +2039,17 @@ impl ImportReviewDialog {
                 }
 
                 ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button("Auto-Repair & Import").clicked() {
+                let has_pending = self.pending_doc.is_some();
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add_enabled(
+                            has_pending,
+                            egui::Button::new("Auto-Repair & Import")
+                                .min_size(vec2(132.0, MODAL_BTN_HEIGHT)),
+                        )
+                        .on_disabled_hover_text("Browse and load a DXF/SVG file first")
+                        .clicked()
+                    {
                         action = ImportReviewAction::Accept {
                             doc: self.pending_doc.take(),
                             target_nest: self.target_nest,
@@ -1869,7 +2058,15 @@ impl ImportReviewDialog {
                         };
                         self.open = false;
                     }
-                    if ui.button("Accept & Import").clicked() {
+                    if ui
+                        .add_enabled(
+                            has_pending,
+                            egui::Button::new("Accept & Import")
+                                .min_size(vec2(112.0, MODAL_BTN_HEIGHT)),
+                        )
+                        .on_disabled_hover_text("Browse and load a DXF/SVG file first")
+                        .clicked()
+                    {
                         action = ImportReviewAction::Accept {
                             doc: self.pending_doc.take(),
                             target_nest: self.target_nest,
@@ -1878,7 +2075,10 @@ impl ImportReviewDialog {
                         };
                         self.open = false;
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui
+                        .add(egui::Button::new("Cancel").min_size(vec2(76.0, MODAL_BTN_HEIGHT)))
+                        .clicked()
+                    {
                         self.pending_doc = None;
                         self.open = false;
                         action = ImportReviewAction::Cancel;
@@ -2017,75 +2217,144 @@ impl PracticeCoachDialog {
         let mut complete_active_title: Option<String> = None;
         let mut advance_next = false;
 
+        let (def_sz, max_sz) = modal_bounds(ctx, vec2(640.0, 440.0));
         egui::Window::new("Practice Coach (Simulator Only — 6 Lessons)")
             .collapsible(false)
             .resizable(true)
-            .default_size(vec2(620.0, 420.0))
+            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .default_size(def_sz)
+            .max_size(max_sz)
             .show(ctx, |ui| {
-                ui.horizontal_top(|ui| {
-                    // Left list: all 6 practice lessons
-                    ui.vertical(|ui| {
-                        ui.set_width(190.0);
-                        ui.strong("Lessons (6)");
-                        for (idx, lesson) in self.service.lessons().iter().enumerate() {
-                            let passed = self
-                                .service
-                                .progress()
-                                .get(lesson.id.as_str())
-                                .is_some_and(|p| p.passed);
-                            let lbl = if passed {
-                                format!("[OK] {}", lesson.title)
-                            } else {
-                                lesson.title.clone()
-                            };
-                            if ui
-                                .selectable_label(self.selected_lesson_idx == idx, lbl)
-                                .clicked()
-                            {
-                                select_lesson =
-                                    Some((idx, lesson.id, lesson.procedure.steps.len()));
-                            }
-                        }
-                    });
-                    ui.separator();
+                let body_h = (ui.available_height() - 56.0).clamp(160.0, 480.0);
+                let total_w = ui.available_width().max(260.0);
+                let overhead = ui.spacing().item_spacing.x * 2.0 + 10.0;
+                let left_w = ((total_w - overhead) * 0.34).clamp(160.0, 210.0);
+                let right_w = (total_w - overhead - left_w).max(180.0);
+                ui.allocate_ui_with_layout(
+                    vec2(total_w, body_h),
+                    Layout::left_to_right(Align::TOP),
+                    |ui| {
+                        // Left list: all 6 practice lessons
+                        ui.allocate_ui_with_layout(
+                            vec2(left_w, body_h),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.set_max_width(left_w);
+                                egui::ScrollArea::vertical()
+                                    .id_salt("practice_lessons_scroll")
+                                    .auto_shrink([false, false])
+                                    .max_width(left_w)
+                                    .max_height(body_h)
+                                    .show(ui, |ui| {
+                                        ui.set_max_width((left_w - 14.0).max(120.0));
+                                        ui.strong("Lessons (6)");
+                                        for (idx, lesson) in
+                                            self.service.lessons().iter().enumerate()
+                                        {
+                                            let passed = self
+                                                .service
+                                                .progress()
+                                                .get(lesson.id.as_str())
+                                                .is_some_and(|p| p.passed);
+                                            let lbl = if passed {
+                                                format!("[OK] {}", lesson.title)
+                                            } else {
+                                                lesson.title.clone()
+                                            };
+                                            if ui
+                                                .selectable_label(
+                                                    self.selected_lesson_idx == idx,
+                                                    lbl,
+                                                )
+                                                .clicked()
+                                            {
+                                                select_lesson = Some((
+                                                    idx,
+                                                    lesson.id,
+                                                    lesson.procedure.steps.len(),
+                                                ));
+                                            }
+                                        }
+                                    });
+                            },
+                        );
+                        ui.separator();
 
-                    // Right pane: active lesson step checklist
-                    ui.vertical(|ui| {
-                        let lessons = self.service.lessons();
-                        let idx = self
-                            .selected_lesson_idx
-                            .min(lessons.len().saturating_sub(1));
-                        if let Some(lesson) = lessons.get(idx) {
-                            ui.heading(&lesson.title);
-                            ui.label(&lesson.summary);
-                            ui.separator();
-                            if self.step_done.len() != lesson.procedure.steps.len() {
-                                self.step_done = vec![false; lesson.procedure.steps.len()];
-                            }
-                            for (si, st) in lesson.procedure.steps.iter().enumerate() {
-                                ui.checkbox(
-                                    &mut self.step_done[si],
-                                    format!("{}. {} — {}", si + 1, st.title, st.text),
-                                );
-                            }
-                            let next_incomplete = self.step_done.iter().position(|&b| !b);
-                            ui.add_space(8.0);
-                            ui.horizontal(|ui| {
-                                if ui.button("Complete Step").clicked() {
-                                    if let Some(pos) = next_incomplete {
-                                        self.step_done[pos] = true;
-                                        self.status_msg = format!("Completed step {}.", pos + 1);
-                                    } else {
-                                        complete_active_title = Some(lesson.title.clone());
-                                    }
-                                }
-                                if ui.button("Next Lesson").clicked() {
-                                    advance_next = true;
-                                }
-                            });
-                        }
-                    });
-                });
+                        // Right pane: active lesson step checklist
+                        ui.allocate_ui_with_layout(
+                            vec2(right_w, body_h),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.set_max_width(right_w);
+                                egui::ScrollArea::vertical()
+                                    .id_salt("practice_steps_scroll")
+                                    .auto_shrink([false, false])
+                                    .max_width(right_w)
+                                    .max_height(body_h)
+                                    .show(ui, |ui| {
+                                        ui.set_max_width((right_w - 14.0).max(120.0));
+                                        let lessons = self.service.lessons();
+                                        let idx = self
+                                            .selected_lesson_idx
+                                            .min(lessons.len().saturating_sub(1));
+                                        if let Some(lesson) = lessons.get(idx) {
+                                            ui.heading(&lesson.title);
+                                            ui.label(&lesson.summary);
+                                            ui.separator();
+                                            if self.step_done.len() != lesson.procedure.steps.len()
+                                            {
+                                                self.step_done =
+                                                    vec![false; lesson.procedure.steps.len()];
+                                            }
+                                            for (si, st) in
+                                                lesson.procedure.steps.iter().enumerate()
+                                            {
+                                                ui.checkbox(
+                                                    &mut self.step_done[si],
+                                                    format!(
+                                                        "{}. {} — {}",
+                                                        si + 1,
+                                                        st.title,
+                                                        st.text
+                                                    ),
+                                                );
+                                            }
+                                            let next_incomplete =
+                                                self.step_done.iter().position(|&b| !b);
+                                            ui.add_space(8.0);
+                                            ui.horizontal_wrapped(|ui| {
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new("Complete Step")
+                                                            .min_size(vec2(0.0, MODAL_BTN_HEIGHT)),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    if let Some(pos) = next_incomplete {
+                                                        self.step_done[pos] = true;
+                                                        self.status_msg =
+                                                            format!("Completed step {}.", pos + 1);
+                                                    } else {
+                                                        complete_active_title =
+                                                            Some(lesson.title.clone());
+                                                    }
+                                                }
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new("Next Lesson")
+                                                            .min_size(vec2(0.0, MODAL_BTN_HEIGHT)),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    advance_next = true;
+                                                }
+                                            });
+                                        }
+                                    });
+                            },
+                        );
+                    },
+                );
 
                 if !self.status_msg.is_empty() {
                     ui.label(RichText::new(&self.status_msg).small().weak());
@@ -2095,7 +2364,7 @@ impl PracticeCoachDialog {
                     let abort_btn =
                         egui::Button::new(RichText::new("Abort").strong().color(Color32::WHITE))
                             .fill(STOP_RED_FILL)
-                            .min_size(vec2(78.0, 28.0));
+                            .min_size(vec2(78.0, MODAL_BTN_HEIGHT));
                     if ui
                         .add(abort_btn)
                         .on_hover_text("Abort practice lesson and halt motion")
@@ -2105,10 +2374,18 @@ impl PracticeCoachDialog {
                         self.open = false;
                         out_action = PracticeCoachAction::Abort;
                     }
-                    if ui.button("Exit Practice").clicked() {
-                        self.open = false;
-                        out_action = PracticeCoachAction::Close;
-                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new("Exit Practice")
+                                    .min_size(vec2(96.0, MODAL_BTN_HEIGHT)),
+                            )
+                            .clicked()
+                        {
+                            self.open = false;
+                            out_action = PracticeCoachAction::Close;
+                        }
+                    });
                 });
             });
 
@@ -2243,10 +2520,13 @@ impl SafetyIoDialog {
             ("Ready (disarmed)", ok_col)
         };
 
+        let (def_sz, max_sz) = modal_bounds(ctx, vec2(520.0, 380.0));
         egui::Window::new("Safety I/O & Interlocks")
             .collapsible(false)
             .resizable(true)
-            .default_size(vec2(520.0, 380.0))
+            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .default_size(def_sz)
+            .max_size(max_sz)
             .show(ctx, |ui| {
                 ui.label("Hardware interlock input mapping and live watchdog status:");
                 ui.separator();
@@ -2298,12 +2578,18 @@ impl SafetyIoDialog {
                     ui.label(RichText::new(&self.status_msg).small().weak());
                 }
                 ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button("Save").clicked() {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add(egui::Button::new("Save").min_size(vec2(76.0, MODAL_BTN_HEIGHT)))
+                        .clicked()
+                    {
                         saved = true;
                         self.status_msg = "Safety I/O mapping saved.".to_string();
                     }
-                    if ui.button("Close").clicked() {
+                    if ui
+                        .add(egui::Button::new("Close").min_size(vec2(76.0, MODAL_BTN_HEIGHT)))
+                        .clicked()
+                    {
                         self.open = false;
                     }
                 });
@@ -2345,10 +2631,13 @@ impl ApiSettingsDialog {
             return false;
         }
         let mut saved = false;
+        let (def_sz, max_sz) = modal_bounds(ctx, vec2(500.0, 320.0));
         egui::Window::new("Automation API & LAN Monitor Settings")
             .collapsible(false)
             .resizable(true)
-            .default_size(vec2(500.0, 320.0))
+            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .default_size(def_sz)
+            .max_size(max_sz)
             .show(ctx, |ui| {
                 ui.checkbox(&mut self.enabled, "Enable HTTP / WebSocket Automation API");
                 egui::Grid::new("api_settings_grid")
@@ -2389,13 +2678,19 @@ impl ApiSettingsDialog {
                     ui.label(RichText::new(&self.status_msg).small().weak());
                 }
                 ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button("Save").clicked() {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add(egui::Button::new("Save").min_size(vec2(76.0, MODAL_BTN_HEIGHT)))
+                        .clicked()
+                    {
                         saved = true;
                         self.status_msg = "API settings saved.".to_string();
                         self.open = false;
                     }
-                    if ui.button("Close").clicked() {
+                    if ui
+                        .add(egui::Button::new("Close").min_size(vec2(76.0, MODAL_BTN_HEIGHT)))
+                        .clicked()
+                    {
                         self.open = false;
                     }
                 });
@@ -2447,10 +2742,13 @@ impl NotifyDialog {
             return false;
         }
         let mut saved = false;
+        let (def_sz, max_sz) = modal_bounds(ctx, vec2(520.0, 380.0));
         egui::Window::new("Notification Settings (ntfy / Webhook / SMTP)")
             .collapsible(false)
             .resizable(true)
-            .default_size(vec2(520.0, 380.0))
+            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .default_size(def_sz)
+            .max_size(max_sz)
             .show(ctx, |ui| {
                 egui::Grid::new("notify_settings_grid")
                     .num_columns(2)
@@ -2500,16 +2798,30 @@ impl NotifyDialog {
                 }
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if ui.button("Send Test Notification").clicked() {
+                    if ui
+                        .add(
+                            egui::Button::new("Send Test Notification")
+                                .min_size(vec2(0.0, MODAL_BTN_HEIGHT)),
+                        )
+                        .clicked()
+                    {
                         self.status_msg = "Queued dry-run test notification.".to_string();
                     }
-                    if ui.button("Save").clicked() {
-                        saved = true;
-                        self.open = false;
-                    }
-                    if ui.button("Close").clicked() {
-                        self.open = false;
-                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(egui::Button::new("Save").min_size(vec2(76.0, MODAL_BTN_HEIGHT)))
+                            .clicked()
+                        {
+                            saved = true;
+                            self.open = false;
+                        }
+                        if ui
+                            .add(egui::Button::new("Close").min_size(vec2(76.0, MODAL_BTN_HEIGHT)))
+                            .clicked()
+                        {
+                            self.open = false;
+                        }
+                    });
                 });
             });
         saved
@@ -2593,10 +2905,13 @@ impl BundleDialog {
         };
         let preview = contents(&preview_sources);
 
+        let (def_sz, max_sz) = modal_bounds(ctx, vec2(520.0, 380.0));
         egui::Window::new("Export Diagnostic Bundle (.zip)")
             .collapsible(false)
             .resizable(true)
-            .default_size(vec2(520.0, 380.0))
+            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .default_size(def_sz)
+            .max_size(max_sz)
             .show(ctx, |ui| {
                 ui.label(
                     "All secrets, Bearer tokens, passwords, home paths, and non-card IPv4 addresses are automatically redacted.",
@@ -2607,7 +2922,7 @@ impl BundleDialog {
                 );
                 ui.separator();
                 egui::ScrollArea::vertical()
-                    .max_height(200.0)
+                    .max_height((ui.available_height() - 56.0).clamp(140.0, 320.0))
                     .show(ui, |ui| {
                         egui::Grid::new("diag_bundle_preview_grid")
                             .num_columns(2)
@@ -2627,11 +2942,20 @@ impl BundleDialog {
                     ui.label(RichText::new(&self.status_msg).small().weak());
                 }
                 ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button("Save Bundle...").clicked() {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new("Save Bundle...")
+                                .min_size(vec2(108.0, MODAL_BTN_HEIGHT)),
+                        )
+                        .clicked()
+                    {
                         request_save = true;
                     }
-                    if ui.button("Close").clicked() {
+                    if ui
+                        .add(egui::Button::new("Close").min_size(vec2(76.0, MODAL_BTN_HEIGHT)))
+                        .clicked()
+                    {
                         self.open = false;
                     }
                 });
@@ -2724,20 +3048,27 @@ impl DiagProgramDialog {
             return None;
         }
         let mut run_program = None;
+        let (def_sz, max_sz) = modal_bounds(ctx, vec2(580.0, 440.0));
         egui::Window::new(self.kind.title())
             .collapsible(false)
             .resizable(true)
-            .default_size(vec2(580.0, 440.0))
+            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .default_size(def_sz)
+            .max_size(max_sz)
             .show(ctx, |ui| {
                 let mut changed = false;
                 match self.kind {
                     DiagProgramKind::Measure => {
                         ui.horizontal_wrapped(|ui| {
                             ui.label("Axis:");
-                            let r = ui.text_edit_singleline(&mut self.measure.axis);
+                            let r = ui.add(
+                                egui::TextEdit::singleline(&mut self.measure.axis)
+                                    .desired_width(60.0),
+                            );
                             r.widget_info(|| {
                                 WidgetInfo::labeled(Role::TextInput, true, "Measurement axis")
                             });
+                            changed |= r.changed();
                             ui.label("Distance:");
                             let dr = ui.add(
                                 egui::DragValue::new(&mut self.measure.distance_mm).suffix(" mm"),
@@ -2883,10 +3214,14 @@ impl DiagProgramDialog {
                     DiagProgramKind::Interferometer => {
                         ui.horizontal_wrapped(|ui| {
                             ui.label("Axis:");
-                            let ar = ui.text_edit_singleline(&mut self.interferometer.axis);
+                            let ar = ui.add(
+                                egui::TextEdit::singleline(&mut self.interferometer.axis)
+                                    .desired_width(60.0),
+                            );
                             ar.widget_info(|| {
                                 WidgetInfo::labeled(Role::TextInput, true, "Interferometer axis")
                             });
+                            changed |= ar.changed();
                             ui.label("Step:");
                             let st = ui.add(
                                 egui::DragValue::new(&mut self.interferometer.step_mm)
@@ -2997,21 +3332,22 @@ impl DiagProgramDialog {
                 }
 
                 ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button("Generate").clicked() {
-                        self.regenerate();
-                    }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
                         .add_enabled(
                             self.generated.is_some(),
-                            egui::Button::new("Run in Simulator"),
+                            egui::Button::new("Run in Simulator")
+                                .min_size(vec2(118.0, MODAL_BTN_HEIGHT)),
                         )
-                        .on_disabled_hover_text("Generate a valid diagnostic program first")
+                        .on_disabled_hover_text("Enter valid diagnostic parameters first")
                         .clicked()
                     {
                         run_program = self.generated.clone();
                     }
-                    if ui.button("Close").clicked() {
+                    if ui
+                        .add(egui::Button::new("Close").min_size(vec2(76.0, MODAL_BTN_HEIGHT)))
+                        .clicked()
+                    {
                         self.open = false;
                     }
                 });
@@ -3035,9 +3371,12 @@ impl PluginManagerDialog {
         if !self.open {
             return;
         }
+        let (def_sz, max_sz) = modal_bounds(ctx, vec2(480.0, 280.0));
         egui::Window::new("Plugin Manager")
             .collapsible(false)
-            .default_size(vec2(480.0, 280.0))
+            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .default_size(def_sz)
+            .max_size(max_sz)
             .show(ctx, |ui| {
                 if self.installed_ids.is_empty() {
                     ui.label("No add-ons installed.");
@@ -3047,9 +3386,14 @@ impl PluginManagerDialog {
                     }
                 }
                 ui.separator();
-                if ui.button("Close").clicked() {
-                    self.open = false;
-                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add(egui::Button::new("Close").min_size(vec2(76.0, MODAL_BTN_HEIGHT)))
+                        .clicked()
+                    {
+                        self.open = false;
+                    }
+                });
             });
     }
 }
@@ -3274,10 +3618,13 @@ impl HelpBrowser {
         }
         let mut nav_target: Option<String> = None;
 
+        let (def_sz, max_sz) = modal_bounds(ctx, vec2(840.0, 620.0));
         egui::Window::new(format!("Offline Help Browser ({} topics)", HELP_DOCS.len()))
             .collapsible(false)
             .resizable(true)
-            .default_size(vec2(840.0, 620.0))
+            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .default_size(def_sz)
+            .max_size(max_sz)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     let can_back = self.history_pos > 0;
@@ -3303,7 +3650,7 @@ impl HelpBrowser {
                     let search_edit = ui.add(
                         egui::TextEdit::singleline(&mut self.search_query)
                             .hint_text("Full-text search across all 23 offline user docs…")
-                            .desired_width((ui.available_width() - 90.0).max(160.0)),
+                            .desired_width((ui.available_width() - 190.0).max(120.0)),
                     );
                     search_edit.widget_info(|| {
                         WidgetInfo::labeled(Role::TextInput, true, "Search help topics")
@@ -3322,45 +3669,77 @@ impl HelpBrowser {
                     })
                     .collect();
 
-                ui.horizontal_top(|ui| {
-                    // Left TOC listing all matching topics (all 23 visible by default)
-                    ui.vertical(|ui| {
-                        ui.set_width(185.0);
-                        egui::ScrollArea::vertical()
-                            .id_salt("help_toc_scroll")
-                            .max_height(490.0)
-                            .show(ui, |ui| {
-                                for doc in &visible_docs {
-                                    let selected = self.active_topic == doc.title;
-                                    if ui.selectable_label(selected, doc.title).clicked() {
-                                        nav_target = Some(doc.filename.to_string());
-                                    }
-                                }
-                                if visible_docs.is_empty() {
-                                    ui.label(RichText::new("No matching topics").small().weak());
-                                }
-                            });
-                    });
-                    ui.separator();
+                let body_h = (ui.available_height() - 44.0).max(200.0);
+                let total_w = ui.available_width().max(320.0);
+                let overhead = ui.spacing().item_spacing.x * 2.0 + 10.0;
+                let left_w = ((total_w - overhead) * 0.25).clamp(155.0, 200.0);
+                let right_w = (total_w - overhead - left_w).max(140.0);
+                ui.allocate_ui_with_layout(
+                    vec2(total_w, body_h),
+                    Layout::left_to_right(Align::TOP),
+                    |ui| {
+                        // Left TOC listing all matching topics (all 23 visible by default)
+                        ui.allocate_ui_with_layout(
+                            vec2(left_w, body_h),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.set_max_width(left_w);
+                                egui::ScrollArea::vertical()
+                                    .id_salt("help_toc_scroll")
+                                    .auto_shrink([false, false])
+                                    .max_width(left_w)
+                                    .max_height(body_h)
+                                    .show(ui, |ui| {
+                                        ui.set_max_width((left_w - 14.0).max(110.0));
+                                        for doc in &visible_docs {
+                                            let selected = self.active_topic == doc.title;
+                                            if ui.selectable_label(selected, doc.title).clicked() {
+                                                nav_target = Some(doc.filename.to_string());
+                                            }
+                                        }
+                                        if visible_docs.is_empty() {
+                                            ui.label(
+                                                RichText::new("No matching topics").small().weak(),
+                                            );
+                                        }
+                                    });
+                            },
+                        );
+                        ui.separator();
 
-                    // Right pane: rich Markdown renderer with clickable cross-topic links
-                    ui.vertical(|ui| {
-                        egui::ScrollArea::vertical()
-                            .id_salt("help_body_scroll")
-                            .max_height(430.0)
-                            .show(ui, |ui| {
-                                if let Some(target) = render_markdown(ui, &self.markdown_source, &q)
-                                {
-                                    nav_target = Some(target);
-                                }
-                            });
-                    });
-                });
+                        // Right pane: rich Markdown renderer with clickable cross-topic links
+                        ui.allocate_ui_with_layout(
+                            vec2(right_w, body_h),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.set_max_width(right_w);
+                                egui::ScrollArea::vertical()
+                                    .id_salt("help_body_scroll")
+                                    .auto_shrink([false, false])
+                                    .max_width(right_w)
+                                    .max_height(body_h)
+                                    .show(ui, |ui| {
+                                        ui.set_max_width((right_w - 14.0).max(120.0));
+                                        if let Some(target) =
+                                            render_markdown(ui, &self.markdown_source, &q)
+                                        {
+                                            nav_target = Some(target);
+                                        }
+                                    });
+                            },
+                        );
+                    },
+                );
 
                 ui.separator();
-                if ui.button("Close").clicked() {
-                    self.open = false;
-                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add(egui::Button::new("Close").min_size(vec2(76.0, MODAL_BTN_HEIGHT)))
+                        .clicked()
+                    {
+                        self.open = false;
+                    }
+                });
             });
 
         if let Some(target) = nav_target {
@@ -3780,11 +4159,13 @@ impl AboutDialog {
         if !self.open {
             return;
         }
+        let (def_sz, max_sz) = modal_bounds(ctx, vec2(460.0, 290.0));
         egui::Window::new("About rslaser")
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
-            .default_size(vec2(460.0, 290.0))
+            .default_size(def_sz)
+            .max_size(max_sz)
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.heading("rslaser v0.1.0");
@@ -3809,7 +4190,10 @@ impl AboutDialog {
                 );
                 ui.separator();
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("Close").clicked() {
+                    if ui
+                        .add(egui::Button::new("Close").min_size(vec2(76.0, MODAL_BTN_HEIGHT)))
+                        .clicked()
+                    {
                         self.open = false;
                     }
                 });
@@ -3850,26 +4234,40 @@ impl UnsavedChangesDialog {
             return None;
         }
         let mut decision = None;
+        let (def_sz, max_sz) = modal_bounds(ctx, vec2(420.0, 160.0));
         egui::Window::new("Unsaved Changes")
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
-            .default_size(vec2(420.0, 160.0))
+            .default_size(def_sz)
+            .max_size(max_sz)
             .show(ctx, |ui| {
                 ui.strong(format!("Save changes to '{}'?", self.document_name));
                 ui.add_space(4.0);
                 ui.label(&self.prompt);
                 ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button("Save Changes").clicked() {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new("Save Changes")
+                                .min_size(vec2(104.0, MODAL_BTN_HEIGHT)),
+                        )
+                        .clicked()
+                    {
                         decision = Some(UnsavedDecision::Save);
                         self.open = false;
                     }
-                    if ui.button("Don't Save").clicked() {
+                    if ui
+                        .add(egui::Button::new("Don't Save").min_size(vec2(92.0, MODAL_BTN_HEIGHT)))
+                        .clicked()
+                    {
                         decision = Some(UnsavedDecision::Discard);
                         self.open = false;
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui
+                        .add(egui::Button::new("Cancel").min_size(vec2(76.0, MODAL_BTN_HEIGHT)))
+                        .clicked()
+                    {
                         decision = Some(UnsavedDecision::Cancel);
                         self.open = false;
                     }
@@ -3898,10 +4296,13 @@ impl LogViewerDialog {
             .cloned()
             .collect();
         let mut do_clear = false;
+        let (def_sz, max_sz) = modal_bounds(ctx, vec2(720.0, 440.0));
         egui::Window::new("Application & Machine Logs")
             .collapsible(false)
             .resizable(true)
-            .default_size(vec2(720.0, 440.0))
+            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .default_size(def_sz)
+            .max_size(max_sz)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label("Filter:");
@@ -3910,17 +4311,23 @@ impl LogViewerDialog {
                             .hint_text("Filter log lines…")
                             .desired_width((ui.available_width() - 220.0).max(140.0)),
                     );
-                    if ui.button("Copy").clicked() {
+                    if ui
+                        .add(egui::Button::new("Copy").min_size(vec2(0.0, MODAL_BTN_HEIGHT)))
+                        .clicked()
+                    {
                         ctx.copy_text(filtered.join("\n"));
                     }
-                    if ui.button("Clear").clicked() {
+                    if ui
+                        .add(egui::Button::new("Clear").min_size(vec2(0.0, MODAL_BTN_HEIGHT)))
+                        .clicked()
+                    {
                         do_clear = true;
                     }
                 });
                 ui.separator();
                 egui::ScrollArea::vertical()
                     .id_salt("log_viewer_scroll")
-                    .max_height((ui.available_height() - 40.0).max(120.0))
+                    .max_height((ui.available_height() - 48.0).max(120.0))
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
                         if filtered.is_empty() {
@@ -3933,7 +4340,10 @@ impl LogViewerDialog {
                     });
                 ui.separator();
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("Close").clicked() {
+                    if ui
+                        .add(egui::Button::new("Close").min_size(vec2(76.0, MODAL_BTN_HEIGHT)))
+                        .clicked()
+                    {
                         self.open = false;
                     }
                 });
@@ -3941,6 +4351,492 @@ impl LogViewerDialog {
         if do_clear {
             log_lines.clear();
         }
+    }
+}
+
+// =============================================================================
+// LeadLinesDialog (Lead-In / Lead-Out Settings with live LeadDiagram preview)
+// =============================================================================
+
+#[derive(Debug, Clone)]
+pub enum LeadLinesAction {
+    None,
+    Apply {
+        lead_in: rslaser_model::LeadParams,
+        lead_out: rslaser_model::LeadParams,
+        selected_only: bool,
+        closed_only: bool,
+        target_outers: bool,
+        target_holes: bool,
+        small_hole_max_mm: Option<f64>,
+        small_hole_lead_len_mm: f64,
+    },
+    Clear {
+        selected_only: bool,
+    },
+    Close,
+}
+
+#[derive(Debug, Clone)]
+pub struct LeadLinesDialog {
+    pub open: bool,
+    pub lead_in: LeadParams,
+    pub lead_out: LeadParams,
+    pub selected_only: bool,
+    /// `0` = All contours, `1` = Outer contours only, `2` = Inner holes only.
+    pub contour_scope: u8,
+    pub closed_only: bool,
+    pub shrink_small_holes: bool,
+    pub small_hole_max_mm: f64,
+    pub small_hole_lead_len_mm: f64,
+    pub preview_inside: bool,
+    pub selected_count: usize,
+    pub total_parts: usize,
+}
+
+impl Default for LeadLinesDialog {
+    fn default() -> Self {
+        Self {
+            open: false,
+            lead_in: LeadParams {
+                kind: 1,
+                angle_deg: 45.0,
+                length: 3.0,
+                radius: 1.0,
+                at_corner: false,
+            },
+            lead_out: LeadParams {
+                kind: 0,
+                angle_deg: 45.0,
+                length: 2.0,
+                radius: 1.0,
+                at_corner: false,
+            },
+            selected_only: true,
+            contour_scope: 0,
+            closed_only: true,
+            shrink_small_holes: false,
+            small_hole_max_mm: 10.0,
+            small_hole_lead_len_mm: 1.5,
+            preview_inside: false,
+            selected_count: 0,
+            total_parts: 0,
+        }
+    }
+}
+
+fn lead_kind_label(kind: i32) -> &'static str {
+    match kind {
+        0 => "None",
+        1 => "Line",
+        2 => "Arc",
+        _ => "Line+Arc",
+    }
+}
+
+fn render_lead_params_grid(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    params: &mut LeadParams,
+    len_fac: f64,
+    len_unit: &str,
+) {
+    let has_lead = params.kind != 0;
+    let uses_angle = params.kind == 1 || params.kind == 3;
+    let uses_radius = params.kind == 2 || params.kind == 3;
+    let suffix = format!(" {len_unit}");
+
+    egui::Grid::new(id_salt)
+        .num_columns(2)
+        .spacing(vec2(12.0, 6.0))
+        .show(ui, |ui| {
+            ui.label("Type:");
+            ui.horizontal_wrapped(|ui| {
+                for (k, lbl) in [(0, "None"), (1, "Line"), (2, "Arc"), (3, "Line+Arc")] {
+                    if ui.selectable_label(params.kind == k, lbl).clicked() {
+                        params.kind = k;
+                    }
+                }
+            });
+            ui.end_row();
+
+            ui.label("Length:");
+            let mut disp_len = params.length * len_fac;
+            let len_r = ui.add_enabled(
+                has_lead,
+                egui::DragValue::new(&mut disp_len)
+                    .range(0.0..=(100.0 * len_fac))
+                    .speed(0.1 * len_fac)
+                    .suffix(&suffix),
+            );
+            if len_r.changed() {
+                params.length = (disp_len / len_fac).max(0.0);
+            }
+            ui.end_row();
+
+            ui.label("Angle (°):");
+            ui.add_enabled(
+                uses_angle,
+                egui::DragValue::new(&mut params.angle_deg)
+                    .range(0.0..=180.0)
+                    .speed(1.0)
+                    .suffix("°"),
+            );
+            ui.end_row();
+
+            ui.label("Radius:");
+            let mut disp_rad = params.radius * len_fac;
+            let rad_r = ui.add_enabled(
+                uses_radius,
+                egui::DragValue::new(&mut disp_rad)
+                    .range((0.05 * len_fac)..=(100.0 * len_fac))
+                    .speed(0.1 * len_fac)
+                    .suffix(&suffix),
+            );
+            if rad_r.changed() {
+                params.radius = (disp_rad / len_fac).max(0.05);
+            }
+            ui.end_row();
+        });
+}
+
+impl LeadLinesDialog {
+    /// Seed the dialog from the document's selected parts (falling back to the first part or defaults).
+    pub fn open_from_document(&mut self, doc: &Document, selected: &[usize]) {
+        self.open = true;
+        self.total_parts = doc.parts.len();
+        let first_sel = selected.iter().copied().find(|&i| i < doc.parts.len());
+        self.selected_count = selected.iter().filter(|&&i| i < doc.parts.len()).count();
+        self.selected_only = self.selected_count > 0;
+        let sample_part = first_sel
+            .and_then(|i| doc.parts.get(i))
+            .or_else(|| doc.parts.first());
+        if let Some(part) = sample_part {
+            self.lead_in = part.craft.lead_in;
+            self.lead_out = part.craft.lead_out;
+            if self.lead_in.radius < 0.05 {
+                self.lead_in.radius = 1.0;
+            }
+            if self.lead_out.radius < 0.05 {
+                self.lead_out.radius = 1.0;
+            }
+        } else {
+            self.lead_in = LeadParams {
+                kind: 1,
+                angle_deg: 45.0,
+                length: 3.0,
+                radius: 1.0,
+                at_corner: false,
+            };
+            self.lead_out = LeadParams {
+                kind: 0,
+                angle_deg: 45.0,
+                length: 2.0,
+                radius: 1.0,
+                at_corner: false,
+            };
+        }
+    }
+
+    /// Render the interactive Lead-In / Lead-Out Settings dialog with live `LeadDiagram` preview.
+    pub fn show_interactive(
+        &mut self,
+        ctx: &egui::Context,
+        units: &UnitsConfig,
+    ) -> LeadLinesAction {
+        if !self.open {
+            return LeadLinesAction::None;
+        }
+        let mut action = LeadLinesAction::None;
+        let (len_fac, len_unit) = if units.length.eq_ignore_ascii_case("in") {
+            (1.0 / 25.4, "in")
+        } else {
+            (1.0, "mm")
+        };
+        let suffix = format!(" {len_unit}");
+        let (def_sz, max_sz) = modal_bounds(ctx, vec2(760.0, 520.0));
+
+        egui::Window::new("Lead-In / Lead-Out Settings")
+            .collapsible(false)
+            .resizable(true)
+            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .default_size(def_sz)
+            .min_size(vec2(560.0_f32.min(max_sz.x), 400.0_f32.min(max_sz.y)))
+            .max_size(max_sz)
+            .show(ctx, |ui| {
+                let body_h = (ui.available_height() - 48.0).clamp(200.0, 580.0);
+                let total_w = ui.available_width().max(320.0);
+                let overhead = ui.spacing().item_spacing.x * 2.0 + 10.0;
+                let left_w = ((total_w - overhead) * 0.56).clamp(240.0, 440.0);
+                let right_w = (total_w - overhead - left_w).max(180.0);
+
+                ui.allocate_ui_with_layout(
+                    vec2(total_w, body_h),
+                    Layout::left_to_right(Align::TOP),
+                    |ui| {
+                        // Left column: Scope, Lead-In, Lead-Out, Small Holes
+                        ui.allocate_ui_with_layout(
+                            vec2(left_w, body_h),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.set_max_width(left_w);
+                                egui::ScrollArea::vertical()
+                                    .id_salt("lead_lines_controls_scroll")
+                                    .auto_shrink([false, false])
+                                    .max_width(left_w)
+                                    .max_height(body_h)
+                                    .show(ui, |ui| {
+                                        ui.set_max_width((left_w - 14.0).max(180.0));
+
+                                        let scope_cell_max_w = (left_w - 96.0).max(140.0);
+                                        ui.strong("Scope");
+                                        egui::Grid::new("lead_scope_grid")
+                                            .num_columns(2)
+                                            .max_col_width(scope_cell_max_w)
+                                            .spacing(vec2(12.0, 6.0))
+                                            .show(ui, |ui| {
+                                                ui.label("Apply to:");
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.set_max_width(scope_cell_max_w);
+                                                    let sel_lbl = if self.selected_count > 0 {
+                                                        format!(
+                                                            "Selected ({})",
+                                                            self.selected_count
+                                                        )
+                                                    } else {
+                                                        "Selected".to_string()
+                                                    };
+                                                    if ui
+                                                        .selectable_label(
+                                                            self.selected_only,
+                                                            sel_lbl,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        self.selected_only = true;
+                                                    }
+                                                    let all_lbl = if self.total_parts > 0 {
+                                                        format!("All ({})", self.total_parts)
+                                                    } else {
+                                                        "All".to_string()
+                                                    };
+                                                    if ui
+                                                        .selectable_label(
+                                                            !self.selected_only,
+                                                            all_lbl,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        self.selected_only = false;
+                                                    }
+                                                });
+                                                ui.end_row();
+
+                                                ui.label("Contours:");
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.set_max_width(scope_cell_max_w);
+                                                    for (code, lbl) in [
+                                                        (0u8, "All"),
+                                                        (1, "Outer"),
+                                                        (2, "Holes"),
+                                                    ] {
+                                                        if ui
+                                                            .selectable_label(
+                                                                self.contour_scope == code,
+                                                                lbl,
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            self.contour_scope = code;
+                                                        }
+                                                    }
+                                                });
+                                                ui.end_row();
+                                            });
+                                        ui.checkbox(
+                                            &mut self.closed_only,
+                                            "Closed contours only",
+                                        );
+
+                                        ui.separator();
+                                        ui.strong("Lead-In");
+                                        render_lead_params_grid(
+                                            ui,
+                                            "lead_in_params_grid",
+                                            &mut self.lead_in,
+                                            len_fac,
+                                            len_unit,
+                                        );
+
+                                        ui.separator();
+                                        ui.strong("Lead-Out");
+                                        render_lead_params_grid(
+                                            ui,
+                                            "lead_out_params_grid",
+                                            &mut self.lead_out,
+                                            len_fac,
+                                            len_unit,
+                                        );
+
+                                        ui.separator();
+                                        ui.strong("Small Holes");
+                                        ui.checkbox(
+                                            &mut self.shrink_small_holes,
+                                            "Shrink leads on small holes",
+                                        );
+                                        egui::Grid::new("lead_small_holes_grid")
+                                            .num_columns(2)
+                                            .spacing(vec2(12.0, 6.0))
+                                            .show(ui, |ui| {
+                                                ui.label("Max hole size:");
+                                                let mut max_disp = self.small_hole_max_mm * len_fac;
+                                                let mr = ui.add_enabled(
+                                                    self.shrink_small_holes,
+                                                    egui::DragValue::new(&mut max_disp)
+                                                        .range((0.5 * len_fac)..=(200.0 * len_fac))
+                                                        .speed(0.5 * len_fac)
+                                                        .suffix(&suffix),
+                                                );
+                                                if mr.changed() {
+                                                    self.small_hole_max_mm =
+                                                        (max_disp / len_fac).max(0.5);
+                                                }
+                                                ui.end_row();
+
+                                                ui.label("Hole lead length:");
+                                                let mut hole_len_disp =
+                                                    self.small_hole_lead_len_mm * len_fac;
+                                                let hr = ui.add_enabled(
+                                                    self.shrink_small_holes,
+                                                    egui::DragValue::new(&mut hole_len_disp)
+                                                        .range(0.0..=(50.0 * len_fac))
+                                                        .speed(0.1 * len_fac)
+                                                        .suffix(&suffix),
+                                                );
+                                                if hr.changed() {
+                                                    self.small_hole_lead_len_mm =
+                                                        (hole_len_disp / len_fac).max(0.0);
+                                                }
+                                                ui.end_row();
+                                            });
+                                    });
+                            },
+                        );
+
+                        ui.separator();
+
+                        // Right column: Live LeadDiagram preview + Outer / Inner hole toggle
+                        ui.allocate_ui_with_layout(
+                            vec2(right_w, body_h),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.set_max_width(right_w);
+                                ui.strong("Live Preview");
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui
+                                        .selectable_label(!self.preview_inside, "Outer")
+                                        .clicked()
+                                    {
+                                        self.preview_inside = false;
+                                    }
+                                    if ui
+                                        .selectable_label(self.preview_inside, "Inner hole")
+                                        .clicked()
+                                    {
+                                        self.preview_inside = true;
+                                    }
+                                });
+                                let mut diagram = LeadDiagram {
+                                    inside: self.preview_inside,
+                                    ..LeadDiagram::default()
+                                };
+                                diagram.set_leads(&self.lead_in, &self.lead_out);
+                                diagram.show(ui);
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Lead-In: {} ({:.2} {len_unit}, {:.0}°, R {:.2} {len_unit})",
+                                        lead_kind_label(self.lead_in.kind),
+                                        self.lead_in.length * len_fac,
+                                        self.lead_in.angle_deg,
+                                        self.lead_in.radius * len_fac,
+                                    ))
+                                    .small()
+                                    .weak(),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Lead-Out: {} ({:.2} {len_unit}, {:.0}°, R {:.2} {len_unit})",
+                                        lead_kind_label(self.lead_out.kind),
+                                        self.lead_out.length * len_fac,
+                                        self.lead_out.angle_deg,
+                                        self.lead_out.radius * len_fac,
+                                    ))
+                                    .small()
+                                    .weak(),
+                                );
+                                if self.shrink_small_holes {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Small holes <= {:.1} {len_unit} -> {:.2} {len_unit}",
+                                            self.small_hole_max_mm * len_fac,
+                                            self.small_hole_lead_len_mm * len_fac,
+                                        ))
+                                        .small()
+                                        .weak(),
+                                    );
+                                }
+                            },
+                        );
+                    },
+                );
+
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new("Clear Leads").min_size(vec2(92.0, MODAL_BTN_HEIGHT)),
+                        )
+                        .clicked()
+                    {
+                        action = LeadLinesAction::Clear {
+                            selected_only: self.selected_only,
+                        };
+                        self.open = false;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let apply_btn = egui::Button::new(
+                            RichText::new("Apply Leads").strong().color(Color32::WHITE),
+                        )
+                        .fill(Color32::from_rgb(0x00, 0x79, 0x6B))
+                        .min_size(vec2(102.0, MODAL_BTN_HEIGHT));
+                        if ui.add(apply_btn).clicked() {
+                            action = LeadLinesAction::Apply {
+                                lead_in: self.lead_in,
+                                lead_out: self.lead_out,
+                                selected_only: self.selected_only,
+                                closed_only: self.closed_only,
+                                target_outers: self.contour_scope != 2,
+                                target_holes: self.contour_scope != 1,
+                                small_hole_max_mm: self
+                                    .shrink_small_holes
+                                    .then_some(self.small_hole_max_mm),
+                                small_hole_lead_len_mm: self.small_hole_lead_len_mm,
+                            };
+                            self.open = false;
+                        }
+                        if ui
+                            .add(egui::Button::new("Cancel").min_size(vec2(76.0, MODAL_BTN_HEIGHT)))
+                            .clicked()
+                        {
+                            action = LeadLinesAction::Close;
+                            self.open = false;
+                        }
+                    });
+                });
+            });
+
+        action
     }
 }
 
@@ -3955,6 +4851,7 @@ pub enum ActiveModal {
     Wizard(WizardKind),
     Bitmap,
     ImportReview,
+    LeadLines,
     PluginManager,
     PluginWorkspace {
         plugin_id: String,
@@ -3981,6 +4878,7 @@ pub struct DialogState {
     pub wizards: Vec<WizardDialog>,
     pub bitmap: BitmapDialog,
     pub import_review: ImportReviewDialog,
+    pub lead_lines: LeadLinesDialog,
     pub plugins: PluginManagerDialog,
     pub help: HelpBrowser,
     pub about: AboutDialog,
@@ -4006,6 +4904,7 @@ impl Default for DialogState {
                 .collect(),
             bitmap: BitmapDialog::default(),
             import_review: ImportReviewDialog::default(),
+            lead_lines: LeadLinesDialog::default(),
             plugins: PluginManagerDialog::default(),
             help: HelpBrowser::default(),
             about: AboutDialog::default(),

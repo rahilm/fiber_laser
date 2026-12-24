@@ -6,7 +6,7 @@ use rslaser_model::{Arc, Contour, LeadParams, Line, Point, Segment, py312_fsum};
 const MIN_LEN: f64 = 0.01;
 
 #[inline]
-pub(crate) fn side_flag(depth: usize, ccw: bool, invert: bool) -> bool {
+pub fn side_flag(depth: usize, ccw: bool, invert: bool) -> bool {
     ((depth & 1) == 0) ^ (!ccw) ^ invert
 }
 
@@ -163,7 +163,7 @@ fn seg_tangent_extrap(seg: &Segment, u: f64) -> Point {
     }
 }
 
-pub(crate) fn start_tangents(c: &Contour, frac: f64, length: Option<f64>) -> (Point, Point) {
+pub fn start_tangents(c: &Contour, frac: f64, length: Option<f64>) -> (Point, Point) {
     if c.segments.is_empty() {
         return (Point::new(1.0, 0.0), Point::new(1.0, 0.0));
     }
@@ -207,7 +207,7 @@ pub(crate) fn start_tangents(c: &Contour, frac: f64, length: Option<f64>) -> (Po
     (t, t)
 }
 
-pub(crate) fn contour_leads(
+pub fn contour_leads(
     c: &Contour,
     lin: &LeadParams,
     lout: &LeadParams,

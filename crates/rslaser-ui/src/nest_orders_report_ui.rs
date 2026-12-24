@@ -7,6 +7,7 @@
 //! - **Production Report** workspace bound directly to `rslaser_diag_report::ledger::Ledger`
 //!   with UTF-8-BOM 24-column CSV and pure-Rust A4 `%PDF-1.4` export hooks.
 
+use crate::icons;
 use crate::plugin_host_ui::{
     PluginHostUiState, render_plugin_panel_inline, show_slot_contribution_pill,
 };
@@ -1683,124 +1684,218 @@ pub fn show_nest_tab(
 
     ctrl.clamp_selected_layout(nest_job.result.layouts.len());
 
-    // Toolbar row 1: Intake / Project / Execution / Handoff
-    ui.horizontal_wrapped(|ui| {
-        if ui.button("Import File...").clicked() {
-            action = Some(NestOrdersReportAction::ImportNestFiles);
-        }
-        if ui.button("Add from Design").clicked() {
-            action = Some(NestOrdersReportAction::AddFromDesign {
-                only_selected: ctrl.only_selected_from_design,
-            });
-        }
-        ui.checkbox(&mut ctrl.only_selected_from_design, "Only selected");
+    let layouts_len = nest_job.result.layouts.len();
+    let open_run_tooltip = if layouts_len > 0 {
+        format!(
+            "Open sheet {} of {} in Run",
+            ctrl.selected_layout_index + 1,
+            layouts_len
+        )
+    } else {
+        "Run Nest first to create a sheet layout".to_string()
+    };
+    let bar_h = 30.0;
+    let use_single_row = ui.available_width() >= 960.0;
 
-        for contrib in nest_import_contribs {
-            let lbl = contrib.workspace.title.clone();
-            let btn = ui.button(&lbl);
-            btn.widget_info({
-                let l = lbl.clone();
-                move || WidgetInfo::labeled(Role::Button, true, l.clone())
-            });
-            if btn.clicked() {
-                action = Some(NestOrdersReportAction::OpenPluginWorkspace {
-                    plugin_id: contrib.plugin_id.clone(),
-                    workspace_id: contrib.workspace.id.clone(),
+    let render_input_and_cta =
+        |ui: &mut egui::Ui,
+         ctrl: &mut NestUiController,
+         action: &mut Option<NestOrdersReportAction>| {
+            let imp_resp = icons::icon_text_button(
+                ui,
+                "file-import",
+                15.0,
+                "Import",
+                tokens.text,
+                vec2(0.0, bar_h),
+                None,
+                None,
+                false,
+            )
+            .on_hover_text("Import local DXF/SVG part files");
+            imp_resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Import"));
+            if imp_resp.clicked() {
+                *action = Some(NestOrdersReportAction::ImportNestFiles);
+            }
+
+            let add_btn = ui
+                .add(egui::Button::new("Add from Design").min_size(vec2(0.0, bar_h)))
+                .on_hover_text("Add parts from the active Design document");
+            if add_btn.clicked() {
+                *action = Some(NestOrdersReportAction::AddFromDesign {
+                    only_selected: ctrl.only_selected_from_design,
                 });
             }
-        }
+            ui.checkbox(&mut ctrl.only_selected_from_design, "Only selected");
 
-        ui.separator();
-        if ui.button("Open Project").clicked() {
-            action = Some(NestOrdersReportAction::OpenNestProject);
-        }
-        if ui.button("Save Project").clicked() {
-            action = Some(NestOrdersReportAction::SaveNestProject { save_as: true });
-        }
-        ui.separator();
-        let layouts_len = nest_job.result.layouts.len();
-        if ctrl.is_running {
-            if ui.button("Cancel").clicked() {
-                action = Some(NestOrdersReportAction::CancelNest);
-            }
-        } else {
-            let can_nest = !nest_job.parts.is_empty();
-            let run_btn =
-                egui::Button::new(RichText::new("Run Nest").strong().color(if can_nest {
-                    tokens.accent_text
-                } else {
-                    tokens.disabled
-                }))
-                .fill(if can_nest {
-                    tokens.accent
-                } else {
-                    tokens.button
+            for contrib in nest_import_contribs {
+                let lbl = contrib.workspace.title.clone();
+                let btn = ui.add(egui::Button::new(&lbl).min_size(vec2(0.0, bar_h)));
+                btn.widget_info({
+                    let l = lbl.clone();
+                    move || WidgetInfo::labeled(Role::Button, true, l.clone())
                 });
+                if btn.clicked() {
+                    *action = Some(NestOrdersReportAction::OpenPluginWorkspace {
+                        plugin_id: contrib.plugin_id.clone(),
+                        workspace_id: contrib.workspace.id.clone(),
+                    });
+                }
+            }
+
+            ui.separator();
+            ui.menu_button("Project v", |ui| {
+                if ui.button("Open Project").clicked() {
+                    *action = Some(NestOrdersReportAction::OpenNestProject);
+                    ui.close();
+                }
+                if ui.button("Save Project").clicked() {
+                    *action = Some(NestOrdersReportAction::SaveNestProject { save_as: true });
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("New Job").clicked() {
+                    ctrl.project_path = None;
+                    ctrl.last_report = None;
+                    ctrl.selected_part_row = None;
+                    ctrl.selected_placement_index = None;
+                    ctrl.dirty = false;
+                    ctrl.status_message.clear();
+                    *action = Some(NestOrdersReportAction::ClearNestParts);
+                    ui.close();
+                }
+            });
+
+            ui.separator();
+            if ctrl.is_running {
+                if ui
+                    .add(egui::Button::new("Cancel").min_size(vec2(72.0, bar_h)))
+                    .clicked()
+                {
+                    *action = Some(NestOrdersReportAction::CancelNest);
+                }
+            } else {
+                let can_nest = !nest_job.parts.is_empty();
+                let run_btn =
+                    egui::Button::new(RichText::new("Run Nest").strong().color(if can_nest {
+                        tokens.accent_text
+                    } else {
+                        tokens.disabled
+                    }))
+                    .fill(if can_nest {
+                        tokens.accent
+                    } else {
+                        tokens.button
+                    })
+                    .min_size(vec2(86.0, bar_h));
+                if ui
+                    .add_enabled(can_nest, run_btn)
+                    .on_disabled_hover_text("Add parts from Design, CAD files, or Orders first")
+                    .clicked()
+                {
+                    *action = Some(NestOrdersReportAction::RunNest);
+                }
+            }
+        };
+
+    let render_results_and_export =
+        |ui: &mut egui::Ui,
+         ctrl: &mut NestUiController,
+         action: &mut Option<NestOrdersReportAction>| {
+            ui.menu_button("Export v", |ui| {
+                if ui
+                    .add_enabled(layouts_len > 0, egui::Button::new("Apply to Design"))
+                    .on_disabled_hover_text("Run Nest first to create a sheet layout")
+                    .clicked()
+                {
+                    *action = Some(NestOrdersReportAction::ApplyToDesign {
+                        layout_index: ctrl.selected_layout_index,
+                    });
+                    ui.close();
+                }
+                if layouts_len == 0 {
+                    let _ = ui
+                        .add_enabled(false, egui::Button::new("Capture remnant"))
+                        .on_disabled_hover_text(
+                            "Run Nest first to compute leftover remnant geometry",
+                        );
+                }
+                if ui
+                    .add_enabled(layouts_len > 0, egui::Button::new("Export Summary PDF"))
+                    .on_disabled_hover_text("Run Nest first to generate a summary PDF")
+                    .clicked()
+                {
+                    *action = Some(NestOrdersReportAction::ExportNestSummaryPdf);
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(layouts_len > 0, egui::Button::new("Export All Sheets"))
+                    .on_hover_text("Export every nested sheet layout (DXF / SVG / PDF)")
+                    .on_disabled_hover_text("Run Nest first to export sheet layouts")
+                    .clicked()
+                {
+                    ctrl.pending_extra_action = Some(NestExtraAction::ExportAllSheets);
+                    ui.close();
+                }
+            });
+
+            if layouts_len > 0
+                && ui
+                    .add(egui::Button::new("Capture remnant").min_size(vec2(0.0, bar_h)))
+                    .on_hover_text("Save leftover remnant polygon from active sheet")
+                    .clicked()
+            {
+                *action = Some(NestOrdersReportAction::CaptureRemnant);
+            }
+
             if ui
-                .add_enabled(can_nest, run_btn)
-                .on_disabled_hover_text("Add parts from Design, CAD files, or Orders first")
+                .add_enabled(
+                    layouts_len > 0,
+                    egui::Button::new("Send to Queue").min_size(vec2(0.0, bar_h)),
+                )
+                .on_disabled_hover_text("Run Nest first before sending sheets to the job queue")
                 .clicked()
             {
-                action = Some(NestOrdersReportAction::RunNest);
+                *action = Some(NestOrdersReportAction::SendAllToQueue);
             }
-        }
-        if ui
-            .add_enabled(layouts_len > 0, egui::Button::new("Apply to Design"))
-            .on_disabled_hover_text("Run Nest first to create a sheet layout")
-            .clicked()
-        {
-            action = Some(NestOrdersReportAction::ApplyToDesign {
-                layout_index: ctrl.selected_layout_index,
-            });
-        }
-        let open_run_lbl = if layouts_len > 0 {
-            format!(
-                "Open sheet {} of {} in Run",
-                ctrl.selected_layout_index + 1,
-                layouts_len
-            )
-        } else {
-            "Open in Run".to_string()
+
+            let open_resp = ui
+                .add_enabled(
+                    layouts_len > 0,
+                    egui::Button::new("Open in Run").min_size(vec2(0.0, bar_h)),
+                )
+                .on_hover_text(&open_run_tooltip)
+                .on_disabled_hover_text("Run Nest first to create a sheet layout");
+            if open_resp.clicked() {
+                *action = Some(NestOrdersReportAction::OpenSheetInRun {
+                    layout_index: ctrl.selected_layout_index,
+                });
+            }
         };
-        if ui
-            .add_enabled(layouts_len > 0, egui::Button::new(open_run_lbl))
-            .on_disabled_hover_text("Run Nest first to create a sheet layout")
-            .clicked()
-        {
-            action = Some(NestOrdersReportAction::OpenSheetInRun {
-                layout_index: ctrl.selected_layout_index,
-            });
-        }
-        if ui
-            .add_enabled(layouts_len > 0, egui::Button::new("Send to Queue"))
-            .on_disabled_hover_text("Run Nest first before sending sheets to the job queue")
-            .clicked()
-        {
-            action = Some(NestOrdersReportAction::SendAllToQueue);
-        }
-        if ui
-            .add_enabled(layouts_len > 0, egui::Button::new("Capture remnant"))
-            .on_disabled_hover_text("Run Nest first to compute leftover remnant geometry")
-            .clicked()
-        {
-            action = Some(NestOrdersReportAction::CaptureRemnant);
-        }
-        if ui
-            .add_enabled(layouts_len > 0, egui::Button::new("Export Summary PDF"))
-            .on_disabled_hover_text("Run Nest first to generate a summary PDF")
-            .clicked()
-        {
-            action = Some(NestOrdersReportAction::ExportNestSummaryPdf);
-        }
-        if ui
-            .add_enabled(layouts_len > 0, egui::Button::new("Export All Sheets"))
-            .on_hover_text("Export every nested sheet layout (DXF / SVG / PDF)")
-            .on_disabled_hover_text("Run Nest first to export sheet layouts")
-            .clicked()
-        {
-            ctrl.pending_extra_action = Some(NestExtraAction::ExportAllSheets);
-        }
-    });
+
+    // Single crisp 32px-tall action bar (wraps gracefully only below 960px)
+    if use_single_row {
+        let bar_w = ui.available_width();
+        ui.allocate_ui_with_layout(
+            vec2(bar_w, 32.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                render_input_and_cta(ui, ctrl, &mut action);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    render_results_and_export(ui, ctrl, &mut action);
+                });
+            },
+        );
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            render_input_and_cta(ui, ctrl, &mut action);
+            ui.separator();
+            render_results_and_export(ui, ctrl, &mut action);
+        });
+    }
 
     if ctrl.is_running {
         ui.add(
@@ -1875,11 +1970,15 @@ pub fn show_nest_tab(
     let wide = ui.available_width() >= 920.0;
     if wide {
         let total_w = ui.available_width();
-        let left_w = (total_w * 0.43).clamp(360.0, 560.0);
-        let right_w = (total_w - left_w - 16.0).max(360.0);
+        let sep_gap = (ui.spacing().item_spacing.x * 2.0 + 14.0).max(30.0);
+        let left_w = (total_w * 0.42)
+            .clamp(340.0, 540.0)
+            .min((total_w - 360.0 - sep_gap).max(300.0));
+        let right_w = (total_w - left_w - sep_gap).max(260.0);
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.set_width(left_w);
+                ui.set_max_width(left_w);
                 egui::ScrollArea::vertical()
                     .id_salt("nest_left_scroll")
                     .auto_shrink([false, false])
@@ -1903,9 +2002,17 @@ pub fn show_nest_tab(
             ui.separator();
             ui.vertical(|ui| {
                 ui.set_width(right_w);
-                if let Some(a) = show_nest_canvas_and_results(ui, ctrl, sheet_view, nest_job) {
-                    action = Some(a);
-                }
+                ui.set_max_width(right_w);
+                egui::ScrollArea::vertical()
+                    .id_salt("nest_right_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if let Some(a) =
+                            show_nest_canvas_and_results(ui, ctrl, sheet_view, nest_job)
+                        {
+                            action = Some(a);
+                        }
+                    });
             });
         });
     } else {
@@ -1957,60 +2064,41 @@ fn show_nest_parts_section(
     });
 
     if nest_job.parts.is_empty() {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new("No parts loaded — import DXF/SVG or add from Design.")
-                    .weak()
-                    .italics(),
-            );
-            if ui.small_button("Add parts from Design").clicked() {
-                action = Some(NestOrdersReportAction::AddFromDesign {
-                    only_selected: false,
-                });
-            }
-            if ui.small_button("Import CAD").clicked() {
-                action = Some(NestOrdersReportAction::ImportNestFiles);
-            }
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_min_width((ui.available_width() - 4.0).max(160.0));
+            ui.vertical_centered(|ui| {
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("No parts added yet. Use Import or Add from Design above.")
+                        .weak()
+                        .italics(),
+                );
+                ui.add_space(10.0);
+            });
         });
         return action;
     }
+
+    let (len_mul, len_unit) = nest_len_factor_unit(&ctrl.units);
+    let mut remove_id: Option<usize> = None;
 
     egui::ScrollArea::horizontal()
         .id_salt("nest_parts_hscroll")
         .show(ui, |ui| {
             egui::Grid::new("nest_parts_table_grid")
+                .num_columns(6)
                 .striped(true)
+                .min_row_height(34.0)
                 .spacing(vec2(8.0, 4.0))
                 .show(ui, |ui| {
-                    ui.strong("");
                     ui.strong("Part");
-                    ui.strong("Size / Area");
                     ui.strong("Qty");
-                    ui.strong("Max");
-                    ui.strong("Prio");
-                    ui.strong("Rotations");
+                    ui.strong("Rot");
+                    ui.strong("In-Hole");
                     ui.strong("Mirror");
-                    ui.strong("In hole");
-                    ui.strong("Status");
                     ui.strong("");
                     ui.end_row();
 
-                    if nest_job.parts.is_empty() {
-                        ui.label("");
-                        ui.label(
-                            RichText::new("No parts loaded — import DXF/SVG or add from Design")
-                                .weak()
-                                .italics(),
-                        );
-                        for _ in 0..9 {
-                            ui.label("");
-                        }
-                        ui.end_row();
-                        return;
-                    }
-
-                    let mut remove_id: Option<usize> = None;
-                    let (len_mul, len_unit) = nest_len_factor_unit(&ctrl.units);
                     for (idx, np) in nest_job.parts.iter_mut().enumerate() {
                         let part_id = np.id;
                         let cached = ctrl.cached_part(np).clone();
@@ -2023,179 +2111,288 @@ fn show_nest_parts_section(
                             .unwrap_or(0);
                         let badge = ctrl.part_order_badge(np);
                         let thumb_col = PART_PALETTE[idx % PART_PALETTE.len()];
+                        let max_q = ctrl
+                            .exec_config
+                            .max_quantity
+                            .get(&part_id)
+                            .copied()
+                            .unwrap_or(0);
+                        let prio_val = ctrl.exec_config.priority.get(&part_id).copied().unwrap_or(0);
+                        let area_txt = if len_unit == "in" {
+                            format!("{:.2} in²", area * len_mul * len_mul)
+                        } else {
+                            format!("{area:.0} mm²")
+                        };
+                        let detail_tip = format!(
+                            "{} · {:.1}×{:.1} {len_unit} · {area_txt} · {holes} hole(s) · Placed {placed}/{}{}{} · Prio {prio_val}",
+                            np.name,
+                            w * len_mul,
+                            h * len_mul,
+                            np.quantity,
+                            if unplaced > 0 {
+                                format!(" ({unplaced} unplaced)")
+                            } else {
+                                String::new()
+                            },
+                            if max_q > 0 {
+                                format!(" · Max {max_q}")
+                            } else {
+                                String::new()
+                            },
+                        );
 
-                        ui.push_id(part_id, |ui| {
-                            // Cached thumbnail (0 earcut calls per frame)
-                            let (tr, tresp) =
-                                ui.allocate_exact_size(vec2(38.0, 28.0), Sense::click());
-                            tresp.widget_info(|| {
-                                WidgetInfo::labeled(
-                                    Role::Image,
-                                    true,
-                                    format!("Thumbnail for {}", np.name),
-                                )
-                            });
-                            paint_cached_part_thumbnail(
-                                &ui.painter_at(tr),
-                                tr,
-                                &cached,
-                                Color32::from_rgb(0x13, 0x17, 0x1C),
-                                thumb_col.linear_multiply(0.45),
-                                thumb_col,
-                                Color32::from_rgb(0xFF, 0xB3, 0x00),
-                            );
-                            if tresp.clicked() {
-                                ctrl.selected_part_row = Some(idx);
-                            }
-
-                            // Name + order-ref badge
-                            ui.vertical(|ui| {
-                                let selected = ctrl.selected_part_row == Some(idx);
-                                if ui.selectable_label(selected, &np.name).clicked() {
+                        // Col 0: Thumbnail + Name + WxH subtitle
+                        ui.push_id(("np_part", part_id), |ui| {
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                let (tr, tresp) =
+                                    ui.allocate_exact_size(vec2(32.0, 24.0), Sense::click());
+                                tresp.widget_info({
+                                    let lbl = format!("Thumbnail for {}", np.name);
+                                    move || WidgetInfo::labeled(Role::Image, true, lbl.clone())
+                                });
+                                paint_cached_part_thumbnail(
+                                    &ui.painter_at(tr),
+                                    tr,
+                                    &cached,
+                                    Color32::from_rgb(0x13, 0x17, 0x1C),
+                                    thumb_col.linear_multiply(0.45),
+                                    thumb_col,
+                                    Color32::from_rgb(0xFF, 0xB3, 0x00),
+                                );
+                                if tresp.clicked() {
                                     ctrl.selected_part_row = Some(idx);
                                 }
-                                if let Some(b) = badge {
-                                    ui.label(RichText::new(b).small().color(tokens.info));
-                                }
-                            });
-
-                            // WxH, area, hole count (unit-aware)
-                            ui.vertical(|ui| {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{:.1}×{:.1} {len_unit}",
+                                ui.vertical(|ui| {
+                                    ui.set_min_width(136.0);
+                                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                                    let selected = ctrl.selected_part_row == Some(idx);
+                                    let name_resp = ui
+                                        .selectable_label(selected, &np.name)
+                                        .on_hover_text(&detail_tip);
+                                    if name_resp.clicked() {
+                                        ctrl.selected_part_row = Some(idx);
+                                    }
+                                    let mut sub = format!(
+                                        "{:.0}×{:.0} {len_unit}",
                                         w * len_mul,
                                         h * len_mul
-                                    ))
-                                    .monospace()
-                                    .small(),
-                                );
-                                let area_txt = if len_unit == "in" {
-                                    format!("{:.2} in² · {holes}h", area * len_mul * len_mul)
-                                } else {
-                                    format!("{:.0} mm² · {holes}h", area)
-                                };
-                                ui.label(RichText::new(area_txt).small().weak());
-                            });
-
-                            // Qty
-                            if ui
-                                .add(egui::DragValue::new(&mut np.quantity).range(1..=10_000))
-                                .changed()
-                            {
-                                ctrl.dirty = true;
-                            }
-
-                            // Max Qty filler cap (0 = none)
-                            let mut max_q = ctrl
-                                .exec_config
-                                .max_quantity
-                                .get(&part_id)
-                                .copied()
-                                .unwrap_or(0);
-                            if ui
-                                .add(
-                                    egui::DragValue::new(&mut max_q)
-                                        .range(0..=10_000)
-                                        .custom_formatter(|v, _| {
-                                            if v <= 0.5 {
-                                                "-".to_string()
-                                            } else {
-                                                format!("{}", v.round_ties_even() as usize)
-                                            }
-                                        }),
-                                )
-                                .changed()
-                            {
-                                if max_q == 0 {
-                                    ctrl.exec_config.max_quantity.remove(&part_id);
-                                } else {
-                                    ctrl.exec_config
-                                        .max_quantity
-                                        .insert(part_id, max_q.max(np.quantity));
-                                }
-                                ctrl.dirty = true;
-                            }
-
-                            // Priority
-                            let prio = ctrl.exec_config.priority.entry(part_id).or_insert(0);
-                            if ui
-                                .add(egui::DragValue::new(prio).range(-100..=100))
-                                .changed()
-                            {
-                                ctrl.dirty = true;
-                            }
-
-                            // Rotations preset
-                            let cur_preset = RotationPreset::from_angles(&np.rotations_deg);
-                            let rot_cb = egui::ComboBox::from_id_salt(("rot_combo", np.id))
-                                .width(78.0)
-                                .selected_text(cur_preset.label())
-                                .show_ui(ui, |ui| {
-                                    for preset in RotationPreset::ALL {
-                                        if ui
-                                            .selectable_label(cur_preset == preset, preset.label())
-                                            .clicked()
-                                        {
-                                            np.rotations_deg = preset.angles();
-                                            ctrl.dirty = true;
-                                        }
+                                    );
+                                    if unplaced > 0 {
+                                        sub.push_str(&format!(" · {unplaced} miss"));
+                                    } else if placed > 0 {
+                                        sub.push_str(&format!(" · {placed}/{}", np.quantity));
+                                    } else if let Some(b) = badge {
+                                        sub.push_str(&format!(" · {b}"));
                                     }
+                                    ui.label(
+                                        RichText::new(sub)
+                                            .small()
+                                            .monospace()
+                                            .color(if unplaced > 0 {
+                                                tokens.warning
+                                            } else {
+                                                tokens.muted
+                                            }),
+                                    )
+                                    .on_hover_text(&detail_tip);
                                 });
-                            rot_cb.response.widget_info({
-                                let lbl =
-                                    format!("Rotation for {} ({})", np.name, cur_preset.label());
-                                move || WidgetInfo::labeled(Role::ComboBox, true, lbl.clone())
                             });
-
-                            // Mirror checkbox
-                            let mir_resp = ui.checkbox(&mut np.allow_mirror, "");
-                            mir_resp.widget_info({
-                                let lbl = format!("Allow mirror {}", np.name);
-                                move || WidgetInfo::labeled(Role::CheckBox, true, lbl.clone())
-                            });
-                            if mir_resp.changed() {
-                                ctrl.dirty = true;
-                            }
-
-                            // Part-in-part / In hole checkbox (uniquely labeled per part for accesskit)
-                            let ih_resp = ui.checkbox(&mut np.allow_in_hole, "");
-                            ih_resp.widget_info({
-                                let lbl = format!("Allow {} inside hole", np.name);
-                                move || WidgetInfo::labeled(Role::CheckBox, true, lbl.clone())
-                            });
-                            if ih_resp.changed() {
-                                ctrl.dirty = true;
-                            }
-
-                            // Placed / unplaced badges
-                            if unplaced > 0 {
-                                ui.label(
-                                    RichText::new(format!("{placed} ok · {unplaced} miss"))
-                                        .small()
-                                        .color(tokens.warning),
-                                );
-                            } else {
-                                ui.label(
-                                    RichText::new(format!("{placed}/{}", np.quantity))
-                                        .monospace()
-                                        .small(),
-                                );
-                            }
-
-                            // Delete button
-                            if ui.small_button("×").on_hover_text("Remove part").clicked() {
-                                remove_id = Some(part_id);
-                            }
                         });
-                        ui.end_row();
-                    }
 
-                    if let Some(pid) = remove_id {
-                        action = Some(NestOrdersReportAction::RemoveNestPart { part_id: pid });
+                        // Col 1: Qty
+                        ui.push_id(("np_qty", part_id), |ui| {
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                if ui
+                                    .add_sized(
+                                        vec2(48.0, 22.0),
+                                        egui::DragValue::new(&mut np.quantity).range(1..=10_000),
+                                    )
+                                    .changed()
+                                {
+                                    ctrl.dirty = true;
+                                }
+                            });
+                        });
+
+                        // Col 2: Rotations preset
+                        ui.push_id(("np_rot", part_id), |ui| {
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                let cur_preset = RotationPreset::from_angles(&np.rotations_deg);
+                                let rot_cb = egui::ComboBox::from_id_salt(("rot_combo", part_id))
+                                    .width(68.0)
+                                    .selected_text(cur_preset.label())
+                                    .show_ui(ui, |ui| {
+                                        for preset in RotationPreset::ALL {
+                                            if ui
+                                                .selectable_label(
+                                                    cur_preset == preset,
+                                                    preset.label(),
+                                                )
+                                                .clicked()
+                                            {
+                                                np.rotations_deg = preset.angles();
+                                                ctrl.dirty = true;
+                                            }
+                                        }
+                                    });
+                                rot_cb.response.widget_info({
+                                    let lbl = format!(
+                                        "Rotation for {} ({})",
+                                        np.name,
+                                        cur_preset.label()
+                                    );
+                                    move || WidgetInfo::labeled(Role::ComboBox, true, lbl.clone())
+                                });
+                            });
+                        });
+
+                        // Col 3: In-Hole checkbox (preserves AccessKit query "in hole" / "In hole")
+                        ui.push_id(("np_inhole", part_id), |ui| {
+                            ui.with_layout(
+                                Layout::centered_and_justified(egui::Direction::LeftToRight),
+                                |ui| {
+                                    let ih_resp = ui
+                                        .checkbox(&mut np.allow_in_hole, "")
+                                        .on_hover_text(
+                                            "Allow nesting this part inside larger holes",
+                                        );
+                                    ih_resp.widget_info({
+                                        let lbl = format!("Allow {} in hole", np.name);
+                                        move || {
+                                            WidgetInfo::labeled(Role::CheckBox, true, lbl.clone())
+                                        }
+                                    });
+                                    if ih_resp.changed() {
+                                        ctrl.dirty = true;
+                                    }
+                                },
+                            );
+                        });
+
+                        // Col 4: Mirror checkbox
+                        ui.push_id(("np_mirror", part_id), |ui| {
+                            ui.with_layout(
+                                Layout::centered_and_justified(egui::Direction::LeftToRight),
+                                |ui| {
+                                    let mir_resp = ui
+                                        .checkbox(&mut np.allow_mirror, "")
+                                        .on_hover_text(
+                                            "Allow mirroring this part during nesting",
+                                        );
+                                    mir_resp.widget_info({
+                                        let lbl = format!("Allow mirror {}", np.name);
+                                        move || {
+                                            WidgetInfo::labeled(Role::CheckBox, true, lbl.clone())
+                                        }
+                                    });
+                                    if mir_resp.changed() {
+                                        ctrl.dirty = true;
+                                    }
+                                },
+                            );
+                        });
+
+                        // Col 5: Delete
+                        ui.push_id(("np_del", part_id), |ui| {
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                let del_resp = ui
+                                    .small_button("×")
+                                    .on_hover_text(format!("Remove {}", np.name));
+                                del_resp.widget_info({
+                                    let lbl = format!("Remove {}", np.name);
+                                    move || WidgetInfo::labeled(Role::Button, true, lbl.clone())
+                                });
+                                if del_resp.clicked() {
+                                    remove_id = Some(part_id);
+                                }
+                            });
+                        });
+
+                        ui.end_row();
                     }
                 });
         });
+
+    if let Some(pid) = remove_id {
+        action = Some(NestOrdersReportAction::RemoveNestPart { part_id: pid });
+    }
+
+    // Selected part detail strip (keeps Max filler cap, Priority, and full metrics editable!)
+    if let Some(sel_idx) = ctrl.selected_part_row
+        && let Some(np) = nest_job.parts.get(sel_idx)
+    {
+        let part_id = np.id;
+        let pname = np.name.clone();
+        let min_q = np.quantity;
+        let (w, h, area, holes) = ctrl.cached_part(np).metrics;
+        let badge = ctrl.part_order_badge(np);
+        ui.add_space(4.0);
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(pname).strong().small());
+                let area_txt = if len_unit == "in" {
+                    format!("{:.2} in²", area * len_mul * len_mul)
+                } else {
+                    format!("{area:.0} mm²")
+                };
+                ui.label(
+                    RichText::new(format!(
+                        "{:.1}×{:.1} {len_unit} · {area_txt} · {holes} hole(s)",
+                        w * len_mul,
+                        h * len_mul
+                    ))
+                    .small()
+                    .weak()
+                    .monospace(),
+                );
+                if let Some(b) = badge {
+                    ui.label(RichText::new(b).small().color(tokens.info));
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Max qty:").small());
+                let mut max_q = ctrl
+                    .exec_config
+                    .max_quantity
+                    .get(&part_id)
+                    .copied()
+                    .unwrap_or(0);
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut max_q)
+                            .range(0..=10_000)
+                            .custom_formatter(|v, _| {
+                                if v <= 0.5 {
+                                    "-".to_string()
+                                } else {
+                                    format!("{}", v.round_ties_even() as usize)
+                                }
+                            }),
+                    )
+                    .on_hover_text("Optional filler cap (0 = disabled)")
+                    .changed()
+                {
+                    if max_q == 0 {
+                        ctrl.exec_config.max_quantity.remove(&part_id);
+                    } else {
+                        ctrl.exec_config
+                            .max_quantity
+                            .insert(part_id, max_q.max(min_q));
+                    }
+                    ctrl.dirty = true;
+                }
+                ui.separator();
+                ui.label(RichText::new("Priority:").small());
+                let prio = ctrl.exec_config.priority.entry(part_id).or_insert(0);
+                if ui
+                    .add(egui::DragValue::new(prio).range(-100..=100))
+                    .changed()
+                {
+                    ctrl.dirty = true;
+                }
+            });
+        });
+    }
 
     action
 }
@@ -2249,66 +2446,91 @@ fn show_nest_stock_section(
         .id_salt("nest_stock_sheets_collapse")
         .default_open(nest_job.result.layouts.is_empty())
         .show(ui, |ui| {
-            egui::Grid::new("nest_sheets_grid")
-                .striped(true)
-                .spacing(vec2(10.0, 4.0))
+            egui::ScrollArea::horizontal()
+                .id_salt("nest_sheets_hscroll")
                 .show(ui, |ui| {
-                    ui.strong("Sheet");
-                    ui.strong("Width mm");
-                    ui.strong("Height mm");
-                    ui.strong("Qty");
-                    ui.strong("Shape");
-                    ui.strong("");
-                    ui.end_row();
-                    let mut remove_sheet_id: Option<usize> = None;
-                    for sh in &mut nest_job.sheets {
-                        let sid = sh.id;
-                        let is_irregular = sh.boundary.is_some() || !sh.holes.is_empty();
-                        ui.push_id(("sheet", sid), |ui| {
-                            ui.label(&sh.name);
-                            if is_irregular {
-                                ui.label(RichText::new(format!("{:.1}", sh.width)).monospace());
-                                ui.label(RichText::new(format!("{:.1}", sh.height)).monospace());
-                            } else {
-                                if ui
-                                    .add(egui::DragValue::new(&mut sh.width).range(50.0..=10_000.0))
-                                    .changed()
-                                {
-                                    ctrl.dirty = true;
+                    let tokens = ThemeTokens::for_theme(current_theme_from_ctx(ui.ctx()));
+                    egui::Grid::new("nest_sheets_grid")
+                        .num_columns(6)
+                        .striped(true)
+                        .spacing(vec2(10.0, 4.0))
+                        .show(ui, |ui| {
+                            ui.strong("Sheet");
+                            ui.strong("Width mm");
+                            ui.strong("Height mm");
+                            ui.strong("Qty");
+                            ui.strong("Shape");
+                            ui.strong("");
+                            ui.end_row();
+                            let mut remove_sheet_id: Option<usize> = None;
+                            for sh in &mut nest_job.sheets {
+                                let sid = sh.id;
+                                let is_irregular = sh.boundary.is_some() || !sh.holes.is_empty();
+                                ui.push_id(("sh_name", sid), |ui| {
+                                    ui.label(&sh.name);
+                                });
+                                if is_irregular {
+                                    ui.label(RichText::new(format!("{:.1}", sh.width)).monospace());
+                                    ui.label(
+                                        RichText::new(format!("{:.1}", sh.height)).monospace(),
+                                    );
+                                } else {
+                                    ui.push_id(("sh_w", sid), |ui| {
+                                        if ui
+                                            .add(
+                                                egui::DragValue::new(&mut sh.width)
+                                                    .range(50.0..=10_000.0),
+                                            )
+                                            .changed()
+                                        {
+                                            ctrl.dirty = true;
+                                        }
+                                    });
+                                    ui.push_id(("sh_h", sid), |ui| {
+                                        if ui
+                                            .add(
+                                                egui::DragValue::new(&mut sh.height)
+                                                    .range(50.0..=6_000.0),
+                                            )
+                                            .changed()
+                                        {
+                                            ctrl.dirty = true;
+                                        }
+                                    });
                                 }
-                                if ui
-                                    .add(egui::DragValue::new(&mut sh.height).range(50.0..=6_000.0))
-                                    .changed()
-                                {
-                                    ctrl.dirty = true;
+                                ui.push_id(("sh_qty", sid), |ui| {
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(&mut sh.quantity)
+                                                .range(1..=10_000),
+                                        )
+                                        .changed()
+                                    {
+                                        ctrl.dirty = true;
+                                    }
+                                });
+                                if is_irregular {
+                                    ui.label(
+                                        RichText::new(format!("Remnant ({}h)", sh.holes.len()))
+                                            .small()
+                                            .color(tokens.info),
+                                    );
+                                } else {
+                                    ui.label(RichText::new("Rect").small().weak());
                                 }
+                                ui.push_id(("sh_rm", sid), |ui| {
+                                    if ui.small_button("×").on_hover_text("Remove sheet").clicked()
+                                    {
+                                        remove_sheet_id = Some(sid);
+                                    }
+                                });
+                                ui.end_row();
                             }
-                            if ui
-                                .add(egui::DragValue::new(&mut sh.quantity).range(1..=10_000))
-                                .changed()
-                            {
-                                ctrl.dirty = true;
-                            }
-                            if is_irregular {
-                                let tokens =
-                                    ThemeTokens::for_theme(current_theme_from_ctx(ui.ctx()));
-                                ui.label(
-                                    RichText::new(format!("Remnant ({}h)", sh.holes.len()))
-                                        .small()
-                                        .color(tokens.info),
-                                );
-                            } else {
-                                ui.label(RichText::new("Rect").small().weak());
-                            }
-                            if ui.small_button("×").on_hover_text("Remove sheet").clicked() {
-                                remove_sheet_id = Some(sid);
+                            if let Some(sid) = remove_sheet_id {
+                                action =
+                                    Some(NestOrdersReportAction::RemoveSheet { sheet_id: sid });
                             }
                         });
-                        ui.end_row();
-                    }
-                    if let Some(sid) = remove_sheet_id {
-                        action = Some(NestOrdersReportAction::RemoveSheet { sheet_id: sid });
-                    }
                 });
         });
 
@@ -2394,12 +2616,15 @@ fn show_nest_stock_section(
     });
     if ctrl.show_options {
         egui::Frame::group(ui.style()).show(ui, |ui| {
+            let (len_mul, len_unit) = nest_len_factor_unit(&ctrl.units);
+            let len_suffix = format!(" {len_unit}");
             egui::Grid::new("nest_options_grid")
-                .num_columns(4)
-                .spacing(vec2(10.0, 4.0))
+                .num_columns(2)
+                .spacing(vec2(12.0, 5.0))
                 .show(ui, |ui| {
                     ui.label("Engine");
                     let eng_cb = egui::ComboBox::from_id_salt("nest_engine_cb")
+                        .width(120.0)
                         .selected_text(match ctrl.exec_config.engine {
                             NestEngineKind::Jagua => "jagua-rs",
                             NestEngineKind::FftBlf => "FFT BLF",
@@ -2419,8 +2644,11 @@ fn show_nest_stock_section(
                     eng_cb.response.widget_info(|| {
                         WidgetInfo::labeled(Role::ComboBox, true, "Nesting engine")
                     });
+                    ui.end_row();
+
                     ui.label("Gravity");
                     let grav_cb = egui::ComboBox::from_id_salt("nest_gravity_cb")
+                        .width(120.0)
                         .selected_text(format!("{:?}", ctrl.exec_config.gravity))
                         .show_ui(ui, |ui| {
                             for g in [
@@ -2442,8 +2670,6 @@ fn show_nest_stock_section(
                     });
                     ui.end_row();
 
-                    let (len_mul, len_unit) = nest_len_factor_unit(&ctrl.units);
-                    let len_suffix = format!(" {len_unit}");
                     ui.label("Spacing");
                     let mut disp_spacing = ctrl.exec_config.options.spacing_mm * len_mul;
                     if ui
@@ -2458,6 +2684,8 @@ fn show_nest_stock_section(
                         ctrl.exec_config.options.spacing_mm =
                             (disp_spacing / len_mul).clamp(0.0, 100.0);
                     }
+                    ui.end_row();
+
                     ui.label("Margin");
                     let mut disp_margin = ctrl.exec_config.options.margin_mm * len_mul;
                     if ui
@@ -2481,6 +2709,8 @@ fn show_nest_stock_section(
                             .speed(0.5)
                             .suffix(" s"),
                     );
+                    ui.end_row();
+
                     ui.checkbox(&mut ctrl.exec_config.grain_lock, "Grain lock");
                     let ga_cb = egui::ComboBox::from_id_salt("nest_grain_axis_cb")
                         .width(64.0)
@@ -2516,8 +2746,11 @@ fn show_nest_stock_section(
                     {
                         ctrl.exec_config.kerf_mm = (disp_kerf / len_mul).clamp(0.0, 5.0);
                     }
+                    ui.end_row();
+
                     ui.label("Skeleton cut");
                     let scrap_cb = egui::ComboBox::from_id_salt("nest_scrap_cb")
+                        .width(100.0)
                         .selected_text(format!("{:?}", ctrl.exec_config.scrap_cut))
                         .show_ui(ui, |ui| {
                             ui.selectable_value(
@@ -2541,6 +2774,21 @@ fn show_nest_stock_section(
                     });
                     ui.end_row();
 
+                    ui.label("Scrap pitch");
+                    let mut disp_pitch = ctrl.exec_config.scrap_pitch_mm * len_mul;
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut disp_pitch)
+                                .range((10.0 * len_mul)..=(2000.0 * len_mul))
+                                .suffix(len_suffix.as_str()),
+                        )
+                        .changed()
+                    {
+                        ctrl.exec_config.scrap_pitch_mm =
+                            (disp_pitch / len_mul).clamp(10.0, 2000.0);
+                    }
+                    ui.end_row();
+
                     ui.checkbox(&mut ctrl.exec_config.remnant_cut, "Remnant cut");
                     let mut disp_rem_w = ctrl.exec_config.remnant_min_width_mm * len_mul;
                     if ui
@@ -2554,19 +2802,6 @@ fn show_nest_stock_section(
                     {
                         ctrl.exec_config.remnant_min_width_mm =
                             (disp_rem_w / len_mul).clamp(10.0, 2000.0);
-                    }
-                    ui.label("Scrap pitch");
-                    let mut disp_pitch = ctrl.exec_config.scrap_pitch_mm * len_mul;
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut disp_pitch)
-                                .range((10.0 * len_mul)..=(2000.0 * len_mul))
-                                .suffix(len_suffix.as_str()),
-                        )
-                        .changed()
-                    {
-                        ctrl.exec_config.scrap_pitch_mm =
-                            (disp_pitch / len_mul).clamp(10.0, 2000.0);
                     }
                     ui.end_row();
                 });
@@ -3333,30 +3568,76 @@ pub fn show_orders_tab(
 
     // Material × thickness group selector chips (direct single-click AccessKit buttons!)
     let groups = orders.book.group_by_material_thickness();
-    ui.horizontal_wrapped(|ui| {
-        ui.strong("Material × thickness:");
-        let all_lbl = format!("All groups ({})", orders.book.lines().len());
-        if ui
-            .selectable_label(orders.selected_group.is_none(), &all_lbl)
-            .clicked()
-        {
-            orders.selected_group = None;
-            orders.selected_ids.clear();
-        }
-        for (key, lines) in &groups {
-            let disp_mat = lines
-                .first()
-                .map(|l| l.material.trim())
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&key.0);
-            let lbl = format!("{disp_mat} · {} mm ({})", key.1, lines.len());
-            let selected = orders.selected_group.as_ref() == Some(key);
-            if ui.selectable_label(selected, &lbl).clicked() {
-                orders.selected_group = Some(key.clone());
+    let filter_avail = ui.available_width();
+    if filter_avail >= 520.0 {
+        ui.horizontal(|ui| {
+            let chips_w = (filter_avail - 130.0).max(200.0);
+            ui.allocate_ui_with_layout(
+                vec2(chips_w, 26.0),
+                Layout::left_to_right(Align::Center).with_main_wrap(true),
+                |ui| {
+                    ui.strong("Material × thickness:");
+                    let all_lbl = format!("All groups ({})", orders.book.lines().len());
+                    if ui
+                        .selectable_label(orders.selected_group.is_none(), &all_lbl)
+                        .clicked()
+                    {
+                        orders.selected_group = None;
+                        orders.selected_ids.clear();
+                    }
+                    for (key, lines) in &groups {
+                        let disp_mat = lines
+                            .first()
+                            .map(|l| l.material.trim())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&key.0);
+                        let lbl = format!("{disp_mat} · {} mm ({})", key.1, lines.len());
+                        let selected = orders.selected_group.as_ref() == Some(key);
+                        if ui.selectable_label(selected, &lbl).clicked() {
+                            orders.selected_group = Some(key.clone());
+                            orders.selected_ids.clear();
+                        }
+                    }
+                },
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let can_send = !orders.lines_for_nest().is_empty();
+                if ui
+                    .add_enabled(
+                        can_send,
+                        egui::Button::new(RichText::new("Send to Nest").strong()),
+                    )
+                    .on_disabled_hover_text("Add or import at least one order line with geometry")
+                    .clicked()
+                {
+                    action = Some(NestOrdersReportAction::SendOrdersToNest);
+                }
+            });
+        });
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("Material × thickness:");
+            let all_lbl = format!("All groups ({})", orders.book.lines().len());
+            if ui
+                .selectable_label(orders.selected_group.is_none(), &all_lbl)
+                .clicked()
+            {
+                orders.selected_group = None;
                 orders.selected_ids.clear();
             }
-        }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            for (key, lines) in &groups {
+                let disp_mat = lines
+                    .first()
+                    .map(|l| l.material.trim())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&key.0);
+                let lbl = format!("{disp_mat} · {} mm ({})", key.1, lines.len());
+                let selected = orders.selected_group.as_ref() == Some(key);
+                if ui.selectable_label(selected, &lbl).clicked() {
+                    orders.selected_group = Some(key.clone());
+                    orders.selected_ids.clear();
+                }
+            }
             let can_send = !orders.lines_for_nest().is_empty();
             if ui
                 .add_enabled(
@@ -3369,7 +3650,7 @@ pub fn show_orders_tab(
                 action = Some(NestOrdersReportAction::SendOrdersToNest);
             }
         });
-    });
+    }
 
     ui.separator();
 
@@ -3389,147 +3670,166 @@ pub fn show_orders_tab(
     let mut finish_edit = false;
     let mut start_edit: Option<OrderLine> = None;
 
-    egui::ScrollArea::both()
-        .id_salt("orders_table_scroll")
-        .show(ui, |ui| {
-            egui::Grid::new("orders_book_grid")
-                .striped(true)
-                .spacing(vec2(10.0, 4.0))
-                .show(ui, |ui| {
-                    ui.strong("");
-                    ui.strong("Order Ref");
-                    ui.strong("Customer");
-                    ui.strong("File");
-                    ui.strong("Material");
-                    ui.strong("Thickness mm");
-                    ui.strong("Qty");
-                    ui.strong("Progress");
-                    ui.strong("Priority");
-                    ui.strong("Due Date");
-                    ui.strong("Status");
-                    ui.strong("");
-                    ui.end_row();
-
-                    if orders.book.lines().is_empty() {
-                        ui.label("");
-                        ui.label(
-                            RichText::new("No orders loaded — import CSV or add CAD files")
-                                .weak()
-                                .italics(),
-                        );
-                        for _ in 0..10 {
-                            ui.label("");
-                        }
+    if orders.book.lines().is_empty() {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_min_width((ui.available_width() - 4.0).max(200.0));
+            ui.vertical_centered(|ui| {
+                ui.add_space(18.0);
+                ui.label(
+                    RichText::new("No orders loaded — import CSV or add CAD files above.")
+                        .weak()
+                        .italics(),
+                );
+                ui.add_space(18.0);
+            });
+        });
+    } else if indices.is_empty() {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_min_width((ui.available_width() - 4.0).max(200.0));
+            ui.vertical_centered(|ui| {
+                ui.add_space(14.0);
+                ui.label(RichText::new("No orders match the active filter.").weak());
+                ui.add_space(14.0);
+            });
+        });
+    } else {
+        egui::ScrollArea::both()
+            .id_salt("orders_table_scroll")
+            .show(ui, |ui| {
+                egui::Grid::new("orders_book_grid")
+                    .num_columns(12)
+                    .striped(true)
+                    .min_row_height(26.0)
+                    .spacing(vec2(12.0, 4.0))
+                    .show(ui, |ui| {
+                        ui.strong("");
+                        ui.strong("Order Ref");
+                        ui.strong("Customer");
+                        ui.strong("File");
+                        ui.strong("Material");
+                        ui.strong("Thickness mm");
+                        ui.strong("Qty");
+                        ui.strong("Progress");
+                        ui.strong("Priority");
+                        ui.strong("Due Date");
+                        ui.strong("Status");
+                        ui.strong("");
                         ui.end_row();
-                        return;
-                    }
-                    if indices.is_empty() {
-                        ui.label("");
-                        ui.label(RichText::new("No orders match the active filter.").weak());
-                        for _ in 0..10 {
-                            ui.label("");
-                        }
-                        ui.end_row();
-                        return;
-                    }
 
-                    for idx in indices {
-                        let line = orders.book.lines()[idx].clone();
-                        let line_id = line.id.clone();
-                        let done = orders.completed_counts.get(&line_id).copied().unwrap_or(0);
-                        let is_editing = orders.editing_id.as_deref() == Some(&line_id);
-                        let mut is_sel = orders.selected_ids.contains(&line_id);
+                        for idx in indices {
+                            let line = orders.book.lines()[idx].clone();
+                            let line_id = line.id.clone();
+                            let done = orders.completed_counts.get(&line_id).copied().unwrap_or(0);
+                            let is_editing = orders.editing_id.as_deref() == Some(&line_id);
+                            let mut is_sel = orders.selected_ids.contains(&line_id);
 
-                        ui.push_id(&line_id, |ui| {
-                            if ui.checkbox(&mut is_sel, "").changed() {
-                                if is_sel {
-                                    orders.selected_ids.insert(line_id.clone());
-                                } else {
-                                    orders.selected_ids.remove(&line_id);
+                            // Col 0: Selection checkbox
+                            ui.push_id((&line_id, 0u8), |ui| {
+                                if ui.checkbox(&mut is_sel, "").changed() {
+                                    if is_sel {
+                                        orders.selected_ids.insert(line_id.clone());
+                                    } else {
+                                        orders.selected_ids.remove(&line_id);
+                                    }
                                 }
-                            }
+                            });
 
                             if is_editing && let Some(ref mut draft) = orders.edit_draft {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut draft.order_ref)
-                                        .desired_width(86.0),
-                                );
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut draft.customer)
-                                        .desired_width(96.0),
-                                );
+                                // Col 1: Order Ref
+                                ui.push_id((&line_id, 1u8), |ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut draft.order_ref)
+                                            .desired_width(86.0),
+                                    );
+                                });
+                                // Col 2: Customer
+                                ui.push_id((&line_id, 2u8), |ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut draft.customer)
+                                            .desired_width(96.0),
+                                    );
+                                });
+                                // Col 3: File
                                 ui.label(file_basename(&line.file));
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut draft.material)
-                                        .desired_width(72.0),
-                                );
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut draft.thickness_text)
-                                        .desired_width(56.0),
-                                );
+                                // Col 4: Material
+                                ui.push_id((&line_id, 4u8), |ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut draft.material)
+                                            .desired_width(78.0),
+                                    );
+                                });
+                                // Col 5: Thickness
+                                ui.push_id((&line_id, 5u8), |ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut draft.thickness_text)
+                                            .desired_width(56.0),
+                                    );
+                                });
                             } else {
+                                // Col 1: Order Ref
                                 ui.label(&line.order_ref);
+                                // Col 2: Customer
                                 ui.label(&line.customer);
+                                // Col 3: File
                                 ui.label(file_basename(&line.file))
                                     .on_hover_text(format!("{} ({})", line.file, line.material));
-                                let group_idx = groups
-                                    .keys()
-                                    .position(|k| {
-                                        k.0 == line.material.trim().to_ascii_lowercase()
-                                            && (k.1.parse::<f64>().unwrap_or(-1.0)
-                                                - line.thickness_mm)
-                                                .abs()
-                                                < 0.01
-                                    })
-                                    .map(|i| i + 1)
-                                    .unwrap_or(0);
-                                ui.label(
-                                    RichText::new(if group_idx > 0 {
-                                        format!("G{group_idx}")
-                                    } else {
-                                        "-".to_string()
-                                    })
-                                    .monospace()
-                                    .small(),
-                                )
-                                .on_hover_text(&line.material);
+                                // Col 4: Material (real material name!)
+                                let mat_disp = if line.material.trim().is_empty() {
+                                    "—"
+                                } else {
+                                    line.material.trim()
+                                };
+                                ui.label(mat_disp);
+                                // Col 5: Thickness
                                 ui.label(
                                     RichText::new(format!("{:.2}", line.thickness_mm)).monospace(),
                                 );
                             }
 
-                            let mut qty = line.quantity;
-                            if ui
-                                .add(egui::DragValue::new(&mut qty).range(1..=100_000))
-                                .changed()
-                            {
-                                let mut upd = line.clone();
-                                upd.quantity = qty;
-                                pending_update = Some(upd);
-                            }
+                            // Col 6: Qty
+                            ui.push_id((&line_id, 6u8), |ui| {
+                                let mut qty = line.quantity;
+                                if ui
+                                    .add(egui::DragValue::new(&mut qty).range(1..=100_000))
+                                    .changed()
+                                {
+                                    let mut upd = line.clone();
+                                    upd.quantity = qty;
+                                    pending_update = Some(upd);
+                                }
+                            });
 
+                            // Col 7: Progress
                             ui.label(
                                 RichText::new(format!("{done} / {}", line.quantity)).monospace(),
                             );
 
-                            let mut prio = line.priority;
-                            if ui
-                                .add(egui::DragValue::new(&mut prio).range(-10..=10))
-                                .changed()
-                            {
-                                let mut upd = line.clone();
-                                upd.priority = prio;
-                                pending_update = Some(upd);
-                            }
+                            // Col 8: Priority
+                            ui.push_id((&line_id, 8u8), |ui| {
+                                let mut prio = line.priority;
+                                if ui
+                                    .add(egui::DragValue::new(&mut prio).range(-10..=10))
+                                    .changed()
+                                {
+                                    let mut upd = line.clone();
+                                    upd.priority = prio;
+                                    pending_update = Some(upd);
+                                }
+                            });
 
+                            // Col 9: Due Date
                             if is_editing && let Some(ref mut draft) = orders.edit_draft {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut draft.due).desired_width(86.0),
-                                );
+                                ui.push_id((&line_id, 9u8), |ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut draft.due)
+                                            .desired_width(86.0),
+                                    );
+                                });
                             } else {
                                 ui.label(&line.due);
                             }
 
+                            // Col 10: Status
                             let status_lbl = if done >= line.quantity && line.quantity > 0 {
                                 "Done"
                             } else if done > 0 {
@@ -3543,38 +3843,48 @@ pub fn show_orders_tab(
                             };
                             ui.label(status_lbl);
 
-                            if is_editing {
-                                if ui.small_button("Save").clicked() {
-                                    if let Some(ref draft) = orders.edit_draft {
-                                        let mut upd = line.clone();
-                                        upd.order_ref = draft.order_ref.trim().to_string();
-                                        upd.customer = draft.customer.trim().to_string();
-                                        upd.material = draft.material.trim().to_string();
-                                        if let Ok(thk) = draft
-                                            .thickness_text
-                                            .trim()
-                                            .replace(',', ".")
-                                            .parse::<f64>()
-                                            && thk.is_finite()
-                                            && thk > 0.0
-                                        {
-                                            upd.thickness_mm = thk;
+                            // Col 11: Actions
+                            ui.push_id((&line_id, 11u8), |ui| {
+                                if is_editing {
+                                    ui.horizontal(|ui| {
+                                        if ui.small_button("Save").clicked() {
+                                            if let Some(ref draft) = orders.edit_draft {
+                                                let mut upd = line.clone();
+                                                upd.order_ref = draft.order_ref.trim().to_string();
+                                                upd.customer = draft.customer.trim().to_string();
+                                                upd.material = draft.material.trim().to_string();
+                                                if let Ok(thk) = draft
+                                                    .thickness_text
+                                                    .trim()
+                                                    .replace(',', ".")
+                                                    .parse::<f64>()
+                                                    && thk.is_finite()
+                                                    && thk > 0.0
+                                                {
+                                                    upd.thickness_mm = thk;
+                                                }
+                                                upd.due = draft.due.trim().to_string();
+                                                upd.notes = draft.notes.trim().to_string();
+                                                upd.recognition =
+                                                    draft.recognition.trim().to_string();
+                                                pending_update = Some(upd);
+                                            }
+                                            finish_edit = true;
                                         }
-                                        upd.due = draft.due.trim().to_string();
-                                        upd.notes = draft.notes.trim().to_string();
-                                        upd.recognition = draft.recognition.trim().to_string();
-                                        pending_update = Some(upd);
-                                    }
-                                    finish_edit = true;
+                                        if ui.small_button("Cancel").clicked() {
+                                            finish_edit = true;
+                                        }
+                                    });
+                                } else if ui.small_button("Edit").clicked() {
+                                    start_edit = Some(line.clone());
                                 }
-                            } else if ui.small_button("Edit").clicked() {
-                                start_edit = Some(line.clone());
-                            }
-                        });
-                        ui.end_row();
-                    }
-                });
-        });
+                            });
+
+                            ui.end_row();
+                        }
+                    });
+            });
+    }
 
     if let Some(upd) = pending_update {
         update_order_line(&mut orders.book, upd);
@@ -3639,11 +3949,18 @@ pub fn show_approval_panel(
     });
 
     if pending_ids.is_empty() {
-        ui.label(
-            RichText::new("No pending intake submissions")
-                .weak()
-                .italics(),
-        );
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_min_width((ui.available_width() - 4.0).max(180.0));
+            ui.vertical_centered(|ui| {
+                ui.add_space(12.0);
+                ui.label(
+                    RichText::new("No pending intake submissions")
+                        .weak()
+                        .italics(),
+                );
+                ui.add_space(12.0);
+            });
+        });
         if !approval.status_message.is_empty() {
             ui.label(RichText::new(&approval.status_message).small().weak());
         }
@@ -3681,8 +3998,10 @@ pub fn show_approval_panel(
             .id_salt("approval_full_scroll")
             .show(ui, |ui| {
                 egui::Grid::new("approval_inbox_grid")
+                    .num_columns(7)
                     .striped(true)
-                    .spacing(vec2(10.0, 6.0))
+                    .min_row_height(36.0)
+                    .spacing(vec2(12.0, 6.0))
                     .show(ui, |ui| {
                         ui.strong("Preview");
                         ui.strong("Job / File");
@@ -3698,7 +4017,7 @@ pub fn show_approval_panel(
                             let fname = file_basename(&entry.file_path.to_string_lossy());
                             let cached_thumb = approval.ensure_thumb_geom(entry).cloned();
 
-                            ui.push_id(id, |ui| {
+                            ui.push_id(("ap_thumb", id), |ui| {
                                 let (tr, _) =
                                     ui.allocate_exact_size(vec2(48.0, 32.0), Sense::hover());
                                 if let Some(ref cached) = cached_thumb {
@@ -3718,28 +4037,30 @@ pub fn show_approval_panel(
                                         Color32::from_rgb(0x1A, 0x1E, 0x24),
                                     );
                                 }
+                            });
 
+                            ui.push_id(("ap_name", id), |ui| {
                                 let lbl = format!("{} ({fname})", entry.name);
                                 if ui.selectable_label(is_sel, &lbl).clicked() {
                                     approval.selected_id = Some(id.clone());
                                 }
-                                ui.label(
-                                    format!("{} {} {}", entry.source, meta.client, meta.reference)
-                                        .trim()
-                                        .to_string(),
-                                );
-                                let mat = if meta.thickness_mm > 0.0 {
-                                    format!("{} {:.2} mm", meta.material, meta.thickness_mm)
-                                } else {
-                                    meta.material.clone()
-                                };
-                                ui.label(mat.trim().to_string());
-                                ui.label(
-                                    RichText::new(format!("{}", meta.quantity.max(1))).monospace(),
-                                );
-                                ui.label(format_timestamp_short(entry.submitted_at_s));
-                                ui.label(&meta.note);
                             });
+                            ui.label(
+                                format!("{} {} {}", entry.source, meta.client, meta.reference)
+                                    .trim()
+                                    .to_string(),
+                            );
+                            let mat = if meta.thickness_mm > 0.0 {
+                                format!("{} {:.2} mm", meta.material, meta.thickness_mm)
+                            } else {
+                                meta.material.clone()
+                            };
+                            ui.label(mat.trim().to_string());
+                            ui.label(
+                                RichText::new(format!("{}", meta.quantity.max(1))).monospace(),
+                            );
+                            ui.label(format_timestamp_short(entry.submitted_at_s));
+                            ui.label(&meta.note);
                             ui.end_row();
                         }
                     });
@@ -3894,62 +4215,74 @@ pub fn show_remnants_tab(
         .cloned()
         .collect();
 
-    egui::ScrollArea::both()
-        .id_salt("remnants_table_scroll")
-        .show(ui, |ui| {
-            egui::Grid::new("remnants_library_grid")
-                .striped(true)
-                .spacing(vec2(10.0, 5.0))
-                .show(ui, |ui| {
-                    ui.strong("Shape");
-                    ui.strong("ID");
-                    ui.strong("Material");
-                    ui.strong("Thickness");
-                    ui.strong("Size (mm)");
-                    ui.strong("Area (m²)");
-                    ui.strong("Holes");
-                    ui.strong("Location");
-                    ui.strong("Status");
-                    ui.strong("Actions");
-                    ui.end_row();
-
-                    if list.is_empty() {
-                        ui.label("");
-                        ui.label(RichText::new("No remnants in library.").weak().italics());
-                        for _ in 0..8 {
-                            ui.label("");
-                        }
+    if list.is_empty() {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_min_width((ui.available_width() - 4.0).max(200.0));
+            ui.vertical_centered(|ui| {
+                ui.add_space(18.0);
+                ui.label(
+                    RichText::new("No remnants in library. Use Add Manual Remnant or capture one from a nested sheet.")
+                        .weak()
+                        .italics(),
+                );
+                ui.add_space(18.0);
+            });
+        });
+    } else {
+        egui::ScrollArea::both()
+            .id_salt("remnants_table_scroll")
+            .show(ui, |ui| {
+                let tokens = ThemeTokens::for_theme(current_theme_from_ctx(ui.ctx()));
+                egui::Grid::new("remnants_library_grid")
+                    .num_columns(10)
+                    .striped(true)
+                    .min_row_height(36.0)
+                    .spacing(vec2(12.0, 5.0))
+                    .show(ui, |ui| {
+                        ui.strong("Shape");
+                        ui.strong("ID");
+                        ui.strong("Material");
+                        ui.strong("Thickness");
+                        ui.strong("Size (mm)");
+                        ui.strong("Area (m²)");
+                        ui.strong("Holes");
+                        ui.strong("Location");
+                        ui.strong("Status");
+                        ui.strong("Actions");
                         ui.end_row();
-                        return;
-                    }
 
-                    for rem in &list {
-                        let (w, h) = rem.size_mm();
-                        let holes = rem.rings.len().saturating_sub(1);
-                        let is_sel = remnants.selected_id.as_deref() == Some(rem.id.as_str());
-                        let cached_rm = remnants.cached_ring(rem).cloned();
-                        ui.push_id(&rem.id, |ui| {
-                            let (tr, _) = ui.allocate_exact_size(vec2(48.0, 32.0), Sense::hover());
-                            if let Some(ref crm) = cached_rm {
-                                paint_cached_ring_thumbnail(
-                                    &ui.painter_at(tr),
-                                    tr,
-                                    crm,
-                                    Color32::from_rgb(0x13, 0x17, 0x1C),
-                                    Color32::from_rgba_unmultiplied(0x00, 0x9E, 0x73, 95),
-                                    Color32::from_rgb(0x00, 0xE5, 0xB0),
-                                    Color32::from_rgb(0xFF, 0xB3, 0x00),
-                                );
-                            } else {
-                                ui.painter_at(tr).rect_filled(
-                                    tr,
-                                    CornerRadius::same(3),
-                                    Color32::from_rgb(0x13, 0x17, 0x1C),
-                                );
-                            }
-                            if ui.selectable_label(is_sel, &rem.id).clicked() {
-                                remnants.selected_id = Some(rem.id.clone());
-                            }
+                        for rem in &list {
+                            let (w, h) = rem.size_mm();
+                            let holes = rem.rings.len().saturating_sub(1);
+                            let is_sel = remnants.selected_id.as_deref() == Some(rem.id.as_str());
+                            let cached_rm = remnants.cached_ring(rem).cloned();
+
+                            ui.push_id(("rm_thumb", &rem.id), |ui| {
+                                let (tr, _) =
+                                    ui.allocate_exact_size(vec2(48.0, 32.0), Sense::hover());
+                                if let Some(ref crm) = cached_rm {
+                                    paint_cached_ring_thumbnail(
+                                        &ui.painter_at(tr),
+                                        tr,
+                                        crm,
+                                        Color32::from_rgb(0x13, 0x17, 0x1C),
+                                        Color32::from_rgba_unmultiplied(0x00, 0x9E, 0x73, 95),
+                                        Color32::from_rgb(0x00, 0xE5, 0xB0),
+                                        Color32::from_rgb(0xFF, 0xB3, 0x00),
+                                    );
+                                } else {
+                                    ui.painter_at(tr).rect_filled(
+                                        tr,
+                                        CornerRadius::same(3),
+                                        Color32::from_rgb(0x13, 0x17, 0x1C),
+                                    );
+                                }
+                            });
+                            ui.push_id(("rm_id", &rem.id), |ui| {
+                                if ui.selectable_label(is_sel, &rem.id).clicked() {
+                                    remnants.selected_id = Some(rem.id.clone());
+                                }
+                            });
                             ui.label(&rem.material);
                             ui.label(
                                 RichText::new(format!("{:.2} mm", rem.thickness_mm)).monospace(),
@@ -3961,46 +4294,63 @@ pub fn show_remnants_tab(
                             );
                             ui.label(RichText::new(format!("{holes}")).monospace());
                             ui.label(&rem.location);
-                            let tokens = ThemeTokens::for_theme(current_theme_from_ctx(ui.ctx()));
                             let (st_text, st_col) = match rem.status {
                                 RemnantStatus::Available => ("Available", tokens.success),
                                 RemnantStatus::Reserved => ("Reserved", tokens.warning),
                                 RemnantStatus::Used => ("Used", tokens.muted),
                             };
                             ui.label(RichText::new(st_text).color(st_col));
-                            ui.horizontal(|ui| {
-                                if rem.status == RemnantStatus::Available
-                                    && ui.small_button("Send to Nest Stock").clicked()
-                                {
-                                    action = Some(NestOrdersReportAction::SendRemnantToNest {
-                                        remnant_id: rem.id.clone(),
+                            ui.push_id(("rm_act", &rem.id), |ui| {
+                                ui.horizontal(|ui| {
+                                    if rem.status == RemnantStatus::Available
+                                        && ui
+                                            .small_button("Nest")
+                                            .on_hover_text("Send remnant to Nest stock")
+                                            .clicked()
+                                    {
+                                        action = Some(NestOrdersReportAction::SendRemnantToNest {
+                                            remnant_id: rem.id.clone(),
+                                        });
+                                    }
+                                    if rem.status != RemnantStatus::Available
+                                        && ui
+                                            .small_button("Release")
+                                            .on_hover_text("Release remnant back to Available")
+                                            .clicked()
+                                    {
+                                        action = Some(NestOrdersReportAction::ReleaseRemnant {
+                                            remnant_id: rem.id.clone(),
+                                        });
+                                    }
+                                    if rem.status != RemnantStatus::Used
+                                        && ui
+                                            .small_button("Used")
+                                            .on_hover_text("Mark remnant as used")
+                                            .clicked()
+                                    {
+                                        action = Some(NestOrdersReportAction::MarkRemnantUsed {
+                                            remnant_id: rem.id.clone(),
+                                        });
+                                    }
+                                    let del_resp = ui
+                                        .small_button("×")
+                                        .on_hover_text(format!("Delete remnant {}", rem.id));
+                                    del_resp.widget_info({
+                                        let lbl = format!("Delete {}", rem.id);
+                                        move || WidgetInfo::labeled(Role::Button, true, lbl.clone())
                                     });
-                                }
-                                if rem.status != RemnantStatus::Available
-                                    && ui.small_button("Release").clicked()
-                                {
-                                    action = Some(NestOrdersReportAction::ReleaseRemnant {
-                                        remnant_id: rem.id.clone(),
-                                    });
-                                }
-                                if rem.status != RemnantStatus::Used
-                                    && ui.small_button("Mark Used").clicked()
-                                {
-                                    action = Some(NestOrdersReportAction::MarkRemnantUsed {
-                                        remnant_id: rem.id.clone(),
-                                    });
-                                }
-                                if ui.small_button("Delete").clicked() {
-                                    action = Some(NestOrdersReportAction::DeleteRemnant {
-                                        remnant_id: rem.id.clone(),
-                                    });
-                                }
+                                    if del_resp.clicked() {
+                                        action = Some(NestOrdersReportAction::DeleteRemnant {
+                                            remnant_id: rem.id.clone(),
+                                        });
+                                    }
+                                });
                             });
-                        });
-                        ui.end_row();
-                    }
-                });
-        });
+                            ui.end_row();
+                        }
+                    });
+            });
+    }
 
     if !remnants.status_message.is_empty() {
         ui.label(RichText::new(&remnants.status_message).small().weak());
@@ -4083,68 +4433,110 @@ pub fn show_report_workspace_full(
         .id_salt("report_ws_scroll")
         .show(ui, |ui| {
             let mut filter_changed = false;
-            ui.horizontal_wrapped(|ui| {
-                if ui.checkbox(real_sources_only, "Production only").changed() {
-                    filter_changed = true;
-                }
-                ui.separator();
-                for (days, lbl) in [
-                    (1usize, "Today"),
-                    (7, "7d"),
-                    (30, "30d"),
-                    (90, "90d"),
-                    (0, "All"),
-                ] {
-                    if ui.selectable_label(*period_days == days, lbl).clicked() {
-                        *period_days = days;
-                        filter_changed = true;
-                    }
-                }
-                ui.separator();
-                ui.label("Material:");
-                let cur_mat = if report.material_filter.is_empty() {
-                    "All materials"
-                } else {
-                    report.material_filter.as_str()
-                };
-                let mats = report.available_materials.clone();
-                let mat_cb = egui::ComboBox::from_id_salt("report_material_cb")
-                    .width(120.0)
-                    .selected_text(cur_mat)
-                    .show_ui(ui, |ui| {
-                        if ui
-                            .selectable_label(report.material_filter.is_empty(), "All materials")
-                            .clicked()
-                        {
-                            report.material_filter.clear();
+            let bar_w = ui.available_width();
+            if bar_w >= 820.0 {
+                ui.allocate_ui_with_layout(
+                    vec2(bar_w, 30.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if ui.checkbox(real_sources_only, "Production only").changed() {
                             filter_changed = true;
                         }
-                        for m in &mats {
-                            if ui
-                                .selectable_label(report.material_filter == *m, m)
-                                .clicked()
-                            {
-                                report.material_filter = m.clone();
+                        ui.separator();
+                        for (days, lbl) in [
+                            (1usize, "Today"),
+                            (7, "7d"),
+                            (30, "30d"),
+                            (90, "90d"),
+                            (0, "All"),
+                        ] {
+                            if ui.selectable_label(*period_days == days, lbl).clicked() {
+                                *period_days = days;
                                 filter_changed = true;
                             }
                         }
-                    });
-                mat_cb.response.widget_info(|| {
-                    WidgetInfo::labeled(Role::ComboBox, true, "Report material filter")
-                });
-                if ui.button("Refresh").clicked() {
-                    report.recompute(*real_sources_only, *period_days, day_chart);
-                    action = Some(NestOrdersReportAction::RefreshReport);
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("Export A4 PDF").clicked() {
-                        action = Some(NestOrdersReportAction::ExportReportPdf);
+                        ui.separator();
+                        ui.label("Material:");
+                        let cur_mat = if report.material_filter.is_empty() {
+                            "All materials"
+                        } else {
+                            report.material_filter.as_str()
+                        };
+                        let mats = report.available_materials.clone();
+                        let mat_cb = egui::ComboBox::from_id_salt("report_material_cb")
+                            .width(116.0)
+                            .selected_text(cur_mat)
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(
+                                        report.material_filter.is_empty(),
+                                        "All materials",
+                                    )
+                                    .clicked()
+                                {
+                                    report.material_filter.clear();
+                                    filter_changed = true;
+                                }
+                                for m in &mats {
+                                    if ui
+                                        .selectable_label(report.material_filter == *m, m)
+                                        .clicked()
+                                    {
+                                        report.material_filter = m.clone();
+                                        filter_changed = true;
+                                    }
+                                }
+                            });
+                        mat_cb.response.widget_info(|| {
+                            WidgetInfo::labeled(Role::ComboBox, true, "Report material filter")
+                        });
+                        if ui.button("Refresh").clicked() {
+                            report.recompute(*real_sources_only, *period_days, day_chart);
+                            action = Some(NestOrdersReportAction::RefreshReport);
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if ui.button("Export A4 PDF").clicked() {
+                                action = Some(NestOrdersReportAction::ExportReportPdf);
+                            }
+                            if ui.button("Export CSV").clicked() {
+                                action = Some(NestOrdersReportAction::ExportReportCsv);
+                            }
+                        });
+                    },
+                );
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.checkbox(real_sources_only, "Production only").changed() {
+                        filter_changed = true;
+                    }
+                    ui.separator();
+                    for (days, lbl) in [
+                        (1usize, "Today"),
+                        (7, "7d"),
+                        (30, "30d"),
+                        (90, "90d"),
+                        (0, "All"),
+                    ] {
+                        if ui.selectable_label(*period_days == days, lbl).clicked() {
+                            *period_days = days;
+                            filter_changed = true;
+                        }
+                    }
+                    ui.separator();
+                    if ui.button("Refresh").clicked() {
+                        report.recompute(*real_sources_only, *period_days, day_chart);
+                        action = Some(NestOrdersReportAction::RefreshReport);
                     }
                     if ui.button("Export CSV").clicked() {
                         action = Some(NestOrdersReportAction::ExportReportCsv);
                     }
+                    if ui.button("Export A4 PDF").clicked() {
+                        action = Some(NestOrdersReportAction::ExportReportPdf);
+                    }
                 });
-            });
+            }
 
             if filter_changed {
                 report.recompute(*real_sources_only, *period_days, day_chart);
@@ -4153,7 +4545,7 @@ pub fn show_report_workspace_full(
 
             ui.separator();
 
-            // 8 computed KPI tiles (all zeroed when ledger is empty — ZERO hardcoded demo literals)
+            // 8 equal-width computed KPI tiles (all zeroed when ledger is empty — ZERO hardcoded demo literals)
             let sr = &report.summary;
             let cur = if sr.currency.is_empty() {
                 report.rates.currency.as_str()
@@ -4183,26 +4575,40 @@ pub fn show_report_workspace_full(
                     ),
                 ),
             ];
-            let kpi_cols = if ui.available_width() < 700.0 { 2 } else { 4 };
-            egui::Grid::new("report_kpi_grid")
-                .num_columns(kpi_cols)
-                .spacing(vec2(10.0, 8.0))
-                .show(ui, |ui| {
-                    for (i, (label, val)) in kpis.iter().enumerate() {
-                        egui::Frame::group(ui.style()).show(ui, |ui| {
-                            ui.set_min_width(if kpi_cols == 2 { 130.0 } else { 145.0 });
-                            ui.vertical(|ui| {
-                                ui.label(RichText::new(*label).small().weak());
-                                ui.label(RichText::new(val).strong().monospace().size(17.0));
-                            });
-                        });
-                        if (i + 1) % kpi_cols == 0 {
-                            ui.end_row();
-                        }
+            let avail_w = ui.available_width();
+            let cols = if avail_w < 640.0 { 2 } else { 4 };
+            let gap = 10.0_f32;
+            let card_w = ((avail_w - (cols - 1) as f32 * gap) / cols as f32)
+                .floor()
+                .max(120.0);
+            for row in kpis.chunks(cols) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for (label, val) in row {
+                        ui.allocate_ui_with_layout(
+                            vec2(card_w, 64.0),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                let frame_resp = egui::Frame::group(ui.style()).show(ui, |ui| {
+                                    let inner_w = (card_w - 16.0).max(96.0);
+                                    ui.set_min_size(vec2(inner_w, 46.0));
+                                    ui.set_max_width(inner_w);
+                                    ui.vertical(|ui| {
+                                        ui.label(RichText::new(*label).small().weak());
+                                        ui.add_space(2.0);
+                                        ui.label(
+                                            RichText::new(val).strong().monospace().size(17.0),
+                                        );
+                                    });
+                                });
+                                let _ = frame_resp;
+                            },
+                        );
                     }
                 });
+                ui.add_space(8.0);
+            }
 
-            ui.add_space(4.0);
             // DeviceRunInfo hardware uptime counters (registers 1050..1052)
             let dri = report.device_run_info;
             ui.horizontal_wrapped(|ui| {
@@ -4221,9 +4627,20 @@ pub fn show_report_workspace_full(
 
             ui.separator();
             if day_chart.bars.is_empty() {
-                ui.label(RichText::new("No production recorded in selected period.").weak());
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.set_min_width((ui.available_width() - 4.0).max(200.0));
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(16.0);
+                        ui.label(
+                            RichText::new("No production recorded in selected period.")
+                                .weak()
+                                .italics(),
+                        );
+                        ui.add_space(16.0);
+                    });
+                });
             } else {
-                day_chart.show(ui);
+                show_day_chart_with_dates(ui, &day_chart.bars);
             }
 
             ui.separator();
@@ -4258,13 +4675,89 @@ pub fn show_report_workspace_full(
     action
 }
 
+fn short_date_label(day: &str) -> String {
+    // Convert "YYYY-MM-DD" -> "MM-DD"
+    if day.len() >= 10 && day.as_bytes()[4] == b'-' && day.as_bytes()[7] == b'-' {
+        day[5..10].to_string()
+    } else {
+        day.to_string()
+    }
+}
+
+fn show_day_chart_with_dates(ui: &mut egui::Ui, day_bars: &[DayBar]) {
+    let labels: Vec<String> = day_bars.iter().map(|b| short_date_label(&b.day)).collect();
+    let full_days: Vec<String> = day_bars.iter().map(|b| b.day.clone()).collect();
+    let cut_vals: Vec<f64> = day_bars.iter().map(|b| b.cut_m).collect();
+    let job_counts: Vec<usize> = day_bars.iter().map(|b| b.jobs).collect();
+    let bars: Vec<egui_plot::Bar> = day_bars
+        .iter()
+        .enumerate()
+        .map(|(idx, b)| {
+            egui_plot::Bar::new(idx as f64, b.cut_m)
+                .width(0.68)
+                .fill(Color32::from_rgb(0x4D, 0x8F, 0xF0))
+        })
+        .collect();
+    let x_labels = labels.clone();
+    egui_plot::Plot::new("day_production_chart")
+        .height(210.0)
+        .show_axes([true, true])
+        .show_grid([false, true])
+        .allow_zoom(false)
+        .allow_drag(false)
+        .allow_scroll(false)
+        .x_axis_formatter(move |mark, _range| {
+            let rounded = mark.value.round_ties_even();
+            if (mark.value - rounded).abs() > 1e-3 || rounded < 0.0 {
+                return String::new();
+            }
+            let idx = rounded as usize;
+            x_labels.get(idx).cloned().unwrap_or_default()
+        })
+        .label_formatter(move |hover| {
+            let x = match hover {
+                egui_plot::HoverPosition::NearDataPoint { position, .. }
+                | egui_plot::HoverPosition::Elsewhere { position } => position.x,
+            };
+            let idx = x.round_ties_even() as isize;
+            if idx >= 0 && (idx as usize) < full_days.len() {
+                let i = idx as usize;
+                Some(format!(
+                    "{}\n{:.1} m · {} job(s)",
+                    full_days[i], cut_vals[i], job_counts[i]
+                ))
+            } else {
+                None
+            }
+        })
+        .show(ui, |plot_ui| {
+            plot_ui.bar_chart(egui_plot::BarChart::new("Cut meters", bars));
+        });
+}
+
 fn show_report_jobs_table(ui: &mut egui::Ui, jobs: &[ProductionRecord]) {
+    if jobs.is_empty() {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_min_width((ui.available_width() - 4.0).max(200.0));
+            ui.vertical_centered(|ui| {
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("No jobs recorded in selected period.")
+                        .weak()
+                        .italics(),
+                );
+                ui.add_space(10.0);
+            });
+        });
+        return;
+    }
     egui::ScrollArea::both()
         .id_salt("report_jobs_scroll")
         .show(ui, |ui| {
             egui::Grid::new("report_jobs_tbl_real")
+                .num_columns(10)
                 .striped(true)
-                .spacing(vec2(10.0, 4.0))
+                .spacing(vec2(12.0, 4.0))
                 .show(ui, |ui| {
                     ui.strong("Start");
                     ui.strong("Job");
@@ -4277,14 +4770,6 @@ fn show_report_jobs_table(ui: &mut egui::Ui, jobs: &[ProductionRecord]) {
                     ui.strong("Cost");
                     ui.strong("Source");
                     ui.end_row();
-                    if jobs.is_empty() {
-                        ui.label(RichText::new("No jobs recorded in selected period.").weak());
-                        for _ in 0..9 {
-                            ui.label("");
-                        }
-                        ui.end_row();
-                        return;
-                    }
                     for rec in jobs.iter().rev() {
                         ui.label(format_timestamp_short(rec.start));
                         ui.label(&rec.name);
@@ -4315,12 +4800,28 @@ fn show_report_jobs_table(ui: &mut egui::Ui, jobs: &[ProductionRecord]) {
 }
 
 fn show_report_days_table(ui: &mut egui::Ui, days: &[DaySummary]) {
+    if days.is_empty() {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_min_width((ui.available_width() - 4.0).max(200.0));
+            ui.vertical_centered(|ui| {
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("No daily production totals.")
+                        .weak()
+                        .italics(),
+                );
+                ui.add_space(10.0);
+            });
+        });
+        return;
+    }
     egui::ScrollArea::both()
         .id_salt("report_days_scroll")
         .show(ui, |ui| {
             egui::Grid::new("report_days_tbl_real")
+                .num_columns(11)
                 .striped(true)
-                .spacing(vec2(10.0, 4.0))
+                .spacing(vec2(12.0, 4.0))
                 .show(ui, |ui| {
                     ui.strong("Day");
                     ui.strong("Jobs");
@@ -4334,14 +4835,6 @@ fn show_report_days_table(ui: &mut egui::Ui, days: &[DaySummary]) {
                     ui.strong("Alarms");
                     ui.strong("Alarm time");
                     ui.end_row();
-                    if days.is_empty() {
-                        ui.label(RichText::new("No daily production totals.").weak());
-                        for _ in 0..10 {
-                            ui.label("");
-                        }
-                        ui.end_row();
-                        return;
-                    }
                     for d in days.iter().rev() {
                         ui.label(RichText::new(&d.day).monospace());
                         ui.label(RichText::new(format!("{}", d.jobs)).monospace());
@@ -4401,13 +4894,29 @@ fn show_report_costs_table(ui: &mut egui::Ui, sr: &SummaryReport) {
 }
 
 fn show_report_alarms_table(ui: &mut egui::Ui, alarms: &[AlarmRecord]) {
+    if alarms.is_empty() {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_min_width((ui.available_width() - 4.0).max(200.0));
+            ui.vertical_centered(|ui| {
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("No alarms recorded in selected period.")
+                        .weak()
+                        .italics(),
+                );
+                ui.add_space(10.0);
+            });
+        });
+        return;
+    }
     let now_s = now_unix_s();
     egui::ScrollArea::both()
         .id_salt("report_alarms_scroll")
         .show(ui, |ui| {
             egui::Grid::new("report_alarms_tbl_real")
+                .num_columns(7)
                 .striped(true)
-                .spacing(vec2(10.0, 4.0))
+                .spacing(vec2(12.0, 4.0))
                 .show(ui, |ui| {
                     ui.strong("Raised");
                     ui.strong("Code");
@@ -4417,14 +4926,6 @@ fn show_report_alarms_table(ui: &mut egui::Ui, alarms: &[AlarmRecord]) {
                     ui.strong("Duration");
                     ui.strong("Message");
                     ui.end_row();
-                    if alarms.is_empty() {
-                        ui.label(RichText::new("No alarms recorded in selected period.").weak());
-                        for _ in 0..6 {
-                            ui.label("");
-                        }
-                        ui.end_row();
-                        return;
-                    }
                     for al in alarms.iter().rev() {
                         ui.label(format_timestamp_short(al.raised_at));
                         ui.label(RichText::new(format!("{}", al.code)).monospace());

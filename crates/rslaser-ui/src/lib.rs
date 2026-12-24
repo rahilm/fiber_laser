@@ -29,8 +29,8 @@ pub use commands_catalog::{
     verify_catalog_integrity,
 };
 pub use dialogs_wizards::{
-    ActiveModal, BitmapDialog, DialogState, HelpBrowser, ImportReviewDialog, PluginManagerDialog,
-    SettingsDialog, WizardDialog, WizardKind,
+    ActiveModal, BitmapDialog, DialogState, HelpBrowser, ImportReviewDialog, LeadLinesAction,
+    LeadLinesDialog, PluginManagerDialog, SettingsDialog, WizardDialog, WizardKind,
 };
 pub use file_dialog::{FileBrowserModal, FileDialogController, FileDialogMode, FileFilter};
 pub use native_menu::{NativeMenuController, NativeMenuEvent, NativeMenuSyncState};

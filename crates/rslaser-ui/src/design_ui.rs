@@ -2,10 +2,12 @@
 //! with transform/layer/lead/kerf/craft controls + live `LeadDiagram`, and CAD/CAM
 //! quick parameter dialogs (Array, Offset/Fillet, Align/Distribute, 9-anchor Size, Text, QR).
 
+use crate::icons::icon_text_button;
 use crate::shell::{ThemeTokens, current_theme_from_ctx};
 use crate::widgets::{InheritedField, LeadDiagram, N_LAYERS, layer_color};
 use egui::{
-    Align2, Color32, CornerRadius, Id, Pos2, Rect, RichText, Role, Sense, WidgetInfo, pos2, vec2,
+    Align, Align2, Color32, CornerRadius, Id, Layout, Rect, RichText, Role, Sense, Vec2,
+    WidgetInfo, vec2,
 };
 use rslaser_model::{
     Arc, Contour, CoolPoint, Document, LeadParams, Line, MicroJoint, Part, Point, Segment,
@@ -26,11 +28,9 @@ pub fn show_empty_canvas_welcome(ui: &mut egui::Ui, canvas_rect: Rect) -> Option
     let mut cmd_out = None;
 
     egui::Area::new(Id::unique("design_empty_canvas_welcome"))
-        .order(egui::Order::Foreground)
-        .fixed_pos(pos2(
-            canvas_rect.center().x - card_w * 0.5,
-            canvas_rect.center().y - if compact { 64.0 } else { 96.0 },
-        ))
+        .order(egui::Order::Background)
+        .pivot(Align2::CENTER_CENTER)
+        .fixed_pos(canvas_rect.center() + vec2(0.0, 14.0))
         .show(ui.ctx(), |ui| {
             let tokens = ThemeTokens::for_theme(current_theme_from_ctx(ui.ctx()));
             egui::Frame::new()
@@ -162,6 +162,8 @@ pub struct PropertiesPanel {
     pub lead_in_angle_draft: String,
     pub lead_in_radius_draft: String,
     pub lead_out_len_draft: String,
+    pub lead_out_angle_draft: String,
+    pub lead_out_radius_draft: String,
     pub start_param_draft: String,
     pub kerf_width_draft: String,
     pub mj_count: i32,
@@ -196,6 +198,8 @@ impl Default for PropertiesPanel {
             lead_in_angle_draft: "45".to_string(),
             lead_in_radius_draft: "1".to_string(),
             lead_out_len_draft: "0".to_string(),
+            lead_out_angle_draft: "45".to_string(),
+            lead_out_radius_draft: "1".to_string(),
             start_param_draft: "0".to_string(),
             kerf_width_draft: "0.2".to_string(),
             mj_count: 0,
@@ -246,6 +250,36 @@ fn parse_num(s: &str) -> Option<f64> {
         .filter(|v| v.is_finite())
 }
 
+fn hash_craft_sig(craft: &rslaser_model::Craft, h: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    craft.lead_in.kind.hash(h);
+    craft.lead_in.length.to_bits().hash(h);
+    craft.lead_in.angle_deg.to_bits().hash(h);
+    craft.lead_in.radius.to_bits().hash(h);
+    craft.lead_out.kind.hash(h);
+    craft.lead_out.length.to_bits().hash(h);
+    craft.lead_out.angle_deg.to_bits().hash(h);
+    craft.lead_out.radius.to_bits().hash(h);
+    craft.start_param.map(f64::to_bits).hash(h);
+    craft.kerf_comp.hash(h);
+    craft.kerf_width.to_bits().hash(h);
+    craft.micro_joints.len().hash(h);
+    craft.cool_points.len().hash(h);
+    craft.overcut.map(f64::to_bits).hash(h);
+    craft
+        .extra
+        .get("gap")
+        .and_then(Value::as_f64)
+        .map(f64::to_bits)
+        .hash(h);
+    craft
+        .extra
+        .get("seal")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        .hash(h);
+}
+
 fn sel_signature(doc: &Document, scope: InspectorScope, units: &UnitsConfig) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -262,28 +296,13 @@ fn sel_signature(doc: &Document, scope: InspectorScope, units: &UnitsConfig) -> 
             bb.min.y.to_bits().hash(&mut h);
             bb.max.x.to_bits().hash(&mut h);
             bb.max.y.to_bits().hash(&mut h);
-            p.craft.lead_in.kind.hash(&mut h);
-            p.craft.lead_in.length.to_bits().hash(&mut h);
-            p.craft.lead_in.angle_deg.to_bits().hash(&mut h);
-            p.craft.lead_out.kind.hash(&mut h);
-            p.craft.lead_out.length.to_bits().hash(&mut h);
-            p.craft.kerf_comp.hash(&mut h);
-            p.craft.kerf_width.to_bits().hash(&mut h);
-            p.craft.micro_joints.len().hash(&mut h);
-            p.craft.cool_points.len().hash(&mut h);
-            p.craft.overcut.map(f64::to_bits).hash(&mut h);
-            p.craft
-                .extra
-                .get("gap")
-                .and_then(Value::as_f64)
-                .map(f64::to_bits)
-                .hash(&mut h);
-            p.craft
-                .extra
-                .get("seal")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-                .hash(&mut h);
+            hash_craft_sig(&p.craft, &mut h);
+            for c in &p.contours {
+                c.craft.is_some().hash(&mut h);
+                if let Some(ref cc) = c.craft {
+                    hash_craft_sig(cc, &mut h);
+                }
+            }
         }
     }
     match scope {
@@ -515,6 +534,8 @@ impl PropertiesPanel {
         self.lead_in_angle_draft = fmt_num(craft.lead_in.angle_deg);
         self.lead_in_radius_draft = fmt_num(craft.lead_in.radius * len_mul);
         self.lead_out_len_draft = fmt_num(craft.lead_out.length * len_mul);
+        self.lead_out_angle_draft = fmt_num(craft.lead_out.angle_deg);
+        self.lead_out_radius_draft = fmt_num(craft.lead_out.radius * len_mul);
         self.start_param_draft = fmt_num(craft.start_param.unwrap_or(0.0));
         self.kerf_width_draft = fmt_num(craft.kerf_width * len_mul);
         self.mj_count = craft.micro_joints.len() as i32;
@@ -555,7 +576,12 @@ impl PropertiesPanel {
         if selected_parts.is_empty() {
             self.last_sel_uids.clear();
             self.prop_input_ids.clear();
-            ui.label(RichText::new("Select a part or contour to inspect properties.").weak());
+            ui.add(
+                egui::Label::new(
+                    RichText::new("Select a part or contour to inspect properties.").weak(),
+                )
+                .wrap(),
+            );
             if !inherited_fields.is_empty() {
                 ui.separator();
                 for f in inherited_fields {
@@ -598,120 +624,114 @@ impl PropertiesPanel {
 
         self.next_field_rects.clear();
         self.next_prop_input_ids.clear();
-        egui::ScrollArea::vertical()
-            .id_salt("design_props_scroll")
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                // Header & Scope selector
-                ui.horizontal(|ui| {
-                    ui.strong(if sel_count == 1 {
-                        "Part".to_string()
-                    } else {
-                        format!("{sel_count} parts selected")
-                    });
-                    if sel_count == 1 && !primary.contours.is_empty() {
-                        let scope_lbl = match self.scope {
-                            InspectorScope::WholePart => "Whole part".to_string(),
-                            InspectorScope::Contour(ci) => format!("Contour {}", ci + 1),
-                        };
-                        let scope_cb = egui::ComboBox::from_id_salt("inspector_scope_cb")
-                            .selected_text(&scope_lbl)
-                            .width(96.0)
-                            .show_ui(ui, |ui| {
-                                if ui
-                                    .selectable_label(
-                                        self.scope == InspectorScope::WholePart,
-                                        "Whole part",
-                                    )
-                                    .clicked()
-                                {
-                                    self.scope = InspectorScope::WholePart;
-                                    actions.push(DesignInspectorAction::SetScope(
-                                        InspectorScope::WholePart,
-                                    ));
-                                }
-                                for ci in 0..primary.contours.len() {
-                                    let sc = InspectorScope::Contour(ci);
-                                    if ui
-                                        .selectable_label(
-                                            self.scope == sc,
-                                            format!("Contour {}", ci + 1),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.scope = sc;
-                                        actions.push(DesignInspectorAction::SetScope(sc));
-                                    }
-                                }
-                            });
-                        scope_cb.response.widget_info({
-                            let lbl = format!("Inspector scope ({scope_lbl})");
-                            move || WidgetInfo::labeled(Role::ComboBox, true, lbl.clone())
-                        });
-                    }
-                });
+        let avail_w = ui.available_width();
+        let input_w = (avail_w - 98.0).clamp(76.0, 140.0);
+        let combo_w = (input_w + 6.0).clamp(82.0, 146.0);
 
-                if sel_count == 1 {
-                    let name_edit = ui.add(
-                        egui::TextEdit::singleline(&mut self.name_draft)
-                            .hint_text("Part name")
-                            .desired_width(ui.available_width().max(80.0)),
-                    );
-                    name_edit
-                        .widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Part name"));
-                    self.next_prop_input_ids.push(name_edit.id);
-                    if commit_on_enter_or_blur(&name_edit, ui) && self.name_draft != primary.name {
-                        actions.push(DesignInspectorAction::SetPartName(self.name_draft.clone()));
-                    }
-                }
-
-                ui.add_space(4.0);
-                // Layer selector (0..=10 with canonical swatches)
-                ui.horizontal(|ui| {
-                    ui.label("Layer");
-                    let (sw, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
-                    ui.painter().rect_filled(
-                        sw,
-                        CornerRadius::same(2),
-                        layer_color(active_layer as i32),
-                    );
-                    let cb = egui::ComboBox::from_id_salt("inspector_layer_cb")
-                        .selected_text(format!("L{active_layer}"))
-                        .width(84.0)
-                        .show_ui(ui, |ui| {
-                            let mut picked = None;
-                            for l in 0..N_LAYERS as u8 {
-                                ui.horizontal(|ui| {
-                                    let (s, _) =
-                                        ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
-                                    ui.painter().rect_filled(
-                                        s,
-                                        CornerRadius::same(2),
-                                        layer_color(l as i32),
-                                    );
-                                    if ui
-                                        .selectable_label(active_layer == l, format!("L{l}"))
-                                        .clicked()
-                                    {
-                                        picked = Some(l);
-                                    }
-                                });
+        ui.set_max_width(avail_w);
+        // Header & Scope selector
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(if sel_count == 1 {
+                "Part".to_string()
+            } else {
+                format!("{sel_count} parts selected")
+            });
+            if sel_count == 1 && !primary.contours.is_empty() {
+                let scope_lbl = match self.scope {
+                    InspectorScope::WholePart => "Whole part".to_string(),
+                    InspectorScope::Contour(ci) => format!("Contour {}", ci + 1),
+                };
+                let scope_cb = egui::ComboBox::from_id_salt("inspector_scope_cb")
+                    .selected_text(&scope_lbl)
+                    .width(96.0)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(self.scope == InspectorScope::WholePart, "Whole part")
+                            .clicked()
+                        {
+                            self.scope = InspectorScope::WholePart;
+                            actions
+                                .push(DesignInspectorAction::SetScope(InspectorScope::WholePart));
+                        }
+                        for ci in 0..primary.contours.len() {
+                            let sc = InspectorScope::Contour(ci);
+                            if ui
+                                .selectable_label(self.scope == sc, format!("Contour {}", ci + 1))
+                                .clicked()
+                            {
+                                self.scope = sc;
+                                actions.push(DesignInspectorAction::SetScope(sc));
                             }
-                            picked
-                        });
-                    cb.response.widget_info(|| {
-                        WidgetInfo::labeled(Role::ComboBox, true, format!("Layer L{active_layer}"))
+                        }
                     });
-                    if let Some(Some(new_layer)) = cb.inner {
-                        actions.push(DesignInspectorAction::SetLayer(new_layer));
-                    }
+                scope_cb.response.widget_info({
+                    let lbl = format!("Inspector scope ({scope_lbl})");
+                    move || WidgetInfo::labeled(Role::ComboBox, true, lbl.clone())
                 });
+            }
+        });
 
-                ui.separator();
-                ui.label(RichText::new("Transform").strong().small());
+        if sel_count == 1 {
+            let name_w = (ui.available_width() - 8.0).max(100.0);
+            let name_edit = ui.add(
+                egui::TextEdit::singleline(&mut self.name_draft)
+                    .hint_text("Part name")
+                    .desired_width(name_w),
+            );
+            name_edit.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Part name"));
+            self.next_prop_input_ids.push(name_edit.id);
+            if commit_on_enter_or_blur(&name_edit, ui) && self.name_draft != primary.name {
+                actions.push(DesignInspectorAction::SetPartName(self.name_draft.clone()));
+            }
+        }
+
+        ui.add_space(4.0);
+        // Layer selector (0..=10 with canonical swatches)
+        ui.horizontal(|ui| {
+            ui.label("Layer");
+            let (sw, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+            ui.painter()
+                .rect_filled(sw, CornerRadius::same(2), layer_color(active_layer as i32));
+            let cb = egui::ComboBox::from_id_salt("inspector_layer_cb")
+                .selected_text(format!("L{active_layer}"))
+                .width(84.0)
+                .show_ui(ui, |ui| {
+                    let mut picked = None;
+                    for l in 0..N_LAYERS as u8 {
+                        ui.horizontal(|ui| {
+                            let (s, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+                            ui.painter().rect_filled(
+                                s,
+                                CornerRadius::same(2),
+                                layer_color(l as i32),
+                            );
+                            if ui
+                                .selectable_label(active_layer == l, format!("L{l}"))
+                                .clicked()
+                            {
+                                picked = Some(l);
+                            }
+                        });
+                    }
+                    picked
+                });
+            cb.response.widget_info(|| {
+                WidgetInfo::labeled(Role::ComboBox, true, format!("Layer L{active_layer}"))
+            });
+            if let Some(Some(new_layer)) = cb.inner {
+                actions.push(DesignInspectorAction::SetLayer(new_layer));
+            }
+        });
+
+        ui.add_space(4.0);
+        egui::CollapsingHeader::new(RichText::new("Transform").strong())
+            .id_salt("props_sec_xform")
+            .default_open(true)
+            .show(ui, |ui| {
                 egui::Grid::new("props_xform_grid")
                     .num_columns(2)
-                    .spacing(vec2(6.0, 3.0))
+                    .min_col_width(78.0)
+                    .spacing(vec2(6.0, 4.0))
                     .show(ui, |ui| {
                         // X
                         ui.label("X");
@@ -719,7 +739,7 @@ impl PropertiesPanel {
                         let (_, commit_x) = add_prop_text_edit(
                             ui,
                             &mut self.x_draft,
-                            82.0,
+                            input_w,
                             &x_lbl,
                             &self.field_rects,
                             &mut self.next_field_rects,
@@ -742,7 +762,7 @@ impl PropertiesPanel {
                         let (_, commit_y) = add_prop_text_edit(
                             ui,
                             &mut self.y_draft,
-                            82.0,
+                            input_w,
                             &y_lbl,
                             &self.field_rects,
                             &mut self.next_field_rects,
@@ -765,7 +785,7 @@ impl PropertiesPanel {
                         let (_, commit_w) = add_prop_text_edit(
                             ui,
                             &mut self.width_draft,
-                            82.0,
+                            input_w,
                             &w_lbl,
                             &self.field_rects,
                             &mut self.next_field_rects,
@@ -792,7 +812,7 @@ impl PropertiesPanel {
                         let (_, commit_h) = add_prop_text_edit(
                             ui,
                             &mut self.height_draft,
-                            82.0,
+                            input_w,
                             &h_lbl,
                             &self.field_rects,
                             &mut self.next_field_rects,
@@ -818,7 +838,7 @@ impl PropertiesPanel {
                         let (_, commit_a) = add_prop_text_edit(
                             ui,
                             &mut self.angle_draft,
-                            82.0,
+                            input_w,
                             "Angle (°)",
                             &self.field_rects,
                             &mut self.next_field_rects,
@@ -834,9 +854,13 @@ impl PropertiesPanel {
                         ui.end_row();
                     });
                 ui.checkbox(&mut self.aspect_lock, "Lock aspect ratio");
+            });
 
-                ui.separator();
-                ui.label(RichText::new("Leads & Kerf").strong().small());
+        ui.add_space(4.0);
+        egui::CollapsingHeader::new(RichText::new("Leads & Kerf").strong())
+            .id_salt("props_sec_leads")
+            .default_open(true)
+            .show(ui, |ui| {
                 let lead_kinds = ["None", "Line", "Arc", "Line+Arc"];
                 let mut lin = active_craft.lead_in.clone();
                 let mut lout = active_craft.lead_out.clone();
@@ -845,14 +869,15 @@ impl PropertiesPanel {
 
                 egui::Grid::new("props_lead_grid")
                     .num_columns(2)
-                    .spacing(vec2(6.0, 3.0))
+                    .min_col_width(78.0)
+                    .spacing(vec2(6.0, 4.0))
                     .show(ui, |ui| {
-                        // Type ComboBox (intentionally labeled "Entry type" so "Lead-in" uniquely targets length input)
+                        // Entry type ComboBox (labeled "Entry type" so "Lead-in" uniquely targets length input)
                         ui.label("Type");
                         let cur_in_idx = (lin.kind.max(0) as usize).min(3);
                         let cb_in = egui::ComboBox::from_id_salt("props_lead_in_kind")
                             .selected_text(lead_kinds[cur_in_idx])
-                            .width(88.0)
+                            .width(combo_w)
                             .show_ui(ui, |ui| {
                                 let mut picked = None;
                                 for (idx, name) in lead_kinds.iter().enumerate() {
@@ -866,19 +891,34 @@ impl PropertiesPanel {
                             WidgetInfo::labeled(Role::ComboBox, true, "Entry type")
                         });
                         if let Some(Some(k)) = cb_in.inner {
+                            let prev_k = lin.kind;
                             lin.kind = k;
+                            if prev_k == 0 && k != 0 && lin.length <= 0.0 {
+                                lin.length = 3.0;
+                                lin.angle_deg = 90.0;
+                                lin.radius = 1.5;
+                                self.lead_in_len_draft = fmt_num(lin.length * len_mul);
+                                self.lead_in_angle_draft = fmt_num(lin.angle_deg);
+                                self.lead_in_radius_draft = fmt_num(lin.radius * len_mul);
+                            } else if k == 2 && lin.angle_deg > 1e-3 {
+                                let tan_half = (lin.angle_deg.to_radians() * 0.5).tan();
+                                if tan_half > 1e-4 {
+                                    lin.radius = (lin.length / tan_half).max(0.05);
+                                    self.lead_in_radius_draft = fmt_num(lin.radius * len_mul);
+                                }
+                            }
                             lin_changed = true;
                         }
                         ui.end_row();
 
-                        // Single AccessKit node matching "Lead-in" — row label uses "In len"
+                        // Lead-in length (single AccessKit node matching "Lead-in")
                         let li_lbl = format!("Lead-in ({len_unit})");
                         ui.label("In len")
                             .on_hover_text(format!("Lead-in length ({len_unit})"));
                         let (_, commit_li) = add_prop_text_edit(
                             ui,
                             &mut self.lead_in_len_draft,
-                            82.0,
+                            input_w,
                             &li_lbl,
                             &self.field_rects,
                             &mut self.next_field_rects,
@@ -892,6 +932,13 @@ impl PropertiesPanel {
                             if lin.kind == 0 && lin.length > 0.0 {
                                 lin.kind = 1;
                             }
+                            if lin.kind == 2 && lin.angle_deg > 1e-3 {
+                                let tan_half = (lin.angle_deg.to_radians() * 0.5).tan();
+                                if tan_half > 1e-4 {
+                                    lin.radius = (lin.length / tan_half).max(0.05);
+                                    self.lead_in_radius_draft = fmt_num(lin.radius * len_mul);
+                                }
+                            }
                             lin_changed = true;
                         }
                         ui.end_row();
@@ -900,7 +947,7 @@ impl PropertiesPanel {
                         let (_, commit_ang) = add_prop_text_edit(
                             ui,
                             &mut self.lead_in_angle_draft,
-                            82.0,
+                            input_w,
                             "Entry angle (°)",
                             &self.field_rects,
                             &mut self.next_field_rects,
@@ -908,15 +955,50 @@ impl PropertiesPanel {
                         );
                         if commit_ang && let Some(deg) = parse_num(&self.lead_in_angle_draft) {
                             lin.angle_deg = deg.clamp(0.0, 180.0);
+                            if lin.kind == 2 && lin.angle_deg > 1e-3 {
+                                let tan_half = (lin.angle_deg.to_radians() * 0.5).tan();
+                                if tan_half > 1e-4 {
+                                    lin.radius = (lin.length / tan_half).max(0.05);
+                                    self.lead_in_radius_draft = fmt_num(lin.radius * len_mul);
+                                }
+                            }
                             lin_changed = true;
                         }
                         ui.end_row();
+
+                        if lin.kind == 2 || lin.kind == 3 {
+                            let lr_lbl = format!("Lead-in radius ({len_unit})");
+                            ui.label("In radius").on_hover_text(&lr_lbl);
+                            let (_, commit_lr) = add_prop_text_edit(
+                                ui,
+                                &mut self.lead_in_radius_draft,
+                                input_w,
+                                &lr_lbl,
+                                &self.field_rects,
+                                &mut self.next_field_rects,
+                                &mut self.next_prop_input_ids,
+                            );
+                            if commit_lr
+                                && let Some(r_disp) = parse_num(&self.lead_in_radius_draft)
+                                && r_disp > 0.0
+                            {
+                                let r_mm = (r_disp * len_inv).max(0.05);
+                                lin.radius = r_mm;
+                                if lin.kind == 2 && lin.angle_deg > 1e-3 {
+                                    let tan_half = (lin.angle_deg.to_radians() * 0.5).tan();
+                                    lin.length = (r_mm * tan_half).max(0.05);
+                                    self.lead_in_len_draft = fmt_num(lin.length * len_mul);
+                                }
+                                lin_changed = true;
+                            }
+                            ui.end_row();
+                        }
 
                         ui.label("Start pos");
                         let (_, commit_pos) = add_prop_text_edit(
                             ui,
                             &mut self.start_param_draft,
-                            82.0,
+                            input_w,
                             "Start position (0..1)",
                             &self.field_rects,
                             &mut self.next_field_rects,
@@ -932,7 +1014,7 @@ impl PropertiesPanel {
                         let cur_out_idx = (lout.kind.max(0) as usize).min(3);
                         let cb_out = egui::ComboBox::from_id_salt("props_lead_out_kind")
                             .selected_text(lead_kinds[cur_out_idx])
-                            .width(88.0)
+                            .width(combo_w)
                             .show_ui(ui, |ui| {
                                 let mut picked = None;
                                 for (idx, name) in lead_kinds.iter().enumerate() {
@@ -946,7 +1028,22 @@ impl PropertiesPanel {
                             .response
                             .widget_info(|| WidgetInfo::labeled(Role::ComboBox, true, "Exit type"));
                         if let Some(Some(k)) = cb_out.inner {
+                            let prev_k = lout.kind;
                             lout.kind = k;
+                            if prev_k == 0 && k != 0 && lout.length <= 0.0 {
+                                lout.length = 3.0;
+                                lout.angle_deg = 90.0;
+                                lout.radius = 1.5;
+                                self.lead_out_len_draft = fmt_num(lout.length * len_mul);
+                                self.lead_out_angle_draft = fmt_num(lout.angle_deg);
+                                self.lead_out_radius_draft = fmt_num(lout.radius * len_mul);
+                            } else if k == 2 && lout.angle_deg > 1e-3 {
+                                let tan_half = (lout.angle_deg.to_radians() * 0.5).tan();
+                                if tan_half > 1e-4 {
+                                    lout.radius = (lout.length / tan_half).max(0.05);
+                                    self.lead_out_radius_draft = fmt_num(lout.radius * len_mul);
+                                }
+                            }
                             lout_changed = true;
                         }
                         ui.end_row();
@@ -955,7 +1052,7 @@ impl PropertiesPanel {
                         let (_, commit_lo) = add_prop_text_edit(
                             ui,
                             &mut self.lead_out_len_draft,
-                            82.0,
+                            input_w,
                             "Exit len",
                             &self.field_rects,
                             &mut self.next_field_rects,
@@ -966,9 +1063,72 @@ impl PropertiesPanel {
                             && len >= 0.0
                         {
                             lout.length = len * len_inv;
+                            if lout.kind == 0 && lout.length > 0.0 {
+                                lout.kind = 1;
+                            }
+                            if lout.kind == 2 && lout.angle_deg > 1e-3 {
+                                let tan_half = (lout.angle_deg.to_radians() * 0.5).tan();
+                                if tan_half > 1e-4 {
+                                    lout.radius = (lout.length / tan_half).max(0.05);
+                                    self.lead_out_radius_draft = fmt_num(lout.radius * len_mul);
+                                }
+                            }
                             lout_changed = true;
                         }
                         ui.end_row();
+
+                        if lout.kind != 0 {
+                            ui.label("Exit angle");
+                            let (_, commit_oa) = add_prop_text_edit(
+                                ui,
+                                &mut self.lead_out_angle_draft,
+                                input_w,
+                                "Exit angle (°)",
+                                &self.field_rects,
+                                &mut self.next_field_rects,
+                                &mut self.next_prop_input_ids,
+                            );
+                            if commit_oa && let Some(deg) = parse_num(&self.lead_out_angle_draft) {
+                                lout.angle_deg = deg.clamp(0.0, 180.0);
+                                if lout.kind == 2 && lout.angle_deg > 1e-3 {
+                                    let tan_half = (lout.angle_deg.to_radians() * 0.5).tan();
+                                    if tan_half > 1e-4 {
+                                        lout.radius = (lout.length / tan_half).max(0.05);
+                                        self.lead_out_radius_draft = fmt_num(lout.radius * len_mul);
+                                    }
+                                }
+                                lout_changed = true;
+                            }
+                            ui.end_row();
+                        }
+
+                        if lout.kind == 2 || lout.kind == 3 {
+                            let lor_lbl = format!("Exit radius ({len_unit})");
+                            ui.label("Exit radius").on_hover_text(&lor_lbl);
+                            let (_, commit_or) = add_prop_text_edit(
+                                ui,
+                                &mut self.lead_out_radius_draft,
+                                input_w,
+                                &lor_lbl,
+                                &self.field_rects,
+                                &mut self.next_field_rects,
+                                &mut self.next_prop_input_ids,
+                            );
+                            if commit_or
+                                && let Some(r_disp) = parse_num(&self.lead_out_radius_draft)
+                                && r_disp > 0.0
+                            {
+                                let r_mm = (r_disp * len_inv).max(0.05);
+                                lout.radius = r_mm;
+                                if lout.kind == 2 && lout.angle_deg > 1e-3 {
+                                    let tan_half = (lout.angle_deg.to_radians() * 0.5).tan();
+                                    lout.length = (r_mm * tan_half).max(0.05);
+                                    self.lead_out_len_draft = fmt_num(lout.length * len_mul);
+                                }
+                                lout_changed = true;
+                            }
+                            ui.end_row();
+                        }
 
                         // Kerf
                         ui.label("Kerf");
@@ -981,7 +1141,7 @@ impl PropertiesPanel {
                             .unwrap_or("None");
                         let cb_kerf = egui::ComboBox::from_id_salt("props_kerf_comp")
                             .selected_text(cur_k_lbl)
-                            .width(88.0)
+                            .width(combo_w)
                             .show_ui(ui, |ui| {
                                 let mut picked = None;
                                 for (v, l) in kerf_modes {
@@ -1010,7 +1170,7 @@ impl PropertiesPanel {
                         let (_, commit_kw) = add_prop_text_edit(
                             ui,
                             &mut self.kerf_width_draft,
-                            82.0,
+                            input_w,
                             "Kerf width",
                             &self.field_rects,
                             &mut self.next_field_rects,
@@ -1030,101 +1190,115 @@ impl PropertiesPanel {
                         ui.end_row();
                     });
 
-                if lin_changed {
+                if lin_changed || lout_changed {
                     lead_diagram.set_leads(&lin, &lout);
+                }
+                if lin_changed {
                     actions.push(DesignInspectorAction::SetLeadIn(lin));
                 }
                 if lout_changed {
-                    lead_diagram.set_leads(&active_craft.lead_in, &lout);
                     actions.push(DesignInspectorAction::SetLeadOut(lout));
                 }
 
                 ui.add_space(4.0);
                 lead_diagram.show(ui);
+            });
 
-                ui.separator();
-                ui.label(RichText::new("Craft").strong().small());
-                ui.horizontal(|ui| {
-                    ui.label("Micro-joint:");
-                    let cnt_resp = ui.add(egui::DragValue::new(&mut self.mj_count).range(0..=32));
-                    cnt_resp.widget_info(|| {
-                        WidgetInfo::labeled(Role::SpinButton, true, "Micro-joint count")
+        ui.add_space(4.0);
+        egui::CollapsingHeader::new(RichText::new("Craft").strong())
+            .id_salt("props_sec_craft")
+            .default_open(true)
+            .show(ui, |ui| {
+                egui::Grid::new("props_craft_grid")
+                    .num_columns(2)
+                    .min_col_width(78.0)
+                    .spacing(vec2(6.0, 4.0))
+                    .show(ui, |ui| {
+                        ui.label("Micro-joint");
+                        ui.horizontal(|ui| {
+                            let cnt_resp =
+                                ui.add(egui::DragValue::new(&mut self.mj_count).range(0..=32));
+                            cnt_resp.widget_info(|| {
+                                WidgetInfo::labeled(Role::SpinButton, true, "Micro-joint count")
+                            });
+                            let mjw_lbl = format!("Micro-joint width ({len_unit})");
+                            let (_, commit_mjw) = add_prop_text_edit(
+                                ui,
+                                &mut self.mj_width_draft,
+                                46.0,
+                                &mjw_lbl,
+                                &self.field_rects,
+                                &mut self.next_field_rects,
+                                &mut self.next_prop_input_ids,
+                            );
+                            if cnt_resp.changed() || commit_mjw {
+                                let w = (parse_num(&self.mj_width_draft).unwrap_or(0.5) * len_inv)
+                                    .max(0.05);
+                                actions.push(DesignInspectorAction::SetMicroJoint {
+                                    count: self.mj_count,
+                                    width_mm: w,
+                                });
+                            }
+                        });
+                        ui.end_row();
+
+                        if ui.checkbox(&mut self.overcut_enabled, "Overcut").changed() {
+                            let len = (parse_num(&self.overcut_len_draft).unwrap_or(1.0) * len_inv)
+                                .max(0.0);
+                            actions.push(DesignInspectorAction::SetOvercut {
+                                enabled: self.overcut_enabled,
+                                length_mm: len,
+                            });
+                        }
+                        let ov_lbl = format!("Overcut length ({len_unit})");
+                        let (_, commit_ov) = add_prop_text_edit(
+                            ui,
+                            &mut self.overcut_len_draft,
+                            input_w,
+                            &ov_lbl,
+                            &self.field_rects,
+                            &mut self.next_field_rects,
+                            &mut self.next_prop_input_ids,
+                        );
+                        if commit_ov && self.overcut_enabled {
+                            let len = (parse_num(&self.overcut_len_draft).unwrap_or(1.0) * len_inv)
+                                .max(0.0);
+                            actions.push(DesignInspectorAction::SetOvercut {
+                                enabled: true,
+                                length_mm: len,
+                            });
+                        }
+                        ui.end_row();
+
+                        if ui.checkbox(&mut self.gap_enabled, "Gap").changed() {
+                            let len =
+                                (parse_num(&self.gap_len_draft).unwrap_or(0.5) * len_inv).max(0.0);
+                            actions.push(DesignInspectorAction::SetGap {
+                                enabled: self.gap_enabled,
+                                length_mm: len,
+                            });
+                        }
+                        let gp_lbl = format!("Gap length ({len_unit})");
+                        let (_, commit_gp) = add_prop_text_edit(
+                            ui,
+                            &mut self.gap_len_draft,
+                            input_w,
+                            &gp_lbl,
+                            &self.field_rects,
+                            &mut self.next_field_rects,
+                            &mut self.next_prop_input_ids,
+                        );
+                        if commit_gp && self.gap_enabled {
+                            let len =
+                                (parse_num(&self.gap_len_draft).unwrap_or(0.5) * len_inv).max(0.0);
+                            actions.push(DesignInspectorAction::SetGap {
+                                enabled: true,
+                                length_mm: len,
+                            });
+                        }
+                        ui.end_row();
                     });
-                    let mjw_lbl = format!("Micro-joint width ({len_unit})");
-                    let (_, commit_mjw) = add_prop_text_edit(
-                        ui,
-                        &mut self.mj_width_draft,
-                        42.0,
-                        &mjw_lbl,
-                        &self.field_rects,
-                        &mut self.next_field_rects,
-                        &mut self.next_prop_input_ids,
-                    );
-                    if cnt_resp.changed() || commit_mjw {
-                        let w =
-                            (parse_num(&self.mj_width_draft).unwrap_or(0.5) * len_inv).max(0.05);
-                        actions.push(DesignInspectorAction::SetMicroJoint {
-                            count: self.mj_count,
-                            width_mm: w,
-                        });
-                    }
-                });
-                ui.horizontal(|ui| {
-                    if ui.checkbox(&mut self.overcut_enabled, "Overcut").changed() {
-                        let len =
-                            (parse_num(&self.overcut_len_draft).unwrap_or(1.0) * len_inv).max(0.0);
-                        actions.push(DesignInspectorAction::SetOvercut {
-                            enabled: self.overcut_enabled,
-                            length_mm: len,
-                        });
-                    }
-                    let ov_lbl = format!("Overcut length ({len_unit})");
-                    let (_, commit_ov) = add_prop_text_edit(
-                        ui,
-                        &mut self.overcut_len_draft,
-                        48.0,
-                        &ov_lbl,
-                        &self.field_rects,
-                        &mut self.next_field_rects,
-                        &mut self.next_prop_input_ids,
-                    );
-                    if commit_ov && self.overcut_enabled {
-                        let len =
-                            (parse_num(&self.overcut_len_draft).unwrap_or(1.0) * len_inv).max(0.0);
-                        actions.push(DesignInspectorAction::SetOvercut {
-                            enabled: true,
-                            length_mm: len,
-                        });
-                    }
-                });
-                ui.horizontal(|ui| {
-                    if ui.checkbox(&mut self.gap_enabled, "Gap").changed() {
-                        let len =
-                            (parse_num(&self.gap_len_draft).unwrap_or(0.5) * len_inv).max(0.0);
-                        actions.push(DesignInspectorAction::SetGap {
-                            enabled: self.gap_enabled,
-                            length_mm: len,
-                        });
-                    }
-                    let gp_lbl = format!("Gap length ({len_unit})");
-                    let (_, commit_gp) = add_prop_text_edit(
-                        ui,
-                        &mut self.gap_len_draft,
-                        48.0,
-                        &gp_lbl,
-                        &self.field_rects,
-                        &mut self.next_field_rects,
-                        &mut self.next_prop_input_ids,
-                    );
-                    if commit_gp && self.gap_enabled {
-                        let len =
-                            (parse_num(&self.gap_len_draft).unwrap_or(0.5) * len_inv).max(0.0);
-                        actions.push(DesignInspectorAction::SetGap {
-                            enabled: true,
-                            length_mm: len,
-                        });
-                    }
-                });
+
                 ui.horizontal_wrapped(|ui| {
                     if ui.checkbox(&mut self.seal_enabled, "Seal").changed() {
                         actions.push(DesignInspectorAction::SetSeal(self.seal_enabled));
@@ -1143,15 +1317,19 @@ impl PropertiesPanel {
                         actions.push(DesignInspectorAction::AutoCoolPoints);
                     }
                 });
+            });
 
-                if !inherited_fields.is_empty() {
-                    ui.separator();
-                    ui.label(RichText::new("Process Overrides").strong().small());
+        if !inherited_fields.is_empty() {
+            ui.add_space(4.0);
+            egui::CollapsingHeader::new(RichText::new("Process Overrides").strong())
+                .id_salt("props_sec_overrides")
+                .default_open(false)
+                .show(ui, |ui| {
                     for f in inherited_fields {
                         f.show(ui);
                     }
-                }
-            });
+                });
+        }
 
         std::mem::swap(&mut self.field_rects, &mut self.next_field_rects);
         self.next_field_rects.clear();
@@ -1182,21 +1360,24 @@ fn reverse_contour(c: &mut Contour) {
     }
 }
 
-/// Apply one [`DesignInspectorAction`] directly to `doc` and keep `lead_diagram` synchronized.
+/// Apply one [`DesignInspectorAction`] to `selected` parts in `doc`, respecting `scope`
+/// (`WholePart` or `Contour(ci)`), and keep `lead_diagram` synchronized.
 /// Returns `true` when the document changed.
-pub fn apply_inspector_action(
-    doc: &mut Document,
-    lead_diagram: &mut LeadDiagram,
+pub fn apply_inspector_action_scoped(
     action: &DesignInspectorAction,
+    doc: &mut Document,
+    selected: &[usize],
+    scope: InspectorScope,
+    lead_diagram: &mut LeadDiagram,
 ) -> bool {
-    let selected: Vec<usize> = doc
-        .parts
-        .iter()
-        .enumerate()
-        .filter_map(|(i, p)| p.selected.then_some(i))
-        .collect();
     if selected.is_empty() {
         return false;
+    }
+
+    fn contour_craft_mut(part: &mut Part, ci: usize) -> Option<&mut rslaser_model::Craft> {
+        let base = part.craft.clone();
+        let c = part.contours.get_mut(ci)?;
+        Some(c.craft.get_or_insert(base))
     }
 
     match action {
@@ -1208,8 +1389,10 @@ pub fn apply_inspector_action(
             if *width_mm <= 1e-6 || *height_mm <= 1e-6 {
                 return false;
             }
-            for &pi in &selected {
-                let part = &mut doc.parts[pi];
+            for &pi in selected {
+                let Some(part) = doc.parts.get_mut(pi) else {
+                    continue;
+                };
                 let bb = part.bbox();
                 let old_w = bb.width();
                 let old_h = bb.height();
@@ -1234,19 +1417,26 @@ pub fn apply_inspector_action(
             true
         }
         DesignInspectorAction::MoveSelected { x_mm, y_mm } => {
-            let first_bb = doc.parts[selected[0]].bbox();
+            let Some(first_part) = doc.parts.get(selected[0]) else {
+                return false;
+            };
+            let first_bb = first_part.bbox();
             let dx = *x_mm - first_bb.min.x;
             let dy = *y_mm - first_bb.min.y;
-            for &pi in &selected {
-                transform_part(&mut doc.parts[pi], |p| Point::new(p.x + dx, p.y + dy));
+            for &pi in selected {
+                if let Some(part) = doc.parts.get_mut(pi) {
+                    transform_part(part, |p| Point::new(p.x + dx, p.y + dy));
+                }
             }
             true
         }
         DesignInspectorAction::RotateSelected { deg } => {
             let rad = deg * PI / 180.0;
             let (s, c) = (rad.sin(), rad.cos());
-            for &pi in &selected {
-                let part = &mut doc.parts[pi];
+            for &pi in selected {
+                let Some(part) = doc.parts.get_mut(pi) else {
+                    continue;
+                };
                 let bb = part.bbox();
                 let cx = 0.5 * (bb.min.x + bb.max.x);
                 let cy = 0.5 * (bb.min.y + bb.max.y);
@@ -1260,34 +1450,95 @@ pub fn apply_inspector_action(
         }
         DesignInspectorAction::SetLayer(layer) => {
             let l = (*layer).min((N_LAYERS - 1) as u8) as i32;
-            for &pi in &selected {
-                doc.parts[pi].layer = Some(l);
-                doc.parts[pi].craft.layer = l;
+            for &pi in selected {
+                if let Some(part) = doc.parts.get_mut(pi) {
+                    part.layer = Some(l);
+                    part.craft.layer = l;
+                }
             }
             true
         }
         DesignInspectorAction::SetPartName(name) => {
-            doc.parts[selected[0]].name = name.clone();
-            true
+            if let Some(part) = doc.parts.get_mut(selected[0]) {
+                part.name = name.clone();
+                true
+            } else {
+                false
+            }
         }
         DesignInspectorAction::SetLeadIn(params) => {
-            for &pi in &selected {
-                doc.parts[pi].craft.lead_in = params.clone();
+            for &pi in selected {
+                let Some(part) = doc.parts.get_mut(pi) else {
+                    continue;
+                };
+                match scope {
+                    InspectorScope::WholePart => part.craft.lead_in = params.clone(),
+                    InspectorScope::Contour(ci) => {
+                        if let Some(cc) = contour_craft_mut(part, ci) {
+                            cc.lead_in = params.clone();
+                        }
+                    }
+                }
             }
-            lead_diagram.set_leads(params, &doc.parts[selected[0]].craft.lead_out);
+            if let Some(first) = doc.parts.get(selected[0]) {
+                let lout = match scope {
+                    InspectorScope::Contour(ci) => first
+                        .contours
+                        .get(ci)
+                        .and_then(|c| c.craft.as_ref())
+                        .map(|c| &c.lead_out)
+                        .unwrap_or(&first.craft.lead_out),
+                    InspectorScope::WholePart => &first.craft.lead_out,
+                };
+                lead_diagram.set_leads(params, lout);
+            }
             true
         }
         DesignInspectorAction::SetLeadOut(params) => {
-            for &pi in &selected {
-                doc.parts[pi].craft.lead_out = params.clone();
+            for &pi in selected {
+                let Some(part) = doc.parts.get_mut(pi) else {
+                    continue;
+                };
+                match scope {
+                    InspectorScope::WholePart => part.craft.lead_out = params.clone(),
+                    InspectorScope::Contour(ci) => {
+                        if let Some(cc) = contour_craft_mut(part, ci) {
+                            cc.lead_out = params.clone();
+                        }
+                    }
+                }
             }
-            lead_diagram.set_leads(&doc.parts[selected[0]].craft.lead_in, params);
+            if let Some(first) = doc.parts.get(selected[0]) {
+                let lin = match scope {
+                    InspectorScope::Contour(ci) => first
+                        .contours
+                        .get(ci)
+                        .and_then(|c| c.craft.as_ref())
+                        .map(|c| &c.lead_in)
+                        .unwrap_or(&first.craft.lead_in),
+                    InspectorScope::WholePart => &first.craft.lead_in,
+                };
+                lead_diagram.set_leads(lin, params);
+            }
             true
         }
         DesignInspectorAction::SetKerf { comp, width_mm } => {
-            for &pi in &selected {
-                doc.parts[pi].craft.kerf_comp = *comp;
-                doc.parts[pi].craft.kerf_width = width_mm.max(0.0);
+            for &pi in selected {
+                let Some(part) = doc.parts.get_mut(pi) else {
+                    continue;
+                };
+                match scope {
+                    InspectorScope::WholePart => {
+                        part.craft.kerf_comp = *comp;
+                        part.craft.kerf_width = width_mm.max(0.0);
+                    }
+                    InspectorScope::Contour(ci) => {
+                        if let Some(cc) = contour_craft_mut(part, ci) {
+                            cc.kerf_comp = *comp;
+                            cc.kerf_width = width_mm.max(0.0);
+                        }
+                    }
+                }
             }
             lead_diagram.set_kerf(*comp, *width_mm);
             true
@@ -1295,95 +1546,197 @@ pub fn apply_inspector_action(
         DesignInspectorAction::SetMicroJoint { count, width_mm } => {
             let n = (*count).max(0) as usize;
             let w = width_mm.max(0.05);
-            for &pi in &selected {
-                let part = &mut doc.parts[pi];
-                let total = part.contours.first().map(|c| c.length()).unwrap_or(0.0);
-                part.craft.micro_joints.clear();
-                if n > 0 && total > 1e-6 {
-                    for k in 0..n {
-                        part.craft
-                            .micro_joints
-                            .push(MicroJoint::new(total * (k as f64) / (n as f64), w));
+            for &pi in selected {
+                let Some(part) = doc.parts.get_mut(pi) else {
+                    continue;
+                };
+                match scope {
+                    InspectorScope::WholePart => {
+                        let total = part.contours.first().map(|c| c.length()).unwrap_or(0.0);
+                        part.craft.micro_joints.clear();
+                        if n > 0 && total > 1e-6 {
+                            for k in 0..n {
+                                part.craft
+                                    .micro_joints
+                                    .push(MicroJoint::new(total * (k as f64) / (n as f64), w));
+                            }
+                        }
+                    }
+                    InspectorScope::Contour(ci) => {
+                        let total = part.contours.get(ci).map(|c| c.length()).unwrap_or(0.0);
+                        if let Some(cc) = contour_craft_mut(part, ci) {
+                            cc.micro_joints.clear();
+                            if n > 0 && total > 1e-6 {
+                                for k in 0..n {
+                                    cc.micro_joints
+                                        .push(MicroJoint::new(total * (k as f64) / (n as f64), w));
+                                }
+                            }
+                        }
                     }
                 }
             }
             true
         }
         DesignInspectorAction::SetOvercut { enabled, length_mm } => {
-            for &pi in &selected {
-                doc.parts[pi].craft.overcut = (*enabled).then_some(length_mm.max(0.0));
+            for &pi in selected {
+                let Some(part) = doc.parts.get_mut(pi) else {
+                    continue;
+                };
+                match scope {
+                    InspectorScope::WholePart => {
+                        part.craft.overcut = (*enabled).then_some(length_mm.max(0.0));
+                    }
+                    InspectorScope::Contour(ci) => {
+                        if let Some(cc) = contour_craft_mut(part, ci) {
+                            cc.overcut = (*enabled).then_some(length_mm.max(0.0));
+                        }
+                    }
+                }
             }
             true
         }
         DesignInspectorAction::SetGap { enabled, length_mm } => {
-            for &pi in &selected {
-                if *enabled {
-                    doc.parts[pi]
-                        .craft
-                        .extra
-                        .insert("gap".to_string(), json!(length_mm.max(0.0)));
-                } else {
-                    doc.parts[pi].craft.extra.shift_remove("gap");
+            for &pi in selected {
+                let Some(part) = doc.parts.get_mut(pi) else {
+                    continue;
+                };
+                let target = match scope {
+                    InspectorScope::WholePart => Some(&mut part.craft),
+                    InspectorScope::Contour(ci) => contour_craft_mut(part, ci),
+                };
+                if let Some(craft) = target {
+                    if *enabled {
+                        craft
+                            .extra
+                            .insert("gap".to_string(), json!(length_mm.max(0.0)));
+                    } else {
+                        craft.extra.shift_remove("gap");
+                    }
                 }
             }
             true
         }
         DesignInspectorAction::SetSeal(on) => {
-            for &pi in &selected {
-                if *on {
-                    doc.parts[pi]
-                        .craft
-                        .extra
-                        .insert("seal".to_string(), json!(true));
-                } else {
-                    doc.parts[pi].craft.extra.shift_remove("seal");
+            for &pi in selected {
+                let Some(part) = doc.parts.get_mut(pi) else {
+                    continue;
+                };
+                let target = match scope {
+                    InspectorScope::WholePart => Some(&mut part.craft),
+                    InspectorScope::Contour(ci) => contour_craft_mut(part, ci),
+                };
+                if let Some(craft) = target {
+                    if *on {
+                        craft.extra.insert("seal".to_string(), json!(true));
+                    } else {
+                        craft.extra.shift_remove("seal");
+                    }
                 }
             }
             true
         }
         DesignInspectorAction::SetStartParam(frac) => {
-            for &pi in &selected {
-                doc.parts[pi].craft.start_param = Some(frac.rem_euclid(1.0));
+            for &pi in selected {
+                let Some(part) = doc.parts.get_mut(pi) else {
+                    continue;
+                };
+                match scope {
+                    InspectorScope::WholePart => {
+                        part.craft.start_param = Some(frac.rem_euclid(1.0));
+                    }
+                    InspectorScope::Contour(ci) => {
+                        if let Some(cc) = contour_craft_mut(part, ci) {
+                            cc.start_param = Some(frac.rem_euclid(1.0));
+                        }
+                    }
+                }
             }
             true
         }
         DesignInspectorAction::ReverseDirection => {
-            for &pi in &selected {
-                for c in &mut doc.parts[pi].contours {
-                    reverse_contour(c);
+            for &pi in selected {
+                let Some(part) = doc.parts.get_mut(pi) else {
+                    continue;
+                };
+                match scope {
+                    InspectorScope::WholePart => {
+                        for c in &mut part.contours {
+                            reverse_contour(c);
+                        }
+                    }
+                    InspectorScope::Contour(ci) => {
+                        if let Some(c) = part.contours.get_mut(ci) {
+                            reverse_contour(c);
+                        }
+                    }
                 }
             }
             true
         }
         DesignInspectorAction::SetCoolPointsEnabled(on) => {
-            for &pi in &selected {
-                let part = &mut doc.parts[pi];
-                if !*on {
-                    part.craft.cool_points.clear();
-                } else if part.craft.cool_points.is_empty()
-                    && let Some(c) = part.contours.first()
-                {
-                    let len = c.length();
-                    if len > 1e-6 {
-                        part.craft
-                            .cool_points
-                            .push(CoolPoint::ArcLength(len * 0.25));
+            for &pi in selected {
+                let Some(part) = doc.parts.get_mut(pi) else {
+                    continue;
+                };
+                match scope {
+                    InspectorScope::WholePart => {
+                        if !*on {
+                            part.craft.cool_points.clear();
+                        } else if part.craft.cool_points.is_empty()
+                            && let Some(c) = part.contours.first()
+                        {
+                            let len = c.length();
+                            if len > 1e-6 {
+                                part.craft
+                                    .cool_points
+                                    .push(CoolPoint::ArcLength(len * 0.25));
+                            }
+                        }
+                    }
+                    InspectorScope::Contour(ci) => {
+                        let len = part.contours.get(ci).map(|c| c.length()).unwrap_or(0.0);
+                        if let Some(cc) = contour_craft_mut(part, ci) {
+                            if !*on {
+                                cc.cool_points.clear();
+                            } else if cc.cool_points.is_empty() && len > 1e-6 {
+                                cc.cool_points.push(CoolPoint::ArcLength(len * 0.25));
+                            }
+                        }
                     }
                 }
             }
             true
         }
         DesignInspectorAction::AutoCoolPoints => {
-            for &pi in &selected {
-                let part = &mut doc.parts[pi];
-                part.craft.cool_points.clear();
-                if let Some(c) = part.contours.first() {
-                    let total = c.length();
-                    if total > 1e-6 {
-                        for k in 1..=4 {
-                            part.craft
-                                .cool_points
-                                .push(CoolPoint::ArcLength(total * (k as f64) / 4.0));
+            for &pi in selected {
+                let Some(part) = doc.parts.get_mut(pi) else {
+                    continue;
+                };
+                match scope {
+                    InspectorScope::WholePart => {
+                        part.craft.cool_points.clear();
+                        if let Some(c) = part.contours.first() {
+                            let total = c.length();
+                            if total > 1e-6 {
+                                for k in 1..=4 {
+                                    part.craft
+                                        .cool_points
+                                        .push(CoolPoint::ArcLength(total * (k as f64) / 4.0));
+                                }
+                            }
+                        }
+                    }
+                    InspectorScope::Contour(ci) => {
+                        let total = part.contours.get(ci).map(|c| c.length()).unwrap_or(0.0);
+                        if let Some(cc) = contour_craft_mut(part, ci) {
+                            cc.cool_points.clear();
+                            if total > 1e-6 {
+                                for k in 1..=4 {
+                                    cc.cool_points
+                                        .push(CoolPoint::ArcLength(total * (k as f64) / 4.0));
+                                }
+                            }
                         }
                     }
                 }
@@ -1392,6 +1745,29 @@ pub fn apply_inspector_action(
         }
         DesignInspectorAction::SetScope(_) | DesignInspectorAction::DispatchCommand(_) => false,
     }
+}
+
+/// Apply one [`DesignInspectorAction`] directly to `doc` and keep `lead_diagram` synchronized.
+/// Delegates to [`apply_inspector_action_scoped`] with [`InspectorScope::WholePart`].
+/// Returns `true` when the document changed.
+pub fn apply_inspector_action(
+    doc: &mut Document,
+    lead_diagram: &mut LeadDiagram,
+    action: &DesignInspectorAction,
+) -> bool {
+    let selected: Vec<usize> = doc
+        .parts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| p.selected.then_some(i))
+        .collect();
+    apply_inspector_action_scoped(
+        action,
+        doc,
+        &selected,
+        InspectorScope::WholePart,
+        lead_diagram,
+    )
 }
 
 // =========================================================================
@@ -1568,21 +1944,70 @@ pub enum CadDialogAction {
 
 /// Compact CAD/CAM quick action bar opening parameter popovers.
 pub fn show_cad_quick_bar(ui: &mut egui::Ui, state: &mut CadDialogState) {
-    ui.horizontal_wrapped(|ui| {
-        for (kind, label) in [
-            (CadPopoverKind::Array, "Array…"),
-            (CadPopoverKind::OffsetFillet, "Offset/Fillet…"),
-            (CadPopoverKind::AlignDistribute, "Align…"),
-            (CadPopoverKind::SizeAnchor, "Size…"),
-            (CadPopoverKind::Text, "Text…"),
-            (CadPopoverKind::Qr, "QR…"),
-        ] {
-            let active = state.open_kind == kind;
-            if ui.selectable_label(active, label).clicked() {
-                state.open_kind = if active { CadPopoverKind::None } else { kind };
-            }
+    let tokens = ThemeTokens::for_theme(current_theme_from_ctx(ui.ctx()));
+    for (kind, icon, label, acc_label, tip) in [
+        (
+            CadPopoverKind::Array,
+            "layout-grid",
+            "Array…",
+            "Array…",
+            "Create rectangular or circular array",
+        ),
+        (
+            CadPopoverKind::OffsetFillet,
+            "brackets-contain",
+            "Offset…",
+            "Offset/Fillet…",
+            "Offset contour or fillet corners",
+        ),
+        (
+            CadPopoverKind::AlignDistribute,
+            "layout-align-center",
+            "Align…",
+            "Align…",
+            "Align or distribute selected parts",
+        ),
+        (
+            CadPopoverKind::SizeAnchor,
+            "dimensions",
+            "Size…",
+            "Size…",
+            "Resize with 9-point anchor",
+        ),
+        (
+            CadPopoverKind::Text,
+            "typography",
+            "Text…",
+            "Text…",
+            "Place vector text",
+        ),
+        (
+            CadPopoverKind::Qr,
+            "qrcode",
+            "QR…",
+            "QR…",
+            "Place laser-marked QR code",
+        ),
+    ] {
+        let active = state.open_kind == kind;
+        let tint = if active { tokens.accent } else { tokens.text };
+        let resp = icon_text_button(
+            ui,
+            icon,
+            15.0,
+            label,
+            tint,
+            vec2(0.0, 26.0),
+            None,
+            None,
+            active,
+        )
+        .on_hover_text(tip);
+        resp.widget_info(move || WidgetInfo::labeled(Role::Button, true, acc_label));
+        if resp.clicked() {
+            state.open_kind = if active { CadPopoverKind::None } else { kind };
         }
-    });
+    }
 }
 
 /// Render whichever CAD/CAM parameter popover dialog is currently open.
@@ -1597,6 +2022,7 @@ pub fn show_cad_popover_dialogs(
         CadPopoverKind::None => return None,
         CadPopoverKind::Array => {
             egui::Window::new("Array")
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .collapsible(false)
                 .resizable(false)
                 .show(ctx, |ui| {
@@ -1604,274 +2030,371 @@ pub fn show_cad_popover_dialogs(
                         ui.selectable_value(&mut state.array.circular, false, "Rectangular");
                         ui.selectable_value(&mut state.array.circular, true, "Circular");
                     });
+                    ui.add_space(4.0);
+                    egui::Grid::new("cad_array_grid")
+                        .num_columns(2)
+                        .spacing(vec2(12.0, 6.0))
+                        .show(ui, |ui| {
+                            if state.array.circular {
+                                ui.label("Count");
+                                ui.add(egui::DragValue::new(&mut state.array.count).range(2..=120));
+                                ui.end_row();
+                                ui.label("Radius");
+                                ui.add(
+                                    egui::DragValue::new(&mut state.array.radius_mm)
+                                        .range(1.0..=5000.0)
+                                        .suffix(" mm"),
+                                );
+                                ui.end_row();
+                                ui.label("Start angle");
+                                ui.add(
+                                    egui::DragValue::new(&mut state.array.start_deg)
+                                        .range(-360.0..=360.0)
+                                        .suffix("°"),
+                                );
+                                ui.end_row();
+                                ui.label("Span angle");
+                                ui.add(
+                                    egui::DragValue::new(&mut state.array.span_deg)
+                                        .range(1.0..=360.0)
+                                        .suffix("°"),
+                                );
+                                ui.end_row();
+                            } else {
+                                ui.label("Rows");
+                                ui.add(egui::DragValue::new(&mut state.array.rows).range(1..=200));
+                                ui.end_row();
+                                ui.label("Cols");
+                                ui.add(egui::DragValue::new(&mut state.array.cols).range(1..=200));
+                                ui.end_row();
+                                ui.label("X gap");
+                                ui.add(
+                                    egui::DragValue::new(&mut state.array.dx_mm)
+                                        .range(0.0..=1000.0)
+                                        .suffix(" mm"),
+                                );
+                                ui.end_row();
+                                ui.label("Y gap");
+                                ui.add(
+                                    egui::DragValue::new(&mut state.array.dy_mm)
+                                        .range(0.0..=1000.0)
+                                        .suffix(" mm"),
+                                );
+                                ui.end_row();
+                            }
+                        });
                     if state.array.circular {
-                        ui.add(
-                            egui::DragValue::new(&mut state.array.count)
-                                .range(2..=120)
-                                .prefix("Count: "),
-                        );
-                        ui.add(
-                            egui::DragValue::new(&mut state.array.radius_mm)
-                                .range(1.0..=5000.0)
-                                .suffix(" mm")
-                                .prefix("Radius: "),
-                        );
-                        ui.add(
-                            egui::DragValue::new(&mut state.array.start_deg)
-                                .range(-360.0..=360.0)
-                                .suffix("°")
-                                .prefix("Start: "),
-                        );
-                        ui.add(
-                            egui::DragValue::new(&mut state.array.span_deg)
-                                .range(1.0..=360.0)
-                                .suffix("°")
-                                .prefix("Span: "),
-                        );
                         ui.checkbox(&mut state.array.rotate_items, "Rotate items around center");
-                    } else {
-                        ui.add(
-                            egui::DragValue::new(&mut state.array.rows)
-                                .range(1..=200)
-                                .prefix("Rows: "),
-                        );
-                        ui.add(
-                            egui::DragValue::new(&mut state.array.cols)
-                                .range(1..=200)
-                                .prefix("Cols: "),
-                        );
-                        ui.add(
-                            egui::DragValue::new(&mut state.array.dx_mm)
-                                .range(0.0..=1000.0)
-                                .suffix(" mm")
-                                .prefix("X gap: "),
-                        );
-                        ui.add(
-                            egui::DragValue::new(&mut state.array.dy_mm)
-                                .range(0.0..=1000.0)
-                                .suffix(" mm")
-                                .prefix("Y gap: "),
-                        );
                     }
+                    ui.separator();
                     ui.horizontal(|ui| {
-                        if ui.button("Apply").clicked() {
-                            action = Some(CadDialogAction::ApplyArray(state.array.clone()));
-                            close = true;
-                        }
-                        if ui.button("Cancel").clicked() {
-                            close = true;
-                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("Apply").clicked() {
+                                action = Some(CadDialogAction::ApplyArray(state.array.clone()));
+                                close = true;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                close = true;
+                            }
+                        });
                     });
                 });
         }
         CadPopoverKind::OffsetFillet => {
             egui::Window::new("Offset & Fillet")
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .collapsible(false)
                 .resizable(false)
                 .show(ctx, |ui| {
-                    ui.add(
-                        egui::DragValue::new(&mut state.offset_fillet.offset_mm)
-                            .range(0.05..=500.0)
-                            .suffix(" mm")
-                            .prefix("Offset: "),
-                    );
-                    ui.checkbox(&mut state.offset_fillet.outward, "Outward");
-                    if ui.button("Apply Offset").clicked() {
-                        action = Some(CadDialogAction::ApplyOffset {
-                            offset_mm: state.offset_fillet.offset_mm,
-                            outward: state.offset_fillet.outward,
+                    egui::Grid::new("cad_offset_grid")
+                        .num_columns(2)
+                        .spacing(vec2(12.0, 6.0))
+                        .show(ui, |ui| {
+                            ui.label("Offset");
+                            ui.add(
+                                egui::DragValue::new(&mut state.offset_fillet.offset_mm)
+                                    .range(0.05..=500.0)
+                                    .suffix(" mm"),
+                            );
+                            ui.end_row();
+                            ui.label("Direction");
+                            ui.checkbox(&mut state.offset_fillet.outward, "Outward");
+                            ui.end_row();
+                            ui.label("Fillet radius");
+                            ui.add(
+                                egui::DragValue::new(&mut state.offset_fillet.fillet_radius_mm)
+                                    .range(0.1..=200.0)
+                                    .suffix(" mm"),
+                            );
+                            ui.end_row();
                         });
-                        close = true;
-                    }
                     ui.separator();
-                    ui.add(
-                        egui::DragValue::new(&mut state.offset_fillet.fillet_radius_mm)
-                            .range(0.1..=200.0)
-                            .suffix(" mm")
-                            .prefix("Fillet radius: "),
-                    );
                     ui.horizontal(|ui| {
-                        if ui.button("Apply Fillet").clicked() {
-                            action = Some(CadDialogAction::ApplyFillet {
-                                radius_mm: state.offset_fillet.fillet_radius_mm,
-                            });
-                            close = true;
-                        }
-                        if ui.button("Close").clicked() {
-                            close = true;
-                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("Apply Offset").clicked() {
+                                action = Some(CadDialogAction::ApplyOffset {
+                                    offset_mm: state.offset_fillet.offset_mm,
+                                    outward: state.offset_fillet.outward,
+                                });
+                                close = true;
+                            }
+                            if ui.button("Apply Fillet").clicked() {
+                                action = Some(CadDialogAction::ApplyFillet {
+                                    radius_mm: state.offset_fillet.fillet_radius_mm,
+                                });
+                                close = true;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                close = true;
+                            }
+                        });
                     });
                 });
         }
         CadPopoverKind::AlignDistribute => {
             egui::Window::new("Align & Distribute")
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .collapsible(false)
                 .resizable(false)
                 .show(ctx, |ui| {
                     ui.checkbox(&mut state.align.reference_to_sheet, "Align to sheet");
-                    for (cmd, lbl) in [
-                        ("xform.align_left", "Align Left"),
-                        ("xform.align_right", "Align Right"),
-                        ("xform.align_top", "Align Top"),
-                        ("xform.align_bottom", "Align Bottom"),
-                        ("xform.align_hcenter", "Center H"),
-                        ("xform.align_vcenter", "Center V"),
-                        ("xform.align", "Distribute H"),
-                    ] {
-                        if ui.button(lbl).clicked() {
-                            if cmd == "xform.align" {
-                                state.pending_distribute = Some(CadDistributeAxis::Horizontal);
+                    ui.add_space(4.0);
+                    egui::Grid::new("cad_align_grid")
+                        .num_columns(2)
+                        .spacing(vec2(8.0, 6.0))
+                        .show(ui, |ui| {
+                            for (i, (cmd, lbl)) in [
+                                ("xform.align_left", "Align Left"),
+                                ("xform.align_right", "Align Right"),
+                                ("xform.align_top", "Align Top"),
+                                ("xform.align_bottom", "Align Bottom"),
+                                ("xform.align_hcenter", "Center H"),
+                                ("xform.align_vcenter", "Center V"),
+                            ]
+                            .iter()
+                            .enumerate()
+                            {
+                                if ui
+                                    .add_sized([110.0, 24.0], egui::Button::new(*lbl))
+                                    .clicked()
+                                {
+                                    action =
+                                        Some(CadDialogAction::AlignCommand((*cmd).to_string()));
+                                    close = true;
+                                }
+                                if i % 2 == 1 {
+                                    ui.end_row();
+                                }
                             }
-                            action = Some(CadDialogAction::AlignCommand(cmd.to_string()));
-                            close = true;
-                        }
-                    }
-                    if ui.button("Distribute V").clicked() {
-                        state.pending_distribute = Some(CadDistributeAxis::Vertical);
-                        close = true;
-                    }
-                    if ui.button("Close").clicked() {
-                        close = true;
-                    }
+                            if ui
+                                .add_sized([110.0, 24.0], egui::Button::new("Distribute H"))
+                                .clicked()
+                            {
+                                state.pending_distribute = Some(CadDistributeAxis::Horizontal);
+                                action =
+                                    Some(CadDialogAction::AlignCommand("xform.align".to_string()));
+                                close = true;
+                            }
+                            if ui
+                                .add_sized([110.0, 24.0], egui::Button::new("Distribute V"))
+                                .clicked()
+                            {
+                                state.pending_distribute = Some(CadDistributeAxis::Vertical);
+                                close = true;
+                            }
+                            ui.end_row();
+                        });
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("Cancel").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
                 });
         }
         CadPopoverKind::SizeAnchor => {
             egui::Window::new("Size (9-Anchor)")
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .collapsible(false)
                 .resizable(false)
                 .show(ctx, |ui| {
-                    ui.add(
-                        egui::DragValue::new(&mut state.size.width_mm)
-                            .range(0.1..=10000.0)
-                            .suffix(" mm")
-                            .prefix("W: "),
-                    );
-                    ui.add(
-                        egui::DragValue::new(&mut state.size.height_mm)
-                            .range(0.1..=10000.0)
-                            .suffix(" mm")
-                            .prefix("H: "),
-                    );
+                    egui::Grid::new("cad_size_grid")
+                        .num_columns(2)
+                        .spacing(vec2(12.0, 6.0))
+                        .show(ui, |ui| {
+                            ui.label("Width");
+                            ui.add(
+                                egui::DragValue::new(&mut state.size.width_mm)
+                                    .range(0.1..=10000.0)
+                                    .suffix(" mm"),
+                            );
+                            ui.end_row();
+                            ui.label("Height");
+                            ui.add(
+                                egui::DragValue::new(&mut state.size.height_mm)
+                                    .range(0.1..=10000.0)
+                                    .suffix(" mm"),
+                            );
+                            ui.end_row();
+                            ui.label("Anchor");
+                            egui::Grid::new("size_anchor_grid")
+                                .spacing(vec2(4.0, 4.0))
+                                .show(ui, |ui| {
+                                    for r in 0..3 {
+                                        for c in 0..3 {
+                                            let idx = r * 3 + c;
+                                            let sel = state.size.anchor == idx;
+                                            let (rect, resp) = ui.allocate_exact_size(
+                                                vec2(20.0, 20.0),
+                                                Sense::click(),
+                                            );
+                                            ui.painter().rect_filled(
+                                                rect,
+                                                CornerRadius::same(3),
+                                                if sel {
+                                                    Color32::from_rgb(0x1B, 0x5F, 0xC1)
+                                                } else {
+                                                    Color32::from_gray(64)
+                                                },
+                                            );
+                                            if sel {
+                                                ui.painter().circle_filled(
+                                                    rect.center(),
+                                                    3.0,
+                                                    Color32::WHITE,
+                                                );
+                                            }
+                                            if resp.clicked() {
+                                                state.size.anchor = idx;
+                                            }
+                                        }
+                                        ui.end_row();
+                                    }
+                                });
+                            ui.end_row();
+                        });
                     ui.checkbox(&mut state.size.lock_aspect, "Lock aspect");
                     ui.checkbox(&mut state.size.apply_each, "Apply to each part");
-                    ui.label("Anchor:");
-                    egui::Grid::new("size_anchor_grid")
-                        .spacing(vec2(4.0, 4.0))
-                        .show(ui, |ui| {
-                            for r in 0..3 {
-                                for c in 0..3 {
-                                    let idx = r * 3 + c;
-                                    let sel = state.size.anchor == idx;
-                                    let (rect, resp) =
-                                        ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
-                                    ui.painter().rect_filled(
-                                        rect,
-                                        CornerRadius::same(3),
-                                        if sel {
-                                            Color32::from_rgb(0x1B, 0x5F, 0xC1)
-                                        } else {
-                                            Color32::from_gray(64)
-                                        },
-                                    );
-                                    if sel {
-                                        ui.painter().circle_filled(
-                                            rect.center(),
-                                            3.0,
-                                            Color32::WHITE,
-                                        );
-                                    }
-                                    let _: Pos2 = rect.center();
-                                    let _ = Align2::CENTER_CENTER;
-                                    if resp.clicked() {
-                                        state.size.anchor = idx;
-                                    }
-                                }
-                                ui.end_row();
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("Apply").clicked() {
+                                action = Some(CadDialogAction::ApplySize(state.size.clone()));
+                                close = true;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                close = true;
                             }
                         });
-                    ui.horizontal(|ui| {
-                        if ui.button("Apply").clicked() {
-                            action = Some(CadDialogAction::ApplySize(state.size.clone()));
-                            close = true;
-                        }
-                        if ui.button("Cancel").clicked() {
-                            close = true;
-                        }
                     });
                 });
         }
         CadPopoverKind::Text => {
             egui::Window::new("Place Text")
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .collapsible(false)
                 .resizable(false)
                 .show(ctx, |ui| {
-                    ui.label("Text:");
-                    ui.text_edit_singleline(&mut state.text.text);
-                    egui::ComboBox::from_label("Font")
-                        .selected_text(&state.text.font)
-                        .show_ui(ui, |ui| {
-                            for f in ["Single-Line", "Sans", "Mono", "Stencil"] {
-                                ui.selectable_value(&mut state.text.font, f.to_string(), f);
-                            }
+                    egui::Grid::new("cad_text_grid")
+                        .num_columns(2)
+                        .spacing(vec2(12.0, 6.0))
+                        .show(ui, |ui| {
+                            ui.label("Text");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut state.text.text)
+                                    .desired_width(180.0),
+                            );
+                            ui.end_row();
+                            ui.label("Font");
+                            egui::ComboBox::from_id_salt("cad_text_font_cb")
+                                .selected_text(&state.text.font)
+                                .width(140.0)
+                                .show_ui(ui, |ui| {
+                                    for f in ["Single-Line", "Sans", "Mono", "Stencil"] {
+                                        ui.selectable_value(&mut state.text.font, f.to_string(), f);
+                                    }
+                                });
+                            ui.end_row();
+                            ui.label("Height");
+                            ui.add(
+                                egui::DragValue::new(&mut state.text.height_mm)
+                                    .range(1.0..=500.0)
+                                    .suffix(" mm"),
+                            );
+                            ui.end_row();
+                            ui.label("Spacing");
+                            ui.add(egui::DragValue::new(&mut state.text.spacing).range(0.5..=5.0));
+                            ui.end_row();
                         });
-                    ui.add(
-                        egui::DragValue::new(&mut state.text.height_mm)
-                            .range(1.0..=500.0)
-                            .suffix(" mm")
-                            .prefix("Height: "),
-                    );
-                    ui.add(
-                        egui::DragValue::new(&mut state.text.spacing)
-                            .range(0.5..=5.0)
-                            .prefix("Spacing: "),
-                    );
                     ui.checkbox(&mut state.text.bold, "Bold");
                     ui.checkbox(&mut state.text.convert_to_curves, "Convert to curves");
+                    ui.separator();
                     ui.horizontal(|ui| {
-                        if ui.button("OK").clicked() {
-                            action = Some(CadDialogAction::PlaceText(state.text.clone()));
-                            close = true;
-                        }
-                        if ui.button("Cancel").clicked() {
-                            close = true;
-                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("Apply").clicked() {
+                                action = Some(CadDialogAction::PlaceText(state.text.clone()));
+                                close = true;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                close = true;
+                            }
+                        });
                     });
                 });
         }
         CadPopoverKind::Qr => {
             egui::Window::new("Place QR Code")
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .collapsible(false)
                 .resizable(false)
                 .show(ctx, |ui| {
-                    ui.label("Payload:");
-                    ui.text_edit_singleline(&mut state.qr.payload);
-                    ui.add(
-                        egui::DragValue::new(&mut state.qr.size_mm)
-                            .range(5.0..=500.0)
-                            .suffix(" mm")
-                            .prefix("Size: "),
-                    );
-                    egui::ComboBox::from_label("Error correction")
-                        .selected_text(&state.qr.error_correction)
-                        .show_ui(ui, |ui| {
-                            for lvl in ["L", "M", "Q", "H"] {
-                                ui.selectable_value(
-                                    &mut state.qr.error_correction,
-                                    lvl.to_string(),
-                                    lvl,
-                                );
-                            }
+                    egui::Grid::new("cad_qr_grid")
+                        .num_columns(2)
+                        .spacing(vec2(12.0, 6.0))
+                        .show(ui, |ui| {
+                            ui.label("Payload");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut state.qr.payload)
+                                    .desired_width(200.0),
+                            );
+                            ui.end_row();
+                            ui.label("Size");
+                            ui.add(
+                                egui::DragValue::new(&mut state.qr.size_mm)
+                                    .range(5.0..=500.0)
+                                    .suffix(" mm"),
+                            );
+                            ui.end_row();
+                            ui.label("Error correction");
+                            egui::ComboBox::from_id_salt("cad_qr_ec_cb")
+                                .selected_text(&state.qr.error_correction)
+                                .width(80.0)
+                                .show_ui(ui, |ui| {
+                                    for lvl in ["L", "M", "Q", "H"] {
+                                        ui.selectable_value(
+                                            &mut state.qr.error_correction,
+                                            lvl.to_string(),
+                                            lvl,
+                                        );
+                                    }
+                                });
+                            ui.end_row();
                         });
                     ui.checkbox(&mut state.qr.quiet_zone, "Include quiet zone");
                     ui.checkbox(&mut state.qr.hatch_fill, "Hatch fill modules");
+                    ui.separator();
                     ui.horizontal(|ui| {
-                        if ui.button("OK").clicked() {
-                            action = Some(CadDialogAction::PlaceQr(state.qr.clone()));
-                            close = true;
-                        }
-                        if ui.button("Cancel").clicked() {
-                            close = true;
-                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("Apply").clicked() {
+                                action = Some(CadDialogAction::PlaceQr(state.qr.clone()));
+                                close = true;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                close = true;
+                            }
+                        });
                     });
                 });
         }

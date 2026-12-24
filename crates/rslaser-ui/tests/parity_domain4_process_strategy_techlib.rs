@@ -970,8 +970,9 @@ fn process_inheritance_recipe_layer_part_and_reset_with_undo_redo() {
         "Process Drawing UI must display Recipe -> Layer -> Part inheritance badges"
     );
     let reset_btn = harness
-        .query_by_label_contains("Reset")
-        .expect("Process Drawing UI must provide a Reset control for overrides");
+        .query_all_by_label("Reset")
+        .find(|n| n.accesskit_node().description().as_deref() == Some("Reset GP.CutSpeed"))
+        .expect("Process Drawing UI must provide a Reset control for GP.CutSpeed override");
     reset_btn.click();
     harness.run();
 

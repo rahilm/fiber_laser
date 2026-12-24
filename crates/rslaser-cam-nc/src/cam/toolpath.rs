@@ -8,9 +8,43 @@ use indexmap::IndexMap;
 use rslaser_geom::{is_ccw, reverse_contour, rotate_start, seg_tangent};
 use rslaser_model::{Contour, CoolPoint, Craft, Document, LayerParams, Point, Segment, py312_fsum};
 use rslaser_toolpath::{
-    CutArc, CutMove, Delay, Follow, LaserOn, LayerChange, Marker, MotionItem, Pierce, Rapid,
+    CutArc, CutMove, Delay, Follow, LaserOn, LayerChange, LeadRole, Marker, MotionItem, Pierce,
+    Rapid,
 };
 use serde::{Deserialize, Serialize};
+
+/// One [`MotionItem`] paired with lead-role, source indices, kerf, and lead-error metadata.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AnnotatedMove {
+    pub item: MotionItem,
+    pub lead: LeadRole,
+    pub part_index: Option<usize>,
+    pub contour_index: Option<usize>,
+    pub kerf_mm: f64,
+    pub lead_error: bool,
+}
+
+/// Per-contour pierce, body-entry, lead-in vector, kerf, and cut-order annotation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AnnotatedContourMark {
+    pub part_index: usize,
+    pub contour_index: usize,
+    pub cut_order: usize,
+    pub pierce: Point,
+    pub body_start: Point,
+    pub body_dir: [f64; 2],
+    pub lead_in_length_mm: f64,
+    pub lead_in_dir: Option<[f64; 2]>,
+    pub kerf_mm: f64,
+    pub lead_error: bool,
+}
+
+/// Annotated CAM toolpath containing tagged motion items and per-contour entry metadata.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct AnnotatedToolpath {
+    pub moves: Vec<AnnotatedMove>,
+    pub contour_marks: Vec<AnnotatedContourMark>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CamParams {
@@ -139,12 +173,15 @@ fn move_item(seg: &Segment, laser: bool, feed: f64, layer: i32) -> MotionItem {
     }
 }
 
-fn split_at_dists(pieces: &[(Segment, bool)], dists: &[f64]) -> Vec<Vec<(Segment, bool)>> {
+fn split_at_dists(
+    pieces: &[(Segment, bool, LeadRole)],
+    dists: &[f64],
+) -> Vec<Vec<(Segment, bool, LeadRole)>> {
     let mut out = Vec::new();
     let mut cur = Vec::new();
     let mut acc = 0.0;
     let mut di = 0usize;
-    for &(s, on) in pieces {
+    for &(s, on, role) in pieces {
         let len = s.length();
         let mut u0 = 0.0;
         while di < dists.len() && dists[di] < acc + len - 1e-9 {
@@ -154,7 +191,7 @@ fn split_at_dists(pieces: &[(Segment, bool)], dists: &[f64]) -> Vec<Vec<(Segment
                 0.0
             };
             if u > u0 + 1e-9 {
-                cur.push((rslaser_geom::sub_seg(&s, u0, u), on));
+                cur.push((rslaser_geom::sub_seg(&s, u0, u), on, role));
                 u0 = u;
             }
             if !cur.is_empty() {
@@ -163,9 +200,9 @@ fn split_at_dists(pieces: &[(Segment, bool)], dists: &[f64]) -> Vec<Vec<(Segment
             di += 1;
         }
         if u0 == 0.0 {
-            cur.push((s, on));
+            cur.push((s, on, role));
         } else {
-            cur.push((rslaser_geom::sub_seg(&s, u0, 1.0), on));
+            cur.push((rslaser_geom::sub_seg(&s, u0, 1.0), on, role));
         }
         acc += len;
     }
@@ -175,11 +212,26 @@ fn split_at_dists(pieces: &[(Segment, bool)], dists: &[f64]) -> Vec<Vec<(Segment
     out
 }
 
+fn unit_dir(v: Point) -> Option<[f64; 2]> {
+    let len = v.x.hypot(v.y);
+    if len > 1e-12 && len.is_finite() {
+        Some([v.x / len, v.y / len])
+    } else {
+        None
+    }
+}
+
 struct PreparedContour {
-    pieces: Vec<(Segment, bool)>,
+    pieces: Vec<(Segment, bool, LeadRole)>,
     cool_at: Vec<f64>,
     entry: Point,
     exit: Point,
+    body_start: Point,
+    body_dir: [f64; 2],
+    lead_in_length_mm: f64,
+    lead_in_dir: Option<[f64; 2]>,
+    kerf_mm: f64,
+    lead_error: bool,
     feed: f64,
     layer: i32,
     pierce_time: f64,
@@ -222,10 +274,13 @@ fn prepare_contour_item(
         0.0
     };
 
-    let base = if params.enable_kerf && craft.kerf_comp >= 0 && craft.kerf_width != 0.0 {
-        compensate(c, craft.kerf_comp, craft.kerf_width, depth).unwrap_or_else(|| c.clone())
+    let (base, kerf_mm) = if params.enable_kerf && craft.kerf_comp >= 0 && craft.kerf_width != 0.0 {
+        match compensate(c, craft.kerf_comp, craft.kerf_width, depth) {
+            Some(comp) => (comp, craft.kerf_width),
+            None => (c.clone(), 0.0),
+        }
     } else {
-        c.clone()
+        (c.clone(), 0.0)
     };
     let base_len = base.length();
     let walk = if base.closed { t * base_len } else { 0.0 };
@@ -294,20 +349,27 @@ fn prepare_contour_item(
             .collect()
     };
 
-    let mut pieces: Vec<(Segment, bool)> =
+    let mut pieces: Vec<(Segment, bool, LeadRole)> =
         Vec::with_capacity(lin.len() + body_pieces.len() + lout.len());
     for s in &lin {
-        pieces.push((*s, true));
+        pieces.push((*s, true, LeadRole::In));
     }
-    pieces.extend(body_pieces);
+    for (s, on) in body_pieces {
+        pieces.push((s, on, LeadRole::None));
+    }
     for s in &lout {
-        pieces.push((*s, true));
+        pieces.push((*s, true, LeadRole::Out));
     }
     if pieces.is_empty() {
         return None;
     }
 
     let lead_len = py312_fsum(lin.iter().map(Segment::length));
+    let lead_in_dir = if lead_len > 1e-9 {
+        lin.first().and_then(|s| unit_dir(seg_tangent(s, 0.0)))
+    } else {
+        None
+    };
     let mut cool_at: Vec<f64> = craft
         .cool_points
         .iter()
@@ -332,6 +394,12 @@ fn prepare_contour_item(
 
     let entry = pieces[0].0.start();
     let exit = pieces.last().unwrap().0.end();
+    let body_start = body.start_point().unwrap_or(entry);
+    let body_dir = body
+        .segments
+        .first()
+        .and_then(|s| unit_dir(seg_tangent(s, 0.0)))
+        .unwrap_or([1.0, 0.0]);
     let pierce_time = lp
         .pierce
         .get("time_s")
@@ -343,13 +411,21 @@ fn prepare_contour_item(
         cool_at,
         entry,
         exit,
+        body_start,
+        body_dir,
+        lead_in_length_mm: lead_len,
+        lead_in_dir,
+        kerf_mm,
+        lead_error: craft.lead_error,
         feed,
         layer: craft.layer,
         pierce_time,
     })
 }
 
-pub fn build_toolpath(doc: &Document, params: &CamParams) -> Vec<MotionItem> {
+/// Build an annotated CAM toolpath preserving per-move lead roles, source indices, kerf, and
+/// contour entry markers (pierce point, body start, tangents, and cut order).
+pub fn build_toolpath_annotated(doc: &Document, params: &CamParams) -> AnnotatedToolpath {
     let mut items_meta = Vec::new();
     let mut key_to_idx: IndexMap<(usize, usize), usize> = IndexMap::new();
     for (pi, part) in doc.parts.iter().enumerate() {
@@ -362,7 +438,7 @@ pub fn build_toolpath(doc: &Document, params: &CamParams) -> Vec<MotionItem> {
         }
     }
     if items_meta.is_empty() {
-        return Vec::new();
+        return AnnotatedToolpath::default();
     }
 
     let mut nodes = build_tree(&items_meta);
@@ -428,7 +504,8 @@ pub fn build_toolpath(doc: &Document, params: &CamParams) -> Vec<MotionItem> {
         )
     };
 
-    let mut out = Vec::new();
+    let mut moves = Vec::new();
+    let mut contour_marks = Vec::new();
     let mut pos = Point::origin();
     let mut cur_layer: Option<i32> = None;
 
@@ -437,18 +514,54 @@ pub fn build_toolpath(doc: &Document, params: &CamParams) -> Vec<MotionItem> {
             continue;
         };
         let (pi, ci) = nodes[idx].key;
+        let cut_order = contour_marks.len();
+        contour_marks.push(AnnotatedContourMark {
+            part_index: pi,
+            contour_index: ci,
+            cut_order,
+            pierce: pc.entry,
+            body_start: pc.body_start,
+            body_dir: pc.body_dir,
+            lead_in_length_mm: pc.lead_in_length_mm,
+            lead_in_dir: pc.lead_in_dir,
+            kerf_mm: pc.kerf_mm,
+            lead_error: pc.lead_error,
+        });
 
-        out.push(MotionItem::Marker(Marker {
-            kind: "contour".to_string(),
-            part: pi as i32,
-            contour: ci as i32,
-            info: None,
-        }));
+        let push = |moves: &mut Vec<AnnotatedMove>, item: MotionItem, lead: LeadRole| {
+            moves.push(AnnotatedMove {
+                item,
+                lead,
+                part_index: Some(pi),
+                contour_index: Some(ci),
+                kerf_mm: pc.kerf_mm,
+                lead_error: pc.lead_error,
+            });
+        };
+
+        push(
+            &mut moves,
+            MotionItem::Marker(Marker {
+                kind: "contour".to_string(),
+                part: pi as i32,
+                contour: ci as i32,
+                info: None,
+            }),
+            LeadRole::None,
+        );
         if pos.dist_to(pc.entry) > 1e-9 {
-            out.push(MotionItem::Rapid(Rapid::new(pos, pc.entry, true)));
+            push(
+                &mut moves,
+                MotionItem::Rapid(Rapid::new(pos, pc.entry, true)),
+                LeadRole::None,
+            );
         }
         if cur_layer != Some(pc.layer) {
-            out.push(MotionItem::LayerChange(LayerChange { layer: pc.layer }));
+            push(
+                &mut moves,
+                MotionItem::LayerChange(LayerChange { layer: pc.layer }),
+                LeadRole::None,
+            );
             cur_layer = Some(pc.layer);
         }
 
@@ -457,28 +570,189 @@ pub fn build_toolpath(doc: &Document, params: &CamParams) -> Vec<MotionItem> {
             if chunk.is_empty() {
                 continue;
             }
-            out.push(MotionItem::Follow(Follow { enable: true }));
-            out.push(MotionItem::Pierce(Pierce {
-                point: chunk[0].0.start(),
-                layer: pc.layer,
-                time_s: if k == 0 { pc.pierce_time } else { 0.0 },
-                stages: Vec::new(),
-            }));
-            out.push(MotionItem::LaserOn(LaserOn { layer: pc.layer }));
-            for &(seg, on) in chunk {
-                out.push(move_item(&seg, on, pc.feed, pc.layer));
+            push(
+                &mut moves,
+                MotionItem::Follow(Follow { enable: true }),
+                LeadRole::None,
+            );
+            push(
+                &mut moves,
+                MotionItem::Pierce(Pierce {
+                    point: chunk[0].0.start(),
+                    layer: pc.layer,
+                    time_s: if k == 0 { pc.pierce_time } else { 0.0 },
+                    stages: Vec::new(),
+                }),
+                LeadRole::None,
+            );
+            push(
+                &mut moves,
+                MotionItem::LaserOn(LaserOn { layer: pc.layer }),
+                LeadRole::None,
+            );
+            for &(seg, on, role) in chunk {
+                push(&mut moves, move_item(&seg, on, pc.feed, pc.layer), role);
             }
-            out.push(MotionItem::LaserOff);
+            push(&mut moves, MotionItem::LaserOff, LeadRole::None);
             if k + 1 < chunks.len() {
-                out.push(MotionItem::Delay(Delay { seconds: 0.5 }));
+                push(
+                    &mut moves,
+                    MotionItem::Delay(Delay { seconds: 0.5 }),
+                    LeadRole::None,
+                );
             }
-            out.push(MotionItem::Follow(Follow { enable: false }));
+            push(
+                &mut moves,
+                MotionItem::Follow(Follow { enable: false }),
+                LeadRole::None,
+            );
         }
         pos = pc.exit;
     }
 
     if params.return_to_origin && pos.dist_to(Point::origin()) > 1e-9 {
-        out.push(MotionItem::Rapid(Rapid::new(pos, Point::origin(), true)));
+        moves.push(AnnotatedMove {
+            item: MotionItem::Rapid(Rapid::new(pos, Point::origin(), true)),
+            lead: LeadRole::None,
+            part_index: None,
+            contour_index: None,
+            kerf_mm: 0.0,
+            lead_error: false,
+        });
     }
-    out
+    AnnotatedToolpath {
+        moves,
+        contour_marks,
+    }
+}
+
+pub fn build_toolpath(doc: &Document, params: &CamParams) -> Vec<MotionItem> {
+    build_toolpath_annotated(doc, params)
+        .moves
+        .into_iter()
+        .map(|m| m.item)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rslaser_model::{LeadParams, Line, MicroJoint, Part};
+
+    fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Contour {
+        Contour::new(
+            vec![
+                Segment::Line(Line::new(Point::new(x0, y0), Point::new(x1, y0))),
+                Segment::Line(Line::new(Point::new(x1, y0), Point::new(x1, y1))),
+                Segment::Line(Line::new(Point::new(x1, y1), Point::new(x0, y1))),
+                Segment::Line(Line::new(Point::new(x0, y1), Point::new(x0, y0))),
+            ],
+            true,
+        )
+    }
+
+    #[test]
+    fn annotated_toolpath_tags_line_arc_linearc_leads_and_matches_build_toolpath() {
+        for kind in [1, 2, 3] {
+            let mut cr = Craft::default();
+            cr.lead_in = LeadParams {
+                kind,
+                angle_deg: 90.0,
+                length: 3.0,
+                radius: 1.0,
+                at_corner: false,
+            };
+            cr.lead_out = LeadParams {
+                kind,
+                angle_deg: 90.0,
+                length: 2.5,
+                radius: 0.8,
+                at_corner: false,
+            };
+            cr.micro_joints = vec![MicroJoint::new(10.0, 1.0)];
+            cr.kerf_comp = 1;
+            cr.kerf_width = 0.2;
+            cr.lead_error = kind == 2;
+            let mut doc = Document::new(
+                vec![Part::new("p", vec![rect(0.0, 0.0, 40.0, 40.0)], cr)],
+                IndexMap::new(),
+            );
+            doc.layers.insert(1, LayerParams::new(1));
+            let params = CamParams::default();
+            let ann = build_toolpath_annotated(&doc, &params);
+            let flat = build_toolpath(&doc, &params);
+            assert_eq!(
+                ann.moves.iter().map(|m| &m.item).collect::<Vec<_>>(),
+                flat.iter().collect::<Vec<_>>()
+            );
+            assert_eq!(ann.contour_marks.len(), 1);
+            let mark = &ann.contour_marks[0];
+            assert_eq!(mark.cut_order, 0);
+            assert_eq!(mark.part_index, 0);
+            assert_eq!(mark.contour_index, 0);
+            assert!(mark.lead_in_length_mm > 0.5);
+            assert!(mark.lead_in_dir.is_some());
+            assert!((mark.kerf_mm - 0.2).abs() < 1e-9);
+            assert_eq!(mark.lead_error, kind == 2);
+
+            let in_moves: Vec<_> = ann
+                .moves
+                .iter()
+                .filter(|m| m.lead == LeadRole::In)
+                .collect();
+            let out_moves: Vec<_> = ann
+                .moves
+                .iter()
+                .filter(|m| m.lead == LeadRole::Out)
+                .collect();
+            assert!(!in_moves.is_empty(), "kind={kind} must tag lead-in moves");
+            assert!(!out_moves.is_empty(), "kind={kind} must tag lead-out moves");
+            if kind == 2 {
+                assert!(
+                    in_moves
+                        .iter()
+                        .any(|m| matches!(m.item, MotionItem::CutArc(_)))
+                );
+                assert!(
+                    out_moves
+                        .iter()
+                        .any(|m| matches!(m.item, MotionItem::CutArc(_)))
+                );
+            } else if kind == 3 {
+                assert!(
+                    in_moves
+                        .iter()
+                        .any(|m| matches!(m.item, MotionItem::CutMove(_)))
+                );
+                assert!(
+                    in_moves
+                        .iter()
+                        .any(|m| matches!(m.item, MotionItem::CutArc(_)))
+                );
+                assert!(
+                    out_moves
+                        .iter()
+                        .any(|m| matches!(m.item, MotionItem::CutArc(_)))
+                );
+                assert!(
+                    out_moves
+                        .iter()
+                        .any(|m| matches!(m.item, MotionItem::CutMove(_)))
+                );
+            }
+            assert!(ann.moves.iter().any(|m| {
+                m.lead == LeadRole::None && matches!(m.item, MotionItem::CutMove(c) if !c.laser)
+            }));
+            let pierce = ann
+                .moves
+                .iter()
+                .find_map(|m| match &m.item {
+                    MotionItem::Pierce(p) => Some(p.point),
+                    _ => None,
+                })
+                .unwrap();
+            assert!(pierce.dist_to(mark.pierce) < 1e-9);
+            assert!(mark.pierce.dist_to(mark.body_start) > 0.5);
+        }
+    }
 }

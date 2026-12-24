@@ -938,6 +938,7 @@ impl MenuBar {
                     continue;
                 }
                 ui.menu_button(&menu.title, |ui| {
+                    ui.set_min_width(220.0);
                     egui::ScrollArea::vertical()
                         .max_height(460.0)
                         .show(ui, |ui| {
@@ -1001,7 +1002,19 @@ impl MenuBar {
                                         .file_name()
                                         .and_then(|s| s.to_str())
                                         .unwrap_or(path.as_str());
-                                    if ui.button(name).on_hover_text(path).clicked() {
+                                    if icons::menu_row_button(
+                                        ui,
+                                        "file-text",
+                                        ICON_S,
+                                        name,
+                                        "",
+                                        text_col,
+                                        180.0,
+                                        false,
+                                    )
+                                    .on_hover_text(path)
+                                    .clicked()
+                                    {
                                         self.pending_open_recent = Some(PathBuf::from(path));
                                         *clicked_cmd = Some(format!("open_recent:{path}"));
                                         ui.close();
@@ -1021,16 +1034,8 @@ impl MenuBar {
                                     let checked = self.checked_commands.contains(pid);
                                     let icon_name = if checked { "circle-check" } else { "point" };
                                     let tint = if checked { tokens.accent } else { text_col };
-                                    if icons::icon_text_button(
-                                        ui,
-                                        icon_name,
-                                        ICON_S,
-                                        plabel,
-                                        tint,
-                                        vec2(160.0, 24.0),
-                                        Some(Color32::TRANSPARENT),
-                                        Some(Stroke::NONE),
-                                        checked,
+                                    if icons::menu_row_button(
+                                        ui, icon_name, ICON_S, plabel, "", tint, 180.0, checked,
                                     )
                                     .clicked()
                                     {
@@ -1043,16 +1048,8 @@ impl MenuBar {
                                 for (pid, plabel, visible) in states {
                                     let icon_name = if visible { "circle-check" } else { "point" };
                                     let tint = if visible { tokens.accent } else { text_col };
-                                    if icons::icon_text_button(
-                                        ui,
-                                        icon_name,
-                                        ICON_S,
-                                        plabel,
-                                        tint,
-                                        vec2(160.0, 24.0),
-                                        Some(Color32::TRANSPARENT),
-                                        Some(Stroke::NONE),
-                                        visible,
+                                    if icons::menu_row_button(
+                                        ui, icon_name, ICON_S, &plabel, "", tint, 180.0, visible,
                                     )
                                     .clicked()
                                     {
@@ -1131,11 +1128,6 @@ impl MenuBar {
         } else {
             cmd.label.clone()
         };
-        let display = if cmd.shortcut.is_empty() {
-            label
-        } else {
-            format!("{label}   {}", cmd.shortcut)
-        };
         let icon_name = if is_checked {
             "circle-check"
         } else {
@@ -1147,15 +1139,14 @@ impl MenuBar {
             text_col
         };
         let resp = ui.add_enabled_ui(allowed, |ui| {
-            icons::icon_text_button(
+            icons::menu_row_button(
                 ui,
                 icon_name,
                 ICON_S,
-                display,
+                &label,
+                &cmd.shortcut,
                 tint,
-                vec2(180.0, 24.0),
-                Some(Color32::TRANSPARENT),
-                Some(Stroke::NONE),
+                216.0,
                 is_checked,
             )
         });
@@ -1220,194 +1211,127 @@ impl TopBar {
         simulator: bool,
         unconfigured_interlocks: usize,
     ) -> Option<TopBarAction> {
+        let _ = (rtl, safety_state, simulator);
         self.dirty = dirty;
         let mut action = None;
         let eff = effective_theme(ui.ctx(), theme);
         let tokens = ThemeTokens::for_theme(eff);
         let compact = ui.available_width() < 1100.0;
+        let avail_w = ui.available_width();
 
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(SP2, SP1);
+        ui.allocate_ui_with_layout(
+            vec2(avail_w, 34.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing = vec2(SP2, 0.0);
 
-            // File icon + filename + " ●" dirty marker
-            icons::show_icon(ui, "file-text", ICON_S, tokens.muted);
-            let title_text = if dirty {
-                format!("{} *", self.title)
-            } else {
-                self.title.clone()
-            };
-            ui.label(RichText::new(title_text).strong().size(13.5));
-            ui.separator();
-
-            // Search trigger with Tabler SVG icon
-            let search_resp = icons::icon_text_button(
-                ui,
-                "zoom-in",
-                ICON_S,
-                if compact {
-                    "Search"
+                // File icon + filename + " *" dirty marker
+                icons::show_icon(ui, "file-text", ICON_S, tokens.muted);
+                let title_text = if dirty {
+                    format!("{} *", self.title)
                 } else {
-                    "Commands   Ctrl+K"
-                },
-                tokens.text,
-                vec2(if compact { 88.0 } else { 190.0 }, 28.0),
-                Some(tokens.base),
-                Some(Stroke::new(1.0, tokens.control_border)),
-                false,
-            )
-            .on_hover_text("Open fuzzy command palette across all 350 commands (Ctrl+K)");
-            search_resp
-                .widget_info(|| WidgetInfo::labeled(Role::Button, true, "Open command palette"));
-            if search_resp.clicked() {
-                action = Some(TopBarAction::OpenPalette);
-            }
+                    self.title.clone()
+                };
+                ui.add(egui::Label::new(RichText::new(title_text).strong().size(13.5)).truncate());
+                ui.separator();
 
-            if !compact {
-                let ribbon_resp = icons::icon_text_button(
+                // Search trigger with Tabler SVG icon
+                let search_resp = icons::icon_text_button(
                     ui,
-                    "layout-dashboard",
+                    "zoom-in",
                     ICON_S,
-                    "Classic Ribbon",
-                    if self.use_classic_ribbon {
-                        tokens.accent
+                    if compact {
+                        "Search"
                     } else {
-                        tokens.text
+                        "Commands   Ctrl+K"
                     },
-                    vec2(116.0, 28.0),
-                    None,
-                    None,
-                    self.use_classic_ribbon,
-                );
-                if ribbon_resp.clicked() {
-                    self.use_classic_ribbon = !self.use_classic_ribbon;
-                    action = Some(TopBarAction::ToggleClassicRibbon);
-                }
-            }
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                // RTL quick toggle
-                if ui
-                    .selectable_label(rtl, "RTL")
-                    .on_hover_text("Toggle right-to-left layout")
-                    .clicked()
-                {
-                    action = Some(TopBarAction::ToggleRtl);
-                }
-
-                // 11-language switcher
-                let lang_label = LANGUAGES
-                    .iter()
-                    .find(|l| l.code == language)
-                    .map(|l| l.name)
-                    .unwrap_or(language);
-                let lang_resp = egui::ComboBox::from_id_salt("topbar_lang_combo")
-                    .selected_text(lang_label)
-                    .width(96.0)
-                    .show_ui(ui, |ui| {
-                        for lang in LANGUAGES {
-                            if ui
-                                .selectable_label(lang.code == language, lang.name)
-                                .clicked()
-                            {
-                                action = Some(TopBarAction::SwitchLanguage(lang.code.to_string()));
-                            }
-                        }
-                    });
-                lang_resp
-                    .response
-                    .widget_info(|| WidgetInfo::labeled(Role::ComboBox, true, "Language selector"));
-
-                // 4-theme switcher
-                let theme_resp = egui::ComboBox::from_id_salt("topbar_theme_combo")
-                    .selected_text(theme.label())
-                    .width(102.0)
-                    .show_ui(ui, |ui| {
-                        for t in AppTheme::ALL {
-                            if ui.selectable_label(t == theme, t.label()).clicked() {
-                                action = Some(TopBarAction::SwitchTheme(t));
-                            }
-                        }
-                    });
-                theme_resp
-                    .response
-                    .widget_info(|| WidgetInfo::labeled(Role::ComboBox, true, "Theme selector"));
-
-                // UserMode switcher (Operator / Engineer / Service)
-                let mode_resp = egui::ComboBox::from_id_salt("topbar_mode_combo")
-                    .selected_text(format!("Mode: {}", mode.as_str()))
-                    .width(114.0)
-                    .show_ui(ui, |ui| {
-                        for candidate in [UserMode::Operator, UserMode::Engineer, UserMode::Service]
-                        {
-                            if ui
-                                .selectable_label(candidate == mode, candidate.as_str())
-                                .clicked()
-                            {
-                                action = Some(TopBarAction::SwitchUserMode(candidate));
-                            }
-                        }
-                    });
-                mode_resp.response.widget_info(|| {
-                    WidgetInfo::labeled(Role::ComboBox, true, "User mode selector")
+                    tokens.text,
+                    vec2(if compact { 88.0 } else { 190.0 }, 26.0),
+                    Some(tokens.base),
+                    Some(Stroke::new(1.0, tokens.control_border)),
+                    false,
+                )
+                .on_hover_text("Open fuzzy command palette across all 350 commands (Ctrl+K)");
+                search_resp.widget_info(|| {
+                    WidgetInfo::labeled(Role::Button, true, "Open command palette")
                 });
-
-                // Interlocks chip (neutral outlined pill with SVG alert-triangle icon)
-                if unconfigured_interlocks > 0 {
-                    let text = if compact {
-                        unconfigured_interlocks.to_string()
-                    } else {
-                        format!("Interlocks: {unconfigured_interlocks} unset")
-                    };
-                    let resp = icons::icon_text_button(
-                        ui,
-                        icons::state_icon_name("interlock").unwrap_or("alert-triangle"),
-                        ICON_S,
-                        text,
-                        tokens.text,
-                        vec2(0.0, 22.0),
-                        Some(tokens.base),
-                        Some(Stroke::new(1.0, tokens.muted)),
-                        false,
-                    )
-                    .on_hover_text("Open Safety I/O configuration");
-                    if resp.clicked() {
-                        action = Some(TopBarAction::Command("machine.safety_io".to_string()));
-                    }
+                if search_resp.clicked() {
+                    action = Some(TopBarAction::OpenPalette);
                 }
 
-                // Secondary safety chips when requested (SVG icons only, zero ASCII brackets)
-                if simulator {
-                    let (bg, fg) = state_tokens(eff, "SIMULATOR");
-                    icons::state_chip(
-                        ui,
-                        icons::state_icon_name("simulator").unwrap_or("device-desktop"),
-                        if compact { "" } else { "SIMULATOR" },
-                        bg,
-                        fg,
-                        ICON_S,
-                    );
-                }
-                if let Some(st) = safety_state {
-                    let (kind, icon_key, word) = match st {
-                        SafetyState::Armed { .. } => ("ARMED", "armed", "ARMED"),
-                        SafetyState::Running { armed: false } => ("DRY-RUN", "dry_run", "DRY-RUN"),
-                        SafetyState::Fault(_) => ("FAULT", "fault", "FAULT"),
-                        _ => ("", "", ""),
-                    };
-                    if !kind.is_empty() {
-                        let (bg, fg) = state_tokens(eff, kind);
-                        icons::state_chip(
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing = vec2(SP2, 0.0);
+
+                    // 11-language switcher
+                    let lang_label = LANGUAGES
+                        .iter()
+                        .find(|l| l.code == language)
+                        .map(|l| l.name)
+                        .unwrap_or(language);
+                    let lang_resp = egui::ComboBox::from_id_salt("topbar_lang_combo")
+                        .selected_text(lang_label)
+                        .width(96.0)
+                        .show_ui(ui, |ui| {
+                            for lang in LANGUAGES {
+                                if ui
+                                    .selectable_label(lang.code == language, lang.name)
+                                    .clicked()
+                                {
+                                    action =
+                                        Some(TopBarAction::SwitchLanguage(lang.code.to_string()));
+                                }
+                            }
+                        });
+                    lang_resp.response.widget_info(|| {
+                        WidgetInfo::labeled(Role::ComboBox, true, "Language selector")
+                    });
+
+                    // UserMode switcher (Operator / Engineer / Service)
+                    let mode_resp = egui::ComboBox::from_id_salt("topbar_mode_combo")
+                        .selected_text(format!("Mode: {}", mode.as_str()))
+                        .width(114.0)
+                        .show_ui(ui, |ui| {
+                            for candidate in
+                                [UserMode::Operator, UserMode::Engineer, UserMode::Service]
+                            {
+                                if ui
+                                    .selectable_label(candidate == mode, candidate.as_str())
+                                    .clicked()
+                                {
+                                    action = Some(TopBarAction::SwitchUserMode(candidate));
+                                }
+                            }
+                        });
+                    mode_resp.response.widget_info(|| {
+                        WidgetInfo::labeled(Role::ComboBox, true, "User mode selector")
+                    });
+
+                    // Interlocks chip (neutral outlined pill with SVG alert-triangle icon)
+                    if unconfigured_interlocks > 0 {
+                        let text = if compact {
+                            unconfigured_interlocks.to_string()
+                        } else {
+                            format!("Interlocks: {unconfigured_interlocks} unset")
+                        };
+                        let resp = icons::icon_text_button(
                             ui,
-                            icons::state_icon_name(icon_key).unwrap_or("circle-dot"),
-                            if compact { "" } else { word },
-                            bg,
-                            fg,
+                            icons::state_icon_name("interlock").unwrap_or("alert-triangle"),
                             ICON_S,
-                        );
+                            text,
+                            tokens.text,
+                            vec2(0.0, 24.0),
+                            Some(tokens.base),
+                            Some(Stroke::new(1.0, tokens.muted)),
+                            false,
+                        )
+                        .on_hover_text("Open Safety I/O configuration");
+                        if resp.clicked() {
+                            action = Some(TopBarAction::Command("machine.safety_io".to_string()));
+                        }
                     }
-                }
-            });
-        });
+                });
+            },
+        );
         action
     }
 }
@@ -1805,26 +1729,45 @@ impl ClassicRibbon {
             .stroke(Stroke::new(1.0, tokens.border))
             .inner_margin(Margin::symmetric(8, 4))
             .show(ui, |ui| {
-                // Tab header strip: File corner menu button + 12 tabs
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(SP1, 2.0);
-                    let file_btn =
-                        ui.menu_button(RichText::new("File v").strong().color(tokens.text), |ui| {
-                            self.render_file_corner_menu(ui, mode, tokens.text, &mut clicked);
-                        });
-                    file_btn.response.on_hover_text("File menu");
+                // Tab header strip: File corner menu button + 12 tabs + Modern UI exit button
+                let strip_w = ui.available_width();
+                ui.allocate_ui_with_layout(
+                    vec2(strip_w, 26.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing = vec2(SP1, 0.0);
+                        let file_btn = ui.menu_button(
+                            RichText::new("File v").strong().color(tokens.text),
+                            |ui| {
+                                ui.set_min_width(200.0);
+                                self.render_file_corner_menu(ui, mode, tokens.text, &mut clicked);
+                            },
+                        );
+                        file_btn.response.on_hover_text("File menu");
 
-                    ui.separator();
+                        ui.separator();
 
-                    for (idx, tab) in self.tabs.iter().enumerate() {
-                        if ui
-                            .selectable_label(idx == self.active_tab, &tab.title)
-                            .clicked()
-                        {
-                            self.active_tab = idx;
+                        for (idx, tab) in self.tabs.iter().enumerate() {
+                            if ui
+                                .selectable_label(idx == self.active_tab, &tab.title)
+                                .clicked()
+                            {
+                                self.active_tab = idx;
+                            }
                         }
-                    }
-                });
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .small_button("Modern UI")
+                                .on_hover_text("Return to modern workspace rail & toolbar")
+                                .clicked()
+                            {
+                                self.visible = false;
+                                clicked = Some("shell.classic_ribbon".to_string());
+                            }
+                        });
+                    },
+                );
                 ui.separator();
 
                 // Framed group boxes for the active ribbon tab
@@ -1916,15 +1859,14 @@ impl ClassicRibbon {
             let icon_name = icons::command_icon_name(&cmd.id).unwrap_or("point");
             let resp = ui
                 .add_enabled_ui(reason.is_none(), |ui| {
-                    icons::icon_text_button(
+                    icons::menu_row_button(
                         ui,
                         icon_name,
                         ICON_S,
                         &cmd.label,
+                        &cmd.shortcut,
                         text_col,
-                        vec2(170.0, 24.0),
-                        Some(Color32::TRANSPARENT),
-                        Some(Stroke::NONE),
+                        196.0,
                         false,
                     )
                 })
@@ -2207,18 +2149,11 @@ impl ClassicRibbon {
             } else {
                 text_col
             };
+            let shortcut = cmd_meta.map(|c| c.shortcut.as_str()).unwrap_or("");
             let resp = ui
                 .add_enabled_ui(reason.is_none(), |ui| {
-                    icons::icon_text_button(
-                        ui,
-                        icon_name,
-                        ICON_S,
-                        label,
-                        tint,
-                        vec2(150.0, 22.0),
-                        Some(Color32::TRANSPARENT),
-                        Some(Stroke::NONE),
-                        is_active,
+                    icons::menu_row_button(
+                        ui, icon_name, ICON_S, label, shortcut, tint, 180.0, is_active,
                     )
                 })
                 .inner;
@@ -2329,99 +2264,150 @@ impl StatusBar {
         let show_follower = w >= 640.0;
         let show_laser = w >= 560.0;
 
+        let cursor_unit = if self.length_unit.trim().is_empty() {
+            "mm"
+        } else {
+            self.length_unit.as_str()
+        };
+        let cursor_text = match self.cursor_xy_mm {
+            Some([cx, cy]) => self.format_cursor_readout(cx, cy),
+            None => format!("Cursor: — , — {cursor_unit}"),
+        };
+
+        let mut right_est = 216.0_f32 + 96.0; // XYZ + MC
+        if show_cursor {
+            right_est += 188.0;
+        }
+        if show_speed {
+            right_est += 100.0;
+        }
+        if show_laser {
+            right_est += 104.0;
+        }
+        if show_follower {
+            right_est += 80.0;
+        }
+
         egui::Frame::new()
             .fill(tokens.window)
             .stroke(Stroke::new(1.0, tokens.border))
-            .inner_margin(Margin::symmetric(8, 3))
+            .inner_margin(Margin::symmetric(8, 0))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(SP2, 0.0);
-                    let msg = if self.message.is_empty() {
-                        "Ready"
-                    } else {
-                        self.message.as_str()
-                    };
-                    ui.label(RichText::new(msg).small().color(tokens.muted));
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing = vec2(10.0, 0.0);
-
-                        if show_cursor && let Some([cx, cy]) = self.cursor_xy_mm {
-                            ui.label(
-                                RichText::new(self.format_cursor_readout(cx, cy))
-                                    .monospace()
-                                    .small()
-                                    .color(tokens.text),
-                            );
-                            icons::show_icon(ui, "crosshair", 14.0, tokens.muted);
-                            ui.separator();
-                        }
-
-                        // Machine XYZ coordinates (strictly LTR isolated in RTL languages)
-                        let z_str = self.format_coord_readout("Z", self.head_xyz_mm[2]);
-                        let y_str = self.format_coord_readout("Y", self.head_xyz_mm[1]);
-                        let x_str = self.format_coord_readout("X", self.head_xyz_mm[0]);
-                        ui.label(
-                            RichText::new(format!("{x_str}  {y_str}  {z_str}"))
-                                .monospace()
-                                .small()
-                                .color(tokens.text),
-                        );
-
-                        if show_speed {
-                            ui.separator();
-                            ui.label(
-                                RichText::new(self.format_speed_readout())
-                                    .monospace()
-                                    .small()
-                                    .color(tokens.muted),
-                            );
-                            icons::show_icon(ui, "gauge", 14.0, tokens.muted);
-                        }
-
-                        if show_laser {
-                            ui.separator();
-                            ui.label(
-                                RichText::new(format!("LASER: {}", self.laser_state))
-                                    .small()
-                                    .color(tokens.text),
-                            );
-                            let icon_name = if self.laser_state.eq_ignore_ascii_case("on")
-                                || self.laser_state.eq_ignore_ascii_case("armed")
-                            {
-                                "bolt"
-                            } else {
-                                "bolt-off"
-                            };
-                            icons::show_icon(ui, icon_name, 14.0, tokens.muted);
-                        }
-
-                        if show_follower {
-                            ui.separator();
-                            ui.label(
-                                RichText::new(format!("ZF: {}", self.follower_state))
-                                    .small()
-                                    .color(tokens.text),
-                            );
-                            icons::show_icon(ui, "arrow-autofit-height", 14.0, tokens.muted);
-                        }
-
-                        ui.separator();
-                        ui.label(
-                            RichText::new(format!("MC: {}", self.motion_state))
-                                .small()
-                                .strong()
-                                .color(tokens.text),
-                        );
-                        let mc_icon = match self.motion_state.to_ascii_uppercase().as_str() {
-                            "RUN" | "RUNNING" => "player-play",
-                            "HOLD" | "PAUSED" => "player-pause",
-                            "ALARM" | "FAULT" => "alert-triangle",
-                            _ => "circle-dot",
+                let inner_w = ui.available_width();
+                ui.allocate_ui_with_layout(
+                    vec2(inner_w, 24.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing = vec2(SP2, 0.0);
+                        let msg = if self.message.is_empty() {
+                            "Ready"
+                        } else {
+                            self.message.as_str()
                         };
-                        icons::show_icon(ui, mc_icon, 14.0, tokens.muted);
-                    });
-                });
+                        let left_w = (inner_w - right_est - 12.0).max(60.0);
+                        ui.allocate_ui_with_layout(
+                            vec2(left_w, 24.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(msg).small().color(tokens.muted),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(msg);
+                            },
+                        );
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing = vec2(10.0, 0.0);
+
+                            if show_cursor {
+                                ui.allocate_ui_with_layout(
+                                    vec2(160.0, 24.0),
+                                    Layout::right_to_left(Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&cursor_text)
+                                                    .monospace()
+                                                    .small()
+                                                    .color(tokens.text),
+                                            )
+                                            .truncate(),
+                                        );
+                                    },
+                                );
+                                icons::show_icon(ui, "crosshair", 14.0, tokens.muted);
+                                ui.separator();
+                            }
+
+                            // Machine XYZ coordinates (strictly LTR isolated in RTL languages)
+                            let z_str = self.format_coord_readout("Z", self.head_xyz_mm[2]);
+                            let y_str = self.format_coord_readout("Y", self.head_xyz_mm[1]);
+                            let x_str = self.format_coord_readout("X", self.head_xyz_mm[0]);
+                            ui.label(
+                                RichText::new(format!("{x_str}  {y_str}  {z_str}"))
+                                    .monospace()
+                                    .small()
+                                    .color(tokens.text),
+                            );
+
+                            if show_speed {
+                                ui.separator();
+                                ui.label(
+                                    RichText::new(self.format_speed_readout())
+                                        .monospace()
+                                        .small()
+                                        .color(tokens.muted),
+                                );
+                                icons::show_icon(ui, "gauge", 14.0, tokens.muted);
+                            }
+
+                            if show_laser {
+                                ui.separator();
+                                ui.label(
+                                    RichText::new(format!("LASER: {}", self.laser_state))
+                                        .small()
+                                        .color(tokens.text),
+                                );
+                                let icon_name = if self.laser_state.eq_ignore_ascii_case("on")
+                                    || self.laser_state.eq_ignore_ascii_case("armed")
+                                {
+                                    "bolt"
+                                } else {
+                                    "bolt-off"
+                                };
+                                icons::show_icon(ui, icon_name, 14.0, tokens.muted);
+                            }
+
+                            if show_follower {
+                                ui.separator();
+                                ui.label(
+                                    RichText::new(format!("ZF: {}", self.follower_state))
+                                        .small()
+                                        .color(tokens.text),
+                                );
+                                icons::show_icon(ui, "arrow-autofit-height", 14.0, tokens.muted);
+                            }
+
+                            ui.separator();
+                            ui.label(
+                                RichText::new(format!("MC: {}", self.motion_state))
+                                    .small()
+                                    .strong()
+                                    .color(tokens.text),
+                            );
+                            let mc_icon = match self.motion_state.to_ascii_uppercase().as_str() {
+                                "RUN" | "RUNNING" => "player-play",
+                                "HOLD" | "PAUSED" => "player-pause",
+                                "ALARM" | "FAULT" => "alert-triangle",
+                                _ => "circle-dot",
+                            };
+                            icons::show_icon(ui, mc_icon, 14.0, tokens.muted);
+                        });
+                    },
+                );
             });
     }
 }

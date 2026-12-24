@@ -11,7 +11,9 @@ use crate::preflight::{
 use crate::safety::{SafetyFsm, SafetyState, SafetyStatus};
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
+use rslaser_cam_nc::cam::{CamParams, build_toolpath_annotated};
 use rslaser_model::{Document, LayerParams, dist2d};
+use rslaser_toolpath::{CutArc, MotionItem};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -45,6 +47,7 @@ enum TimedSeg {
         speed_mm_s: f64,
         len_mm: f64,
         contour_idx: usize,
+        laser: bool,
     },
 }
 
@@ -173,6 +176,7 @@ impl Trajectory {
                 p1,
                 speed_mm_s,
                 contour_idx,
+                laser,
                 ..
             } => SamplePoint {
                 x: p0.0 + (p1.0 - p0.0) * frac,
@@ -180,7 +184,7 @@ impl Trajectory {
                 speed_mm_s,
                 contour_idx,
                 is_rapid: false,
-                is_emitting: true,
+                is_emitting: laser,
             },
         }
     }
@@ -267,6 +271,45 @@ struct StoppedCheckpoint {
     mode: String,
     emits: bool,
     contour_idx: usize,
+}
+
+fn sample_arc_points(a: &CutArc, max_chord_err: f64) -> Vec<(f64, f64)> {
+    let arc = a.as_arc();
+    let r = arc.radius();
+    let sw = arc.sweep();
+    if r <= 1e-9 || sw.abs() <= 1e-12 {
+        return vec![(a.end.x, a.end.y)];
+    }
+    let tol = max_chord_err.max(1e-6);
+    let dtheta = if r <= tol {
+        std::f64::consts::FRAC_PI_6
+    } else {
+        2.0 * (1.0 - tol / r).clamp(-1.0, 1.0).acos()
+    };
+    let n = ((sw.abs() / dtheta).ceil() as usize).clamp(4, 720);
+    let a0 = (a.start.y - a.center.y).atan2(a.start.x - a.center.x);
+    let mut pts = Vec::with_capacity(n);
+    for i in 1..n {
+        let ang = a0 + sw * (i as f64 / n as f64);
+        pts.push((a.center.x + r * ang.cos(), a.center.y + r * ang.sin()));
+    }
+    pts.push((a.end.x, a.end.y));
+    pts
+}
+
+fn toolpath_contour_index(
+    doc: &Document,
+    part_index: usize,
+    contour_index: usize,
+) -> Option<usize> {
+    let annotated = build_toolpath_annotated(doc, &CamParams::default());
+    if !annotated.contour_marks.is_empty() {
+        return annotated
+            .contour_marks
+            .iter()
+            .position(|m| m.part_index == part_index && m.contour_index == contour_index);
+    }
+    flat_contour_index(doc, part_index, contour_index)
 }
 
 fn flat_contour_index(doc: &Document, part_index: usize, contour_index: usize) -> Option<usize> {
@@ -367,83 +410,217 @@ impl DemoInner {
         selected_only: bool,
         include_pierce: bool,
     ) -> Trajectory {
+        let filtered_doc;
+        let effective_doc = if selected_only {
+            let mut d = Document::default();
+            d.layers = doc.layers.clone();
+            d.parts = doc.parts.iter().filter(|p| p.selected).cloned().collect();
+            filtered_doc = d;
+            &filtered_doc
+        } else {
+            doc
+        };
+
+        let annotated = build_toolpath_annotated(effective_doc, &CamParams::default());
         let mut segs = Vec::new();
         let mut cur = start_xy;
         let mut contour_count = 0usize;
-        for p in &doc.parts {
-            if selected_only && !p.selected {
-                continue;
-            }
-            for c in &p.contours {
-                let pts = c.points(0.5);
-                if pts.is_empty() {
-                    continue;
-                }
-                let layer_idx = c
-                    .craft
-                    .as_ref()
-                    .map(|cr| cr.layer)
-                    .or(p.layer)
-                    .unwrap_or(p.craft.layer);
-                let layer = doc.layers.get(&layer_idx);
-                let cut_speed = layer
-                    .map(|l| l.speed)
-                    .filter(|s| s.is_finite() && *s > 0.0)
-                    .unwrap_or(DEMO_DEFAULT_CUT_SPEED);
-                let contour_idx = contour_count;
-                contour_count += 1;
 
-                let first = (pts[0].x, pts[0].y);
-                let rapid_len = dist2d(cur.0, cur.1, first.0, first.1);
-                if rapid_len > 1e-9 {
-                    segs.push(TimedSeg::Rapid {
-                        p0: cur,
-                        p1: first,
-                        speed_mm_s: DEMO_RAPID,
-                        len_mm: rapid_len,
-                        contour_idx,
-                    });
-                }
-                if include_pierce {
-                    let dwell_s = layer_pierce_dwell_s(layer);
-                    if dwell_s > 0.0 {
-                        segs.push(TimedSeg::Pierce {
-                            pt: first,
-                            dwell_s,
-                            contour_idx,
-                        });
+        let ensure_rapid = |segs: &mut Vec<TimedSeg>,
+                            cur: &mut (f64, f64),
+                            target: (f64, f64),
+                            contour_idx: usize| {
+            let len = dist2d(cur.0, cur.1, target.0, target.1);
+            if len > 1e-9 {
+                segs.push(TimedSeg::Rapid {
+                    p0: *cur,
+                    p1: target,
+                    speed_mm_s: DEMO_RAPID,
+                    len_mm: len,
+                    contour_idx,
+                });
+                *cur = target;
+            }
+        };
+
+        if !annotated.moves.is_empty() {
+            let mut active_contour_idx = 0usize;
+            for mv in &annotated.moves {
+                match &mv.item {
+                    MotionItem::Marker(m) if m.kind == "contour" => {
+                        active_contour_idx = contour_count;
+                        contour_count += 1;
                     }
-                }
-                for pair in pts.windows(2) {
-                    let len = dist2d(pair[0].x, pair[0].y, pair[1].x, pair[1].y);
-                    if len > 1e-9 {
-                        segs.push(TimedSeg::Cut {
-                            p0: (pair[0].x, pair[0].y),
-                            p1: (pair[1].x, pair[1].y),
-                            speed_mm_s: cut_speed,
-                            len_mm: len,
-                            contour_idx,
-                        });
+                    MotionItem::Rapid(r) => {
+                        ensure_rapid(&mut segs, &mut cur, (r.end.x, r.end.y), active_contour_idx);
                     }
+                    MotionItem::Pierce(p) => {
+                        let pt = (p.point.x, p.point.y);
+                        ensure_rapid(&mut segs, &mut cur, pt, active_contour_idx);
+                        if include_pierce {
+                            let layer = effective_doc.layers.get(&p.layer);
+                            let dwell_s = {
+                                let d = layer_pierce_dwell_s(layer);
+                                if d > 0.0 { d } else { p.time_s }
+                            };
+                            if dwell_s > 0.0 {
+                                segs.push(TimedSeg::Pierce {
+                                    pt,
+                                    dwell_s,
+                                    contour_idx: active_contour_idx,
+                                });
+                            }
+                        }
+                    }
+                    MotionItem::CutMove(l) => {
+                        let p0 = (l.start.x, l.start.y);
+                        let p1 = (l.end.x, l.end.y);
+                        ensure_rapid(&mut segs, &mut cur, p0, active_contour_idx);
+                        let speed = if l.feed.is_finite() && l.feed > 0.0 {
+                            l.feed
+                        } else {
+                            DEMO_DEFAULT_CUT_SPEED
+                        };
+                        let len = dist2d(p0.0, p0.1, p1.0, p1.1);
+                        if len > 1e-9 {
+                            segs.push(TimedSeg::Cut {
+                                p0,
+                                p1,
+                                speed_mm_s: speed,
+                                len_mm: len,
+                                contour_idx: active_contour_idx,
+                                laser: l.laser,
+                            });
+                            cur = p1;
+                        }
+                    }
+                    MotionItem::CutArc(a) => {
+                        let start = (a.start.x, a.start.y);
+                        ensure_rapid(&mut segs, &mut cur, start, active_contour_idx);
+                        let speed = if a.feed.is_finite() && a.feed > 0.0 {
+                            a.feed
+                        } else {
+                            DEMO_DEFAULT_CUT_SPEED
+                        };
+                        let mut p0 = start;
+                        for p1 in sample_arc_points(a, 0.1) {
+                            let len = dist2d(p0.0, p0.1, p1.0, p1.1);
+                            if len > 1e-9 {
+                                segs.push(TimedSeg::Cut {
+                                    p0,
+                                    p1,
+                                    speed_mm_s: speed,
+                                    len_mm: len,
+                                    contour_idx: active_contour_idx,
+                                    laser: a.laser,
+                                });
+                                p0 = p1;
+                            }
+                        }
+                        cur = p0;
+                    }
+                    MotionItem::CutSpline(s) => {
+                        let pts = if !s.sampled.is_empty() {
+                            &s.sampled
+                        } else {
+                            &s.ctrl
+                        };
+                        if let Some(first) = pts.first() {
+                            let mut p0 = (first.x, first.y);
+                            ensure_rapid(&mut segs, &mut cur, p0, active_contour_idx);
+                            let speed = if s.feed.is_finite() && s.feed > 0.0 {
+                                s.feed
+                            } else {
+                                DEMO_DEFAULT_CUT_SPEED
+                            };
+                            for pt in &pts[1..] {
+                                let p1 = (pt.x, pt.y);
+                                let len = dist2d(p0.0, p0.1, p1.0, p1.1);
+                                if len > 1e-9 {
+                                    segs.push(TimedSeg::Cut {
+                                        p0,
+                                        p1,
+                                        speed_mm_s: speed,
+                                        len_mm: len,
+                                        contour_idx: active_contour_idx,
+                                        laser: s.laser,
+                                    });
+                                    p0 = p1;
+                                }
+                            }
+                            cur = p0;
+                        }
+                    }
+                    _ => {}
                 }
-                if c.closed && pts.len() >= 2 {
-                    let last = pts[pts.len() - 1];
-                    let close_len = dist2d(last.x, last.y, first.0, first.1);
-                    if close_len > 1e-9 {
-                        segs.push(TimedSeg::Cut {
-                            p0: (last.x, last.y),
-                            p1: first,
-                            speed_mm_s: cut_speed,
-                            len_mm: close_len,
-                            contour_idx,
-                        });
-                        cur = first;
+            }
+        } else {
+            // Graceful fallback for degenerate open points where CAM produces no moves.
+            for p in &effective_doc.parts {
+                for c in &p.contours {
+                    let pts = c.points(0.5);
+                    if pts.is_empty() {
+                        continue;
+                    }
+                    let layer_idx = c
+                        .craft
+                        .as_ref()
+                        .map(|cr| cr.layer)
+                        .or(p.layer)
+                        .unwrap_or(p.craft.layer);
+                    let layer = effective_doc.layers.get(&layer_idx);
+                    let cut_speed = layer
+                        .map(|l| l.speed)
+                        .filter(|s| s.is_finite() && *s > 0.0)
+                        .unwrap_or(DEMO_DEFAULT_CUT_SPEED);
+                    let contour_idx = contour_count;
+                    contour_count += 1;
+
+                    let first = (pts[0].x, pts[0].y);
+                    ensure_rapid(&mut segs, &mut cur, first, contour_idx);
+                    if include_pierce {
+                        let dwell_s = layer_pierce_dwell_s(layer);
+                        if dwell_s > 0.0 {
+                            segs.push(TimedSeg::Pierce {
+                                pt: first,
+                                dwell_s,
+                                contour_idx,
+                            });
+                        }
+                    }
+                    for pair in pts.windows(2) {
+                        let len = dist2d(pair[0].x, pair[0].y, pair[1].x, pair[1].y);
+                        if len > 1e-9 {
+                            segs.push(TimedSeg::Cut {
+                                p0: (pair[0].x, pair[0].y),
+                                p1: (pair[1].x, pair[1].y),
+                                speed_mm_s: cut_speed,
+                                len_mm: len,
+                                contour_idx,
+                                laser: true,
+                            });
+                        }
+                    }
+                    if c.closed && pts.len() >= 2 {
+                        let last = pts[pts.len() - 1];
+                        let close_len = dist2d(last.x, last.y, first.0, first.1);
+                        if close_len > 1e-9 {
+                            segs.push(TimedSeg::Cut {
+                                p0: (last.x, last.y),
+                                p1: first,
+                                speed_mm_s: cut_speed,
+                                len_mm: close_len,
+                                contour_idx,
+                                laser: true,
+                            });
+                            cur = first;
+                        } else {
+                            cur = (last.x, last.y);
+                        }
                     } else {
+                        let last = pts[pts.len() - 1];
                         cur = (last.x, last.y);
                     }
-                } else {
-                    let last = pts[pts.len() - 1];
-                    cur = (last.x, last.y);
                 }
             }
         }
@@ -493,6 +670,7 @@ impl DemoInner {
                         speed_mm_s: speed,
                         len_mm: len,
                         contour_idx: 0,
+                        laser: true,
                     }
                 };
                 segs.push(seg);
@@ -1604,7 +1782,7 @@ impl MachineApi for DemoController {
         if !self.motion_ok() {
             return false;
         }
-        let Some(flat_idx) = flat_contour_index(document, part_index, contour_index) else {
+        let Some(flat_idx) = toolpath_contour_index(document, part_index, contour_index) else {
             return false;
         };
         let now = (self.clock)();
@@ -1936,12 +2114,14 @@ mod tests {
         assert!(ctl.arm("cut", "operator"));
 
         let doc = make_two_layer_doc();
-        // Rapid(0,0 -> 10,0): 10/400 = 0.025s
+        // CamParams::default() uses start_mode=0 (long-side midpoint; Craft::default() lead_in.length=2.0):
+        //   P0 starts at (35, 0), P1 starts at (160, 0).
+        // Rapid(0,0 -> 35,0): 35/400 = 0.0875s
         // Pierce layer 0: 0.500s
         // Cut layer 0 (150mm @ 50mm/s): 3.000s
-        // Rapid(10,0 -> 110,0): 100/400 = 0.250s
+        // Rapid(35,0 -> 160,0): 125/400 = 0.3125s
         // Cut layer 1 (300mm @ 100mm/s): 3.000s
-        // Total = 6.775s
+        // Total = 6.900s
         ctl.start(&doc, false);
         let s0 = ctl.snapshot();
         assert_eq!(s0.mode, "process");
@@ -1949,8 +2129,8 @@ mod tests {
         assert_eq!(s0.current_contour, 0);
         assert!(s0.is_rapid);
         assert!(!s0.outputs["laser"], "laser must stay off during rapid");
-        assert!((s0.total_time_s - 6.775).abs() < 1e-6);
-        assert!((s0.eta_s - 6.775).abs() < 1e-6);
+        assert!((s0.total_time_s - 6.900).abs() < 1e-6);
+        assert!((s0.eta_s - 6.900).abs() < 1e-6);
 
         // During pierce dwell on contour 0
         *now.lock() = 0.25;
@@ -1960,23 +2140,23 @@ mod tests {
             sp.outputs["laser"],
             "laser must fire during pierce when armed"
         );
-        assert!((sp.x - 10.0).abs() < 1e-6 && sp.y.abs() < 1e-6);
+        assert!((sp.x - 35.0).abs() < 1e-6 && sp.y.abs() < 1e-6);
         assert!((sp.speed - 0.0).abs() < 1e-6);
-        assert!((sp.eta_s - 6.525).abs() < 1e-6);
+        assert!((sp.eta_s - 6.650).abs() < 1e-6);
 
-        // Mid-cut on contour 0 (t = 1.025 => 0.5s into cut => 25 mm along bottom edge from x=10)
-        *now.lock() = 1.025;
+        // Mid-cut on contour 0 (t = 0.9875 => 0.4s into cut => 20 mm along bottom edge from x=35)
+        *now.lock() = 0.9875;
         let sc0 = ctl.snapshot();
         assert!(!sc0.is_rapid);
         assert!(sc0.outputs["laser"]);
         assert_eq!(sc0.current_contour, 0);
         assert!((sc0.speed - 50.0).abs() < 1e-6);
-        assert!((sc0.x - 35.0).abs() < 1e-6 && sc0.y.abs() < 1e-6);
-        assert!((sc0.progress - 1.025 / 6.775).abs() < 1e-6);
-        assert!((sc0.eta_s - 5.75).abs() < 1e-6);
+        assert!((sc0.x - 55.0).abs() < 1e-6 && sc0.y.abs() < 1e-6);
+        assert!((sc0.progress - 0.9875 / 6.900).abs() < 1e-6);
+        assert!((sc0.eta_s - 5.9125).abs() < 1e-6);
 
-        // During rapid between contour 0 and contour 1 (t = 3.65 => halfway from x=10 to x=110)
-        *now.lock() = 3.65;
+        // During rapid between contour 0 and contour 1 (t = 3.74375 => halfway from x=35 to x=160)
+        *now.lock() = 3.74375;
         let sr = ctl.snapshot();
         assert!(sr.is_rapid);
         assert!(
@@ -1985,21 +2165,21 @@ mod tests {
         );
         assert_eq!(sr.current_contour, 1);
         assert!((sr.speed - DEMO_RAPID).abs() < 1e-6);
-        assert!((sr.x - 60.0).abs() < 1e-6);
+        assert!((sr.x - 97.5).abs() < 1e-6);
 
-        // Pause/step/resume mid-contour 1 (t = 4.275 => 0.5s into contour 1 => x=160)
-        *now.lock() = 4.275;
+        // Pause/step/resume mid-contour 1 (t = 4.2 => 0.3s into contour 1 => x=190)
+        *now.lock() = 4.2;
         ctl.pause();
         let spaused = ctl.snapshot();
         assert_eq!(spaused.mode, "pause");
         assert!(!spaused.outputs["laser"]);
-        assert!((spaused.x - 160.0).abs() < 1e-6);
+        assert!((spaused.x - 190.0).abs() < 1e-6);
         ctl.step_backward(20.0);
         let sback = ctl.snapshot();
-        assert!((sback.x - 140.0).abs() < 1e-6);
+        assert!((sback.x - 170.0).abs() < 1e-6);
         ctl.step_forward(10.0);
         let sfwd = ctl.snapshot();
-        assert!((sfwd.x - 150.0).abs() < 1e-6);
+        assert!((sfwd.x - 180.0).abs() < 1e-6);
         ctl.resume("exact", None);
         let sres = ctl.snapshot();
         assert_eq!(sres.mode, "process");
@@ -2034,14 +2214,14 @@ mod tests {
         ctl.dry_run(&doc);
         let s0 = ctl.snapshot();
         assert_eq!(s0.mode, "dry_run");
-        // Same as process minus the 0.500s pierce dwell => 6.275s
-        assert!((s0.total_time_s - 6.275).abs() < 1e-6);
+        // Same as process minus the 0.500s pierce dwell => 6.400s
+        assert!((s0.total_time_s - 6.400).abs() < 1e-6);
         assert!(!s0.outputs["laser"]);
 
         *now.lock() = 1.0;
         let smid = ctl.snapshot();
         assert!(!smid.outputs["laser"], "dry_run must never fire laser");
-        assert!((smid.eta_s - 5.275).abs() < 1e-6);
+        assert!((smid.eta_s - 5.400).abs() < 1e-6);
     }
 
     #[test]
@@ -2152,5 +2332,107 @@ mod tests {
         assert_eq!(decoded.eta_s, 0.0);
         assert_eq!(decoded.total_contours, 0);
         assert!(!decoded.is_rapid);
+    }
+
+    #[test]
+    fn demo_trajectory_traces_arc_lead_in_and_out_with_smooth_sampling_and_contour_idx() {
+        use rslaser_model::{LeadParams, MicroJoint};
+        let mut craft = Craft::default();
+        craft.layer = 0;
+        craft.lead_in = LeadParams {
+            kind: 2,
+            angle_deg: 90.0,
+            length: 2.0,
+            radius: 1.0,
+            at_corner: false,
+        };
+        craft.lead_out = LeadParams {
+            kind: 1,
+            angle_deg: 90.0,
+            length: 2.0,
+            radius: 1.0,
+            at_corner: false,
+        };
+        craft.micro_joints = vec![MicroJoint::new(15.0, 2.0)];
+
+        let mut doc = Document::default();
+        let mut l0 = LayerParams::new(0);
+        l0.speed = 50.0;
+        l0.pierce.insert("time_s".into(), serde_json::json!(0.2));
+        doc.layers.insert(0, l0);
+        doc.parts.push(Part::new(
+            "LeadRect",
+            vec![rect_contour(20.0, 20.0, 60.0, 40.0)],
+            craft,
+        ));
+
+        let ann = build_toolpath_annotated(&doc, &CamParams::default());
+        let expected_pierce = ann.contour_marks[0].pierce;
+        assert!(expected_pierce.dist_to(ann.contour_marks[0].body_start) > 1.0);
+
+        let traj = DemoInner::build_doc_trajectory(&doc, (0.0, 0.0), false, true);
+        assert_eq!(traj.total_contours, 1);
+
+        let mut saw_pierce = false;
+        let mut saw_microjoint_gap = false;
+        let mut cut_count = 0usize;
+        for seg in &traj.segs {
+            match *seg {
+                TimedSeg::Rapid { contour_idx, .. } => assert_eq!(contour_idx, 0),
+                TimedSeg::Pierce {
+                    pt,
+                    dwell_s,
+                    contour_idx,
+                } => {
+                    assert_eq!(contour_idx, 0);
+                    assert!((dwell_s - 0.2).abs() < 1e-9);
+                    assert!(dist2d(pt.0, pt.1, expected_pierce.x, expected_pierce.y) < 1e-6);
+                    saw_pierce = true;
+                }
+                TimedSeg::Cut {
+                    contour_idx, laser, ..
+                } => {
+                    assert_eq!(contour_idx, 0);
+                    cut_count += 1;
+                    if !laser {
+                        saw_microjoint_gap = true;
+                    }
+                }
+            }
+        }
+        assert!(
+            saw_pierce,
+            "trajectory must include Pierce at lead-in start"
+        );
+        assert!(
+            saw_microjoint_gap,
+            "trajectory must preserve non-emitting micro-joint gaps"
+        );
+        // 4 sides + arc lead-in (>= 4 chord segments) + line lead-out + micro-joint split
+        assert!(
+            cut_count >= 10,
+            "expected smoothly sampled lead arc, got {cut_count} cut segs"
+        );
+
+        // Verify sample_arc_points chord error stays <= 0.1 mm even on small 1..5 mm arcs.
+        let arc_item = ann
+            .moves
+            .iter()
+            .find_map(|m| match m.item {
+                MotionItem::CutArc(a) => Some(a),
+                _ => None,
+            })
+            .expect("kind=2 lead-in must emit CutArc");
+        let arc = arc_item.as_arc();
+        let r = arc.radius();
+        let pts = sample_arc_points(&arc_item, 0.1);
+        assert!(pts.len() >= 4);
+        let mut prev = (arc_item.start.x, arc_item.start.y);
+        for p in pts {
+            let mid = ((prev.0 + p.0) * 0.5, (prev.1 + p.1) * 0.5);
+            let err = (dist2d(mid.0, mid.1, arc_item.center.x, arc_item.center.y) - r).abs();
+            assert!(err <= 0.1 + 1e-9, "arc chord error {err} > 0.1 mm");
+            prev = p;
+        }
     }
 }

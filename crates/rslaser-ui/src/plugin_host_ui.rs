@@ -226,6 +226,7 @@ pub enum PluginUiAction {
         plugin_id: String,
         workspace_id: String,
     },
+    BrowseLocalBundle,
     Log(String),
 }
 
@@ -423,10 +424,22 @@ pub fn render_plugin_manager_modal(
         ui_state.repo_url_draft = first.clone();
     }
 
+    let screen = ctx.content_rect().size();
+    let max_sz = vec2(
+        (screen.x - 48.0).clamp(480.0, 960.0),
+        (screen.y - 64.0).clamp(360.0, 680.0),
+    );
+    let min_sz = vec2(520.0_f32.min(max_sz.x), 360.0_f32.min(max_sz.y));
+    let def_sz = vec2(720.0_f32.min(max_sz.x), 480.0_f32.min(max_sz.y));
+
+    let mut close_clicked = false;
     egui::Window::new("Plugin Manager — Downloadable Add-ons")
         .collapsible(false)
         .resizable(true)
-        .default_size(vec2(720.0, 480.0))
+        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+        .default_size(def_sz)
+        .min_size(min_sz)
+        .max_size(max_sz)
         .open(&mut open)
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -445,20 +458,31 @@ pub fn render_plugin_manager_modal(
             });
             ui.separator();
 
-            let tokens = ThemeTokens::for_theme(current_theme_from_ctx(ui.ctx()));
-            if let Some(ref msg) = ui_state.status_message {
-                ui.label(RichText::new(msg).small().color(tokens.success));
-            }
-            if let Some(ref err) = ui_state.error_message {
-                ui.label(RichText::new(err).small().color(tokens.danger));
-            }
+            let body_h = (def_sz.y - 108.0).clamp(240.0, (max_sz.y - 108.0).max(240.0));
+            let body_w = ui.available_width();
+            ui.allocate_ui_with_layout(vec2(body_w, body_h), Layout::top_down(Align::Min), |ui| {
+                let tokens = ThemeTokens::for_theme(current_theme_from_ctx(ui.ctx()));
+                if let Some(ref msg) = ui_state.status_message {
+                    ui.label(RichText::new(msg).small().color(tokens.success));
+                }
+                if let Some(ref err) = ui_state.error_message {
+                    ui.label(RichText::new(err).small().color(tokens.danger));
+                }
 
-            if ui_state.manager_tab == 0 {
-                show_installed_addons_tab(ui, ui_state, mgr, &mut actions);
-            } else {
-                show_available_addons_tab(ui, ui_state, mgr, &mut actions);
+                if ui_state.manager_tab == 0 {
+                    show_installed_addons_tab(ui, ui_state, mgr, &mut actions);
+                } else {
+                    show_available_addons_tab(ui, ui_state, mgr, &mut actions);
+                }
+            });
+
+            if show_close_footer(ui) {
+                close_clicked = true;
             }
         });
+    if close_clicked {
+        open = false;
+    }
 
     (open, actions)
 }
@@ -481,10 +505,11 @@ fn show_installed_addons_tab(
     let nest_contribs = mgr.nest_import_providers();
     let pendant_contribs = mgr.pendant_contributions();
     let general_contribs = mgr.general_workspaces();
+    let list_max_h = (ui.available_height() - 48.0).clamp(160.0, 520.0);
 
     egui::ScrollArea::vertical()
         .id_salt("installed_addons_scroll")
-        .max_height(360.0)
+        .max_height(list_max_h)
         .show(ui, |ui| {
             for rec in installed {
                 let pid = rec.manifest.id.clone();
@@ -556,7 +581,8 @@ fn show_installed_addons_tab(
                     ui.horizontal_wrapped(|ui| {
                         if rec.enabled {
                             let disable_lbl = format!("Disable {name}");
-                            let resp = ui.button(&disable_lbl);
+                            let resp =
+                                ui.add(egui::Button::new(&disable_lbl).min_size(vec2(0.0, 28.0)));
                             resp.widget_info({
                                 let l = disable_lbl.clone();
                                 move || WidgetInfo::labeled(Role::Button, true, l.clone())
@@ -578,7 +604,8 @@ fn show_installed_addons_tab(
                             }
                             if let Some(ws_id) = first_ws {
                                 let open_lbl = format!("Open {name}");
-                                let oresp = ui.button(&open_lbl);
+                                let oresp =
+                                    ui.add(egui::Button::new(&open_lbl).min_size(vec2(0.0, 28.0)));
                                 oresp.widget_info({
                                     let l = open_lbl.clone();
                                     move || WidgetInfo::labeled(Role::Button, true, l.clone())
@@ -593,7 +620,8 @@ fn show_installed_addons_tab(
                             }
                         } else {
                             let enable_lbl = format!("Enable {name}");
-                            let resp = ui.button(&enable_lbl);
+                            let resp =
+                                ui.add(egui::Button::new(&enable_lbl).min_size(vec2(0.0, 28.0)));
                             resp.widget_info({
                                 let l = enable_lbl.clone();
                                 move || WidgetInfo::labeled(Role::Button, true, l.clone())
@@ -617,7 +645,8 @@ fn show_installed_addons_tab(
                         if let Some(update_entry) = mgr.available_update(&pid) {
                             let upd_ver = update_entry.selected_version.version.clone();
                             let upd_lbl = format!("Update to v{upd_ver}");
-                            let upd_resp = ui.button(&upd_lbl);
+                            let upd_resp =
+                                ui.add(egui::Button::new(&upd_lbl).min_size(vec2(0.0, 28.0)));
                             upd_resp.widget_info({
                                 let l = upd_lbl.clone();
                                 move || WidgetInfo::labeled(Role::Button, true, l.clone())
@@ -649,7 +678,8 @@ fn show_installed_addons_tab(
                         }
 
                         let uninstall_lbl = format!("Uninstall {name}");
-                        let uresp = ui.button(&uninstall_lbl);
+                        let uresp =
+                            ui.add(egui::Button::new(&uninstall_lbl).min_size(vec2(0.0, 28.0)));
                         uresp.widget_info({
                             let l = uninstall_lbl.clone();
                             move || WidgetInfo::labeled(Role::Button, true, l.clone())
@@ -681,15 +711,16 @@ fn show_available_addons_tab(
     mgr: &mut PluginManager,
     actions: &mut Vec<PluginUiAction>,
 ) {
-    ui.horizontal_wrapped(|ui| {
+    ui.horizontal(|ui| {
         ui.label("Repository URL:");
+        let repo_w = (ui.available_width() - 140.0).clamp(140.0, 420.0);
         let repo_edit = ui.add(
             egui::TextEdit::singleline(&mut ui_state.repo_url_draft)
                 .hint_text("https://.../rslaser-plugin-index.json")
-                .desired_width(360.0),
+                .desired_width(repo_w),
         );
         repo_edit.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Repository URL"));
-        let refresh_btn = ui.button("Refresh Catalog");
+        let refresh_btn = ui.add(egui::Button::new("Refresh Catalog").min_size(vec2(0.0, 28.0)));
         refresh_btn.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Refresh Catalog"));
         if refresh_btn.clicked() {
             let trimmed = ui_state.repo_url_draft.trim().to_string();
@@ -710,16 +741,22 @@ fn show_available_addons_tab(
         }
     });
 
-    ui.horizontal_wrapped(|ui| {
+    ui.horizontal(|ui| {
         ui.label("Local .rsplugin:");
+        let path_w = (ui.available_width() - 210.0).clamp(120.0, 380.0);
         let path_edit = ui.add(
             egui::TextEdit::singleline(&mut ui_state.local_bundle_path)
                 .hint_text("/path/to/addon.rsplugin")
-                .desired_width(360.0),
+                .desired_width(path_w),
         );
         path_edit
             .widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Local .rsplugin Path"));
-        let inst_btn = ui.button("Install File");
+        let browse_btn = ui.add(egui::Button::new("Browse...").min_size(vec2(0.0, 28.0)));
+        browse_btn.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Browse..."));
+        if browse_btn.clicked() {
+            actions.push(PluginUiAction::BrowseLocalBundle);
+        }
+        let inst_btn = ui.add(egui::Button::new("Install File").min_size(vec2(0.0, 28.0)));
         inst_btn.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Install File"));
         if inst_btn.clicked() {
             let p = ui_state.local_bundle_path.trim().to_string();
@@ -759,10 +796,11 @@ fn show_available_addons_tab(
         .filter(|r| r.enabled)
         .map(|r| r.manifest.id.clone())
         .collect();
+    let list_max_h = (ui.available_height() - 48.0).clamp(160.0, 460.0);
 
     egui::ScrollArea::vertical()
         .id_salt("available_addons_scroll")
-        .max_height(310.0)
+        .max_height(list_max_h)
         .show(ui, |ui| {
             for entry in catalog {
                 let is_installed = installed_ids.contains(&entry.id);
@@ -807,7 +845,7 @@ fn show_available_addons_tab(
                     );
 
                     let dl_lbl = format!("Download {}", entry.name);
-                    let dl_btn = ui.button(&dl_lbl);
+                    let dl_btn = ui.add(egui::Button::new(&dl_lbl).min_size(vec2(0.0, 28.0)));
                     dl_btn.widget_info({
                         let l = dl_lbl.clone();
                         move || WidgetInfo::labeled(Role::Button, true, l.clone())
@@ -925,7 +963,16 @@ pub fn render_plugin_workspace_modal(
         vec2(640.0, 520.0)
     };
 
+    let screen = ctx.content_rect().size();
+    let max_sz = vec2(
+        (screen.x - 48.0).clamp(480.0, 1040.0),
+        (screen.y - 64.0).clamp(360.0, 720.0),
+    );
+    let min_sz = vec2(520.0_f32.min(max_sz.x), 380.0_f32.min(max_sz.y));
+    let def_sz = vec2(default_size.x.min(max_sz.x), default_size.y.min(max_sz.y));
+
     let mut open = true;
+    let mut close_clicked = false;
     egui::Window::new(win_title)
         .id(egui::Id::unique((
             "plugin_workspace_modal",
@@ -934,11 +981,20 @@ pub fn render_plugin_workspace_modal(
         )))
         .collapsible(false)
         .resizable(true)
-        .default_size(default_size)
+        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+        .default_size(def_sz)
+        .min_size(min_sz)
+        .max_size(max_sz)
         .open(&mut open)
         .show(ctx, |ui| {
-            render_plugin_panel_contents(ui, ctx, ui_state, mgr, plugin_id, workspace_id);
+            render_plugin_panel_contents(ui, ctx, ui_state, mgr, plugin_id, workspace_id, 48.0);
+            if show_close_footer(ui) {
+                close_clicked = true;
+            }
         });
+    if close_clicked {
+        open = false;
+    }
     open
 }
 
@@ -951,7 +1007,7 @@ pub fn render_plugin_panel_inline(
     workspace_id: &str,
 ) {
     let ctx = ui.ctx().clone();
-    render_plugin_panel_contents(ui, &ctx, ui_state, mgr, plugin_id, workspace_id);
+    render_plugin_panel_contents(ui, &ctx, ui_state, mgr, plugin_id, workspace_id, 0.0);
 }
 
 fn render_plugin_panel_contents(
@@ -961,6 +1017,7 @@ fn render_plugin_panel_contents(
     mgr: &PluginManager,
     plugin_id: &str,
     workspace_id: &str,
+    reserve_footer: f32,
 ) {
     let tokens = ThemeTokens::for_theme(current_theme_from_ctx(ctx));
     let busy = mgr.is_plugin_busy(plugin_id);
@@ -996,14 +1053,18 @@ fn render_plugin_panel_contents(
     let mut pending_events: Vec<Value> = Vec::new();
     let key = (plugin_id.to_string(), workspace_id.to_string());
     let mut values = ui_state.form_values.remove(&key).unwrap_or_default();
+    let body_h = (ui.available_height() - reserve_footer).clamp(160.0, 620.0);
 
     if !panel.left_elements.is_empty() {
-        let total_w = ui.available_width();
+        let total_w = ui.available_width().max(240.0);
         if total_w < 560.0 {
             egui::ScrollArea::vertical()
                 .id_salt(("plugin_stack_scroll", plugin_id, workspace_id))
-                .max_height(520.0)
+                .auto_shrink([false, false])
+                .max_width(total_w)
+                .max_height(body_h)
                 .show(ui, |ui| {
+                    ui.set_max_width((total_w - 14.0).max(120.0));
                     render_element_list(
                         ui,
                         ctx,
@@ -1027,53 +1088,79 @@ fn render_plugin_panel_contents(
                     );
                 });
         } else {
-            let left_w = (total_w * 0.42).clamp(240.0, 420.0);
-            let right_w = (total_w - left_w - 20.0).max(240.0);
-            ui.horizontal_top(|ui| {
-                ui.vertical(|ui| {
-                    ui.set_width(left_w);
-                    egui::ScrollArea::vertical()
-                        .id_salt(("plugin_left_scroll", plugin_id, workspace_id))
-                        .max_height(500.0)
-                        .show(ui, |ui| {
-                            render_element_list(
-                                ui,
-                                ctx,
-                                plugin_id,
-                                workspace_id,
-                                &panel.left_elements,
-                                &mut values,
-                                &mut ui_state.png_textures,
-                                &mut pending_events,
-                            );
-                        });
-                });
-                ui.separator();
-                ui.vertical(|ui| {
-                    ui.set_width(right_w);
-                    egui::ScrollArea::vertical()
-                        .id_salt(("plugin_right_scroll", plugin_id, workspace_id))
-                        .max_height(500.0)
-                        .show(ui, |ui| {
-                            render_element_list(
-                                ui,
-                                ctx,
-                                plugin_id,
-                                workspace_id,
-                                &panel.elements,
-                                &mut values,
-                                &mut ui_state.png_textures,
-                                &mut pending_events,
-                            );
-                        });
-                });
-            });
+            // Reserve strictly more than `2 * item_spacing.x + separator` (22 px at defaults)
+            // so `min_size.x <= total_w` every frame with zero runaway expansion ratchet.
+            let overhead = ui.spacing().item_spacing.x * 2.0 + 10.0;
+            let usable_w = (total_w - overhead).max(380.0);
+            let left_w = (usable_w * 0.42).clamp(200.0, 380.0);
+            let right_w = (usable_w - left_w).max(180.0);
+            ui.allocate_ui_with_layout(
+                vec2(total_w, body_h),
+                Layout::left_to_right(Align::TOP),
+                |ui| {
+                    ui.allocate_ui_with_layout(
+                        vec2(left_w, body_h),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_max_width(left_w);
+                            egui::ScrollArea::vertical()
+                                .id_salt(("plugin_left_scroll", plugin_id, workspace_id))
+                                .auto_shrink([false, false])
+                                .max_width(left_w)
+                                .max_height(body_h)
+                                .show(ui, |ui| {
+                                    ui.set_max_width((left_w - 14.0).max(120.0));
+                                    render_element_list(
+                                        ui,
+                                        ctx,
+                                        plugin_id,
+                                        workspace_id,
+                                        &panel.left_elements,
+                                        &mut values,
+                                        &mut ui_state.png_textures,
+                                        &mut pending_events,
+                                    );
+                                });
+                        },
+                    );
+                    ui.separator();
+                    ui.allocate_ui_with_layout(
+                        vec2(right_w, body_h),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_max_width(right_w);
+                            egui::ScrollArea::vertical()
+                                .id_salt(("plugin_right_scroll", plugin_id, workspace_id))
+                                .auto_shrink([false, false])
+                                .max_width(right_w)
+                                .max_height(body_h)
+                                .show(ui, |ui| {
+                                    ui.set_max_width((right_w - 14.0).max(120.0));
+                                    render_element_list(
+                                        ui,
+                                        ctx,
+                                        plugin_id,
+                                        workspace_id,
+                                        &panel.elements,
+                                        &mut values,
+                                        &mut ui_state.png_textures,
+                                        &mut pending_events,
+                                    );
+                                });
+                        },
+                    );
+                },
+            );
         }
     } else {
+        let total_w = ui.available_width().max(240.0);
         egui::ScrollArea::vertical()
             .id_salt(("plugin_single_scroll", plugin_id, workspace_id))
-            .max_height(460.0)
+            .auto_shrink([false, false])
+            .max_width(total_w)
+            .max_height(body_h)
             .show(ui, |ui| {
+                ui.set_max_width((total_w - 14.0).max(120.0));
                 render_element_list(
                     ui,
                     ctx,
@@ -1212,18 +1299,18 @@ fn render_form_field(
     events: &mut Vec<Value>,
 ) {
     let eid = egui::Id::unique(("plugin_field", plugin_id, workspace_id, &field.id));
+    let avail_before = ui.available_width();
     match &field.kind {
         UiFieldKindJson::Text(_) | UiFieldKindJson::Secret(_) => {
             let is_secret = matches!(field.kind, UiFieldKindJson::Secret(_));
             let mut text = value_as_display_string(values.get(&field.id), &field.value);
-            ui.horizontal(|ui| {
-                ui.label(format!("{}:", field.label));
+            let mut emit_field = |ui: &mut egui::Ui, text: &mut String, width: f32| {
                 let resp = ui.add_enabled(
                     field.enabled,
-                    egui::TextEdit::singleline(&mut text)
+                    egui::TextEdit::singleline(text)
                         .id(eid)
                         .password(is_secret)
-                        .desired_width(220.0),
+                        .desired_width(width),
                 );
                 let lbl = field.label.clone();
                 let en = field.enabled;
@@ -1236,29 +1323,41 @@ fn render_form_field(
                     events.push(json!({
                         "type": "change",
                         "field": field.id,
-                        "value": text,
+                        "value": text.clone(),
                         "values": snapshot_values_json(values),
                     }));
                     if pressed_enter {
                         events.push(json!({
                             "type": "submit",
                             "field": field.id,
-                            "value": text,
+                            "value": text.clone(),
                             "values": snapshot_values_json(values),
                         }));
                     }
                 }
-            });
+            };
+            if avail_before < 260.0 {
+                ui.label(format!("{}:", field.label));
+                let input_w = (ui.available_width() - 8.0).clamp(80.0, 210.0);
+                emit_field(ui, &mut text, input_w);
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label(format!("{}:", field.label));
+                    let input_w = (ui.available_width() - 8.0).clamp(80.0, 210.0);
+                    emit_field(ui, &mut text, input_w);
+                });
+            }
         }
         UiFieldKindJson::Multiline(_) => {
             let mut text = value_as_display_string(values.get(&field.id), &field.value);
             ui.label(format!("{}:", field.label));
+            let width = (ui.available_width() - 8.0).clamp(120.0, 340.0);
             let resp = ui.add_enabled(
                 field.enabled,
                 egui::TextEdit::multiline(&mut text)
                     .id(eid)
                     .desired_rows(3)
-                    .desired_width(280.0),
+                    .desired_width(width),
             );
             let lbl = field.label.clone();
             let en = field.enabled;
@@ -1279,11 +1378,12 @@ fn render_form_field(
             let mut text = value_as_display_string(values.get(&field.id), &field.value);
             ui.horizontal(|ui| {
                 ui.label(format!("{}:", field.label));
+                let input_w = (ui.available_width() - 8.0).clamp(64.0, 110.0);
                 let resp = ui.add_enabled(
                     field.enabled,
                     egui::TextEdit::singleline(&mut text)
                         .id(eid)
-                        .desired_width(110.0),
+                        .desired_width(input_w),
                 );
                 let lbl = field.label.clone();
                 let en = field.enabled;
@@ -1338,10 +1438,12 @@ fn render_form_field(
             };
             let current = value_as_display_string(values.get(&field.id), fallback);
             let mut next = current.clone();
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(format!("{}:", field.label));
+                let combo_w = (ui.available_width() - 8.0).clamp(80.0, 210.0);
                 ui.add_enabled_ui(field.enabled, |ui| {
                     let combo = egui::ComboBox::from_id_salt(eid)
+                        .width(combo_w)
                         .selected_text(&current)
                         .show_ui(ui, |ui| {
                             for opt in options {
@@ -1385,9 +1487,12 @@ fn render_action_button(
     } else {
         egui::Button::new(&btn.label)
     };
-    if btn.primary || btn.danger {
-        widget = widget.min_size(vec2(88.0, 28.0));
-    }
+    let min_sz = if btn.primary || btn.danger {
+        vec2(88.0, 28.0)
+    } else {
+        vec2(0.0, 28.0)
+    };
+    widget = widget.min_size(min_sz);
     let resp = ui.add_enabled(btn.enabled, widget);
     let lbl = btn.label.clone();
     let en = btn.enabled;
@@ -1415,49 +1520,56 @@ fn render_table_element(
         return;
     }
     let cols = tbl.columns.len().max(1);
-    egui::Grid::new(("plugin_table", plugin_id, workspace_id, &tbl.id))
-        .num_columns(cols)
-        .striped(true)
-        .spacing(vec2(12.0, 4.0))
+    egui::ScrollArea::horizontal()
+        .id_salt(("plugin_tbl_hscroll", plugin_id, workspace_id, &tbl.id))
         .show(ui, |ui| {
-            for col in &tbl.columns {
-                ui.strong(&col.label);
-            }
-            ui.end_row();
-            for row in &tbl.rows {
-                if tbl.row_selectable {
-                    let row_label = if row.cells.is_empty() {
-                        row.id.clone()
-                    } else {
-                        row.cells.join(" - ")
-                    };
-                    let first_text = row.cells.first().map(String::as_str).unwrap_or(&row.id);
-                    let resp = ui.selectable_label(row.selected, first_text);
-                    let acc = row_label;
-                    resp.widget_info(move || WidgetInfo::labeled(Role::Button, true, acc.clone()));
-                    if resp.clicked() {
-                        events.push(json!({
-                            "type": "row_select",
-                            "table_id": tbl.id,
-                            "row_id": row.id,
-                            "values": snapshot_values_json(values),
-                        }));
+            egui::Grid::new(("plugin_table", plugin_id, workspace_id, &tbl.id))
+                .num_columns(cols)
+                .striped(true)
+                .spacing(vec2(12.0, 4.0))
+                .show(ui, |ui| {
+                    for col in &tbl.columns {
+                        ui.strong(&col.label);
                     }
-                    for cell in row.cells.iter().skip(1) {
-                        ui.label(cell);
+                    ui.end_row();
+                    for row in &tbl.rows {
+                        if tbl.row_selectable {
+                            let row_label = if row.cells.is_empty() {
+                                row.id.clone()
+                            } else {
+                                row.cells.join(" - ")
+                            };
+                            let first_text =
+                                row.cells.first().map(String::as_str).unwrap_or(&row.id);
+                            let resp = ui.selectable_label(row.selected, first_text);
+                            let acc = row_label;
+                            resp.widget_info(move || {
+                                WidgetInfo::labeled(Role::Button, true, acc.clone())
+                            });
+                            if resp.clicked() {
+                                events.push(json!({
+                                    "type": "row_select",
+                                    "table_id": tbl.id,
+                                    "row_id": row.id,
+                                    "values": snapshot_values_json(values),
+                                }));
+                            }
+                            for cell in row.cells.iter().skip(1) {
+                                ui.label(cell);
+                            }
+                        } else {
+                            for cell in &row.cells {
+                                ui.label(cell);
+                            }
+                        }
+                        ui.end_row();
                     }
-                } else {
-                    for cell in &row.cells {
-                        ui.label(cell);
-                    }
-                }
-                ui.end_row();
-            }
+                });
         });
 }
 
 fn render_vector_preview(ui: &mut egui::Ui, vp: &UiVectorPreviewSpec) {
-    let size = vec2(ui.available_width().clamp(240.0, 480.0), 210.0);
+    let size = vec2((ui.available_width() - 4.0).clamp(180.0, 480.0), 210.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
     let acc_label = vp
         .badge
@@ -1713,7 +1825,14 @@ fn render_image_png_base64(
         cache.insert(cache_key.clone(), tex);
     }
     if let Some(tex) = cache.get(&cache_key) {
-        ui.image(egui::load::SizedTexture::new(tex.id(), vec2(220.0, 160.0)));
+        let tex_size = tex.resolution_vec2();
+        let max_w = ui.available_width().clamp(80.0, 320.0);
+        let max_h = 200.0_f32;
+        let scale = (max_w / tex_size.x.max(1.0))
+            .min(max_h / tex_size.y.max(1.0))
+            .min(2.0);
+        let draw_size = tex_size * scale.max(0.01);
+        ui.image(egui::load::SizedTexture::new(tex.id(), draw_size));
         if let Some(ref cap) = img.caption {
             ui.label(RichText::new(cap).small().weak());
         }
@@ -1783,10 +1902,15 @@ pub fn normalize_effect_parts(parts: Vec<Part>, base_uid: u64) -> Vec<Part> {
 pub fn show_close_footer(ui: &mut egui::Ui) -> bool {
     let mut close = false;
     ui.separator();
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        if ui.button("Close").clicked() {
-            close = true;
-        }
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui
+                .add(egui::Button::new("Close").min_size(vec2(76.0, 28.0)))
+                .clicked()
+            {
+                close = true;
+            }
+        });
     });
     close
 }

@@ -18,4 +18,7 @@ pub mod raster_engraving;
 pub mod tipping;
 pub mod toolpath;
 
-pub use toolpath::{CamParams, build_toolpath};
+pub use toolpath::{
+    AnnotatedContourMark, AnnotatedMove, AnnotatedToolpath, CamParams, build_toolpath,
+    build_toolpath_annotated,
+};

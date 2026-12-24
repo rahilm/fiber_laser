@@ -2316,7 +2316,7 @@ impl CadCanvasState {
         }
         let painter = ctx
             .layer_painter(egui::LayerId::new(
-                egui::Order::Foreground,
+                egui::Order::Background,
                 egui::Id::unique("rslaser_canvas_snap_overlay"),
             ))
             .with_clip_rect(rect);
@@ -2354,7 +2354,7 @@ impl CadCanvasState {
         );
         egui::Area::new(egui::Id::unique("rslaser_canvas_shortcuts"))
             .fixed_pos(pos)
-            .order(egui::Order::Foreground)
+            .order(egui::Order::Background)
             .show(ui.ctx(), |ui| {
                 egui::Frame::new()
                     .fill(bg)
@@ -2406,75 +2406,86 @@ impl CadCanvasState {
 
         egui::Area::new(egui::Id::unique("rslaser_canvas_hud"))
             .fixed_pos(hud_pos)
-            .order(egui::Order::Foreground)
+            .order(egui::Order::Background)
             .show(ui.ctx(), |ui| {
                 egui::Frame::new()
                     .fill(bg)
                     .stroke(Stroke::new(1.0, border))
                     .corner_radius(CornerRadius::same(6))
-                    .inner_margin(egui::Margin::symmetric(8, 4))
+                    .inner_margin(egui::Margin::symmetric(8, 2))
                     .show(ui, |ui| {
                         ui.set_max_width(max_w);
-                        ui.horizontal_wrapped(|ui| {
-                            let arrow = if self.hud_collapsed { ">" } else { "<" };
-                            if ui.small_button(arrow).clicked() {
-                                self.hud_collapsed = !self.hud_collapsed;
-                            }
-                            if !self.hud_collapsed {
-                                let mut tp = self.scene.options.show_toolpath;
-                                if ui
-                                    .checkbox(&mut tp, egui::RichText::new("Toolpath").color(fg))
-                                    .changed()
-                                {
-                                    self.scene.options.show_toolpath = tp;
-                                    self.scene.mark_static_dirty();
+                        ui.allocate_ui_with_layout(
+                            vec2(max_w.min(ui.available_width()), 24.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+                                let arrow = if self.hud_collapsed { ">" } else { "<" };
+                                if ui.small_button(arrow).clicked() {
+                                    self.hud_collapsed = !self.hud_collapsed;
                                 }
-                                if ui.small_button("Legend").clicked() {
-                                    let cur = self.legend_wanted(rect.height());
-                                    self.legend_choice = Some(!cur);
+                                if !self.hud_collapsed {
+                                    let mut tp = self.scene.options.show_toolpath;
+                                    if ui
+                                        .checkbox(
+                                            &mut tp,
+                                            egui::RichText::new("Toolpath").small().color(fg),
+                                        )
+                                        .changed()
+                                    {
+                                        self.scene.options.show_toolpath = tp;
+                                        self.scene.mark_static_dirty();
+                                    }
+                                    if self.scene.options.show_toolpath
+                                        && ui.small_button("Legend").clicked()
+                                    {
+                                        let cur = self.legend_wanted(rect.height());
+                                        self.legend_choice = Some(!cur);
+                                    }
+                                    if ui.small_button("Fit drawing").clicked() {
+                                        self.fit_drawing(inset as f64);
+                                    }
+                                    if ui.small_button("Fit table").clicked() {
+                                        self.fit_table(inset as f64);
+                                    }
+                                    let zoom_pct = (self.camera.scale * 100.0).max(1.0);
+                                    ui.label(
+                                        egui::RichText::new(format!("{zoom_pct:.0}%"))
+                                            .monospace()
+                                            .small()
+                                            .color(fg),
+                                    );
+                                    if ui
+                                        .selectable_label(
+                                            self.tools.snap_enabled,
+                                            egui::RichText::new("Snap").small().color(fg),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.tools.snap_enabled = !self.tools.snap_enabled;
+                                    }
+                                    if ui
+                                        .selectable_label(
+                                            self.scene.options.show_grid,
+                                            egui::RichText::new("Grid").small().color(fg),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.scene.options.show_grid =
+                                            !self.scene.options.show_grid;
+                                        self.scene.mark_static_dirty();
+                                    }
                                 }
-                                if ui.small_button("Fit drawing").clicked() {
-                                    self.fit_drawing(inset as f64);
+                                let status = match self.plan_state {
+                                    PlanState::Idle | PlanState::Ready => "",
+                                    PlanState::Planning => "Computing toolpath…",
+                                    PlanState::Failed => "Toolpath failed",
+                                };
+                                if !status.is_empty() {
+                                    ui.label(egui::RichText::new(status).small().color(fg));
                                 }
-                                if ui.small_button("Fit table").clicked() {
-                                    self.fit_table(inset as f64);
-                                }
-                                let zoom_pct = (self.camera.scale * 100.0).max(1.0);
-                                ui.label(
-                                    egui::RichText::new(format!("{zoom_pct:.0}%"))
-                                        .monospace()
-                                        .small()
-                                        .color(fg),
-                                );
-                                if ui
-                                    .selectable_label(
-                                        self.tools.snap_enabled,
-                                        egui::RichText::new("Snap").small().color(fg),
-                                    )
-                                    .clicked()
-                                {
-                                    self.tools.snap_enabled = !self.tools.snap_enabled;
-                                }
-                                if ui
-                                    .selectable_label(
-                                        self.scene.options.show_grid,
-                                        egui::RichText::new("Grid").small().color(fg),
-                                    )
-                                    .clicked()
-                                {
-                                    self.scene.options.show_grid = !self.scene.options.show_grid;
-                                    self.scene.mark_static_dirty();
-                                }
-                            }
-                            let status = match self.plan_state {
-                                PlanState::Idle | PlanState::Ready => "",
-                                PlanState::Planning => "Computing toolpath…",
-                                PlanState::Failed => "Toolpath failed",
-                            };
-                            if !status.is_empty() {
-                                ui.label(egui::RichText::new(status).color(fg));
-                            }
-                        });
+                            },
+                        );
 
                         let auto_area_ok = rect.height() >= HUD_LEGEND_AUTO_H
                             && (max_w * 48.0) <= rect.width() * rect.height() * HUD_AREA_SHARE;

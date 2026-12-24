@@ -246,12 +246,19 @@ impl FileBrowserModal {
         let is_save = matches!(self.mode, FileDialogMode::Save { .. });
         let is_folder = matches!(self.mode, FileDialogMode::PickFolder);
 
+        let screen = ctx.content_rect().size();
+        let max_sz = vec2((screen.x - 40.0).max(320.0), (screen.y - 40.0).max(240.0));
+        let min_sz = vec2(520.0_f32.min(max_sz.x), 360.0_f32.min(max_sz.y));
+        let def_sz = vec2(680.0_f32.min(max_sz.x), 460.0_f32.min(max_sz.y));
+
         egui::Window::new(window_title)
             .id(egui::Id::unique("rslaser_file_browser_modal"))
             .collapsible(false)
             .resizable(true)
             .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
-            .default_size(vec2(680.0, 460.0))
+            .default_size(def_sz)
+            .min_size(min_sz)
+            .max_size(max_sz)
             .show(ctx, |ui| {
                 // Quick roots + Up button + hidden toggle
                 ui.horizontal_wrapped(|ui| {
@@ -310,20 +317,28 @@ impl FileBrowserModal {
                 }
 
                 // Entries list
+                let footer_reserve = if is_save { 108.0 } else { 96.0 };
+                let list_max_h = (ui.available_height() - footer_reserve).clamp(160.0, 420.0);
                 egui::Frame::new()
                     .fill(ui.visuals().extreme_bg_color)
                     .corner_radius(CornerRadius::same(4))
                     .show(ui, |ui| {
                         egui::ScrollArea::vertical()
                             .id_salt("file_browser_entries")
-                            .max_height(280.0)
+                            .auto_shrink([false, false])
+                            .max_height(list_max_h)
                             .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
                                 if self.entries.is_empty() {
                                     ui.label(RichText::new("No matching entries.").weak());
                                 }
                                 let rows = self.entries.clone();
                                 for row in rows {
                                     let is_selected = self.selected_paths.contains(&row.path);
+                                    let row_w = ui.available_width();
+                                    let size_w = if row.is_dir { 0.0 } else { 70.0 };
+                                    let check_w = if is_multi && !row.is_dir { 26.0 } else { 0.0 };
+                                    let name_max_w = (row_w - size_w - check_w - 8.0).max(80.0);
                                     ui.horizontal(|ui| {
                                         if is_multi && !row.is_dir {
                                             let mut checked = is_selected;
@@ -338,10 +353,23 @@ impl FileBrowserModal {
                                             }
                                         }
                                         let prefix = if row.is_dir { "[Dir] " } else { "" };
-                                        let resp = ui.selectable_label(
-                                            is_selected,
-                                            format!("{prefix}{}", row.name),
-                                        );
+                                        let display_name = format!("{prefix}{}", row.name);
+                                        let resp = ui
+                                            .allocate_ui_with_layout(
+                                                vec2(name_max_w, 22.0),
+                                                Layout::left_to_right(Align::Center),
+                                                |ui| {
+                                                    ui.set_max_width(name_max_w);
+                                                    ui.add(
+                                                        egui::Button::selectable(
+                                                            is_selected,
+                                                            display_name,
+                                                        )
+                                                        .truncate(),
+                                                    )
+                                                },
+                                            )
+                                            .inner;
                                         if resp.clicked() {
                                             if row.is_dir {
                                                 if is_folder {
@@ -452,8 +480,9 @@ impl FileBrowserModal {
                         } else {
                             "Open"
                         };
+                        let confirm_btn = egui::Button::new(confirm_lbl).min_size(vec2(84.0, 28.0));
                         if ui
-                            .add_enabled(can_confirm, egui::Button::new(confirm_lbl))
+                            .add_enabled(can_confirm, confirm_btn)
                             .on_disabled_hover_text(if is_save {
                                 "Enter a file name first"
                             } else {
@@ -479,7 +508,10 @@ impl FileBrowserModal {
                                 close_now = true;
                             }
                         }
-                        if ui.button("Cancel").clicked() {
+                        if ui
+                            .add(egui::Button::new("Cancel").min_size(vec2(76.0, 28.0)))
+                            .clicked()
+                        {
                             close_now = true;
                         }
                     });
@@ -694,13 +726,25 @@ fn macos_native_panel(
 ) -> Result<Option<Vec<PathBuf>>, ()> {
     use objc2::MainThreadMarker;
     use objc2::rc::Retained;
-    use objc2_app_kit::{NSModalResponseOK, NSOpenPanel, NSSavePanel};
+    use objc2_app_kit::{NSApplication, NSModalResponseOK, NSOpenPanel, NSSavePanel};
     use objc2_foundation::{NSArray, NSString, NSURL};
 
     let Some(mtm) = MainThreadMarker::new() else {
         return Err(());
     };
 
+    // Ensure the modal panel is brought to the front cleanly.
+    let ns_app = NSApplication::sharedApplication(mtm);
+    #[allow(deprecated)]
+    ns_app.activateIgnoringOtherApps(true);
+
+    let first_allows_all = filters.is_empty()
+        || filters
+            .first()
+            .is_some_and(|f| f.extensions.is_empty() || f.extensions.iter().any(|e| e == "*"));
+    let has_any_wildcard = filters
+        .iter()
+        .any(|f| f.extensions.is_empty() || f.extensions.iter().any(|e| e == "*"));
     let allowed_exts: Vec<Retained<NSString>> = filters
         .iter()
         .flat_map(|f| f.extensions.iter())
@@ -723,10 +767,15 @@ fn macos_native_panel(
             if let Some(ref url) = dir_url {
                 panel.setDirectoryURL(Some(url));
             }
-            if !allowed_exts.is_empty() {
+            if !first_allows_all && !allowed_exts.is_empty() {
                 let arr = NSArray::from_retained_slice(&allowed_exts);
                 #[allow(deprecated)]
                 panel.setAllowedFileTypes(Some(&arr));
+                if has_any_wildcard {
+                    panel.setAllowsOtherFileTypes(true);
+                }
+            } else {
+                panel.setAllowsOtherFileTypes(true);
             }
             if panel.runModal() == NSModalResponseOK
                 && let Some(url) = panel.URL()
@@ -747,7 +796,9 @@ fn macos_native_panel(
             if let Some(ref url) = dir_url {
                 panel.setDirectoryURL(Some(url));
             }
-            if !is_folder && !allowed_exts.is_empty() {
+            // Note: `setAllowsOtherFileTypes` is ignored by NSOpenPanel, so omit
+            // `setAllowedFileTypes` whenever filters are empty or include a wildcard filter.
+            if !is_folder && !first_allows_all && !has_any_wildcard && !allowed_exts.is_empty() {
                 let arr = NSArray::from_retained_slice(&allowed_exts);
                 #[allow(deprecated)]
                 panel.setAllowedFileTypes(Some(&arr));

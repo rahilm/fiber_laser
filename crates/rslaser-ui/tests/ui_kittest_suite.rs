@@ -750,7 +750,7 @@ fn core_ships_without_onshape_and_downloads_enables_imports_largest_face_and_dis
     harness.state_mut().dispatch_command("app.plugin_manager");
     harness.run_steps(2);
     harness.get_by_label("Available Add-ons (Download)").click();
-    harness.run_steps(1);
+    harness.run_steps(2);
     harness.get_by_label("Refresh Catalog").click();
     harness.run_steps(2);
     harness
@@ -772,7 +772,7 @@ fn core_ships_without_onshape_and_downloads_enables_imports_largest_face_and_dis
         .set_granted_hosts("onshape", vec!["127.0.0.1".to_string()])
         .unwrap();
     harness.get_by_label("Installed Add-ons").click();
-    harness.run_steps(1);
+    harness.run_steps(2);
     harness.get_by_label("Enable Onshape CAD Importer").click();
     harness.run_steps(2);
     assert!(
@@ -930,7 +930,7 @@ fn core_ships_without_gamepad_and_downloads_enables_drives_mpg_safety_and_disabl
     harness.state_mut().dispatch_command("app.plugin_manager");
     harness.run_steps(2);
     harness.get_by_label("Available Add-ons (Download)").click();
-    harness.run_steps(1);
+    harness.run_steps(2);
     harness.get_by_label("Refresh Catalog").click();
     harness.run_steps(2);
     harness.get_by_label("Download Gamepad MPG Pendant").click();
@@ -948,7 +948,7 @@ fn core_ships_without_gamepad_and_downloads_enables_drives_mpg_safety_and_disabl
         &vtcp_addr,
     );
     harness.get_by_label("Installed Add-ons").click();
-    harness.run_steps(1);
+    harness.run_steps(2);
     harness.get_by_label("Enable Gamepad MPG Pendant").click();
     harness.run_steps(2);
     harness.state_mut().close_modal();
