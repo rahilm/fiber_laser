@@ -107,8 +107,11 @@ fn all_visible_text(harness: &Harness<'static, RslaserApp>) -> String {
 }
 
 fn build_mock_onshape_rsplugin(tmp: &Path) -> PathBuf {
+    let exe_suffix = std::env::consts::EXE_SUFFIX;
+    let entry_name = format!("onshape_mock{exe_suffix}");
     let manifest_path = tmp.join("rslaser-plugin.toml");
-    let script_path = tmp.join("onshape_mock.sh");
+    let src_path = tmp.join("onshape_mock.rs");
+    let bin_path = tmp.join(&entry_name);
     let bundle_path = tmp.join("onshape-mock-0.2.0.rsplugin");
     let platform = current_host_platform();
 
@@ -117,7 +120,7 @@ fn build_mock_onshape_rsplugin(tmp: &Path) -> PathBuf {
 id = "onshape_mock"
 name = "Onshape CAD Importer"
 version = "0.2.0"
-entry = "onshape_mock.sh"
+entry = "{entry_name}"
 runtime = "native-ipc"
 platform = "{platform}"
 api = "3"
@@ -221,42 +224,90 @@ pendant = false
     });
 
     let panel_json_str = serde_json::to_string(&panel_spec).unwrap();
-    let esc_single = |s: &str| s.replace('\'', "'\\''");
-    let meta_str = esc_single(&serde_json::to_string(&metadata).unwrap());
-    let panel_res_str = esc_single(&serde_json::to_string(&panel_json_str).unwrap());
+    let meta_json_lit = serde_json::to_string(&serde_json::to_string(&metadata).unwrap()).unwrap();
+    let panel_res_lit =
+        serde_json::to_string(&serde_json::to_string(&panel_json_str).unwrap()).unwrap();
 
-    let script = format!(
-        r#"#!/bin/sh
-while IFS= read -r line; do
-  req_id=$(printf '%s\n' "$line" | sed -n 's/.*"req_id":\([0-9][0-9]*\).*/\1/p')
-  case "$line" in
-    *'"op":"describe"'*)
-      printf '{{"op":"response","req_id":%s,"ok":true,"metadata":%s}}\n' "$req_id" '{meta_str}'
-      ;;
-    *'"op":"activate"'*)
-      printf '{{"op":"response","req_id":%s,"ok":true}}\n' "$req_id"
-      ;;
-    *'"op":"render_workspace"'*|*'"op":"ui_event"'*)
-      printf '{{"op":"response","req_id":%s,"ok":true,"result_json":%s}}\n' "$req_id" '{panel_res_str}'
-      ;;
-    *'"op":"shutdown"'*)
-      exit 0
-      ;;
-  esac
-done
+    let rust_src = format!(
+        r#"use std::io::{{self, BufRead, Write}};
+
+fn extract_req_id(line: &str) -> u64 {{
+    let key = "\"req_id\":";
+    if let Some(idx) = line.find(key) {{
+        let rest = &line[idx + key.len()..];
+        let digits: String = rest
+            .chars()
+            .skip_while(|c| c.is_whitespace())
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if let Ok(n) = digits.parse::<u64>() {{
+            return n;
+        }}
+    }}
+    0
+}}
+
+fn main() {{
+    let meta: &str = {meta_json_lit};
+    let panel_res: &str = {panel_res_lit};
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+    for line in stdin.lock().lines() {{
+        let Ok(line) = line else {{ break }};
+        let req_id = extract_req_id(&line);
+        if line.contains("\"op\":\"describe\"") {{
+            let _ = writeln!(stdout, "{{{{\"op\":\"response\",\"req_id\":{{req_id}},\"ok\":true,\"metadata\":{{meta}}}}}}");
+            let _ = stdout.flush();
+        }} else if line.contains("\"op\":\"activate\"") {{
+            let _ = writeln!(stdout, "{{{{\"op\":\"response\",\"req_id\":{{req_id}},\"ok\":true}}}}");
+            let _ = stdout.flush();
+        }} else if line.contains("\"op\":\"render_workspace\"") || line.contains("\"op\":\"ui_event\"") {{
+            let _ = writeln!(stdout, "{{{{\"op\":\"response\",\"req_id\":{{req_id}},\"ok\":true,\"result_json\":{{panel_res}}}}}}");
+            let _ = stdout.flush();
+        }} else if line.contains("\"op\":\"shutdown\"") {{
+            break;
+        }}
+    }}
+}}
 "#
     );
-    std::fs::write(&script_path, script).expect("write mock plugin script");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&script_path, perms).unwrap();
-    }
+    std::fs::write(&src_path, rust_src).expect("write mock plugin rust source");
+    let rustc_bin = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+    let rustc_status = Command::new(&rustc_bin)
+        .arg("--edition=2021")
+        .arg(&src_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .status()
+        .expect("compile mock native-ipc plugin with rustc");
+    assert!(rustc_status.success(), "rustc failed on mock plugin");
 
-    let packer = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../sdk/rsplugin-packer/target/release/rsplugin-packer");
+    let packer_manifest =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../sdk/rsplugin-packer/Cargo.toml");
+    let packer_name = format!("rsplugin-packer{exe_suffix}");
+    let mut packer = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../sdk/rsplugin-packer/target/release")
+        .join(&packer_name);
+    if !packer.is_file()
+        && let Ok(tdir) = std::env::var("CARGO_TARGET_DIR")
+    {
+        let alt = PathBuf::from(tdir).join("release").join(&packer_name);
+        if alt.is_file() {
+            packer = alt;
+        }
+    }
+    if !packer.is_file() {
+        let build_status = Command::new("cargo")
+            .args([
+                "build",
+                "--manifest-path",
+                packer_manifest.to_str().unwrap(),
+                "--release",
+            ])
+            .status()
+            .expect("build rsplugin-packer");
+        assert!(build_status.success(), "building rsplugin-packer failed");
+    }
     assert!(
         packer.is_file(),
         "expected rsplugin-packer at {}",
@@ -268,9 +319,9 @@ done
             "--manifest",
             manifest_path.to_str().unwrap(),
             "--binary",
-            script_path.to_str().unwrap(),
+            bin_path.to_str().unwrap(),
             "--entry-name",
-            "onshape_mock.sh",
+            &entry_name,
             "--platform",
             platform,
             "--output",
