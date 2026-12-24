@@ -426,11 +426,11 @@ pub fn render_plugin_manager_modal(
 
     let screen = ctx.content_rect().size();
     let max_sz = vec2(
-        (screen.x - 48.0).clamp(480.0, 960.0),
-        (screen.y - 64.0).clamp(360.0, 680.0),
+        (screen.x - 40.0).clamp(480.0, 960.0),
+        (screen.y - 36.0).clamp(360.0, 720.0),
     );
     let min_sz = vec2(520.0_f32.min(max_sz.x), 360.0_f32.min(max_sz.y));
-    let def_sz = vec2(720.0_f32.min(max_sz.x), 480.0_f32.min(max_sz.y));
+    let def_sz = vec2(740.0_f32.min(max_sz.x), 560.0_f32.min(max_sz.y));
 
     let mut close_clicked = false;
     egui::Window::new("Plugin Manager — Downloadable Add-ons")
@@ -505,7 +505,7 @@ fn show_installed_addons_tab(
     let nest_contribs = mgr.nest_import_providers();
     let pendant_contribs = mgr.pendant_contributions();
     let general_contribs = mgr.general_workspaces();
-    let list_max_h = (ui.available_height() - 48.0).clamp(160.0, 520.0);
+    let list_max_h = ui.available_height().clamp(160.0, 560.0);
 
     egui::ScrollArea::vertical()
         .id_salt("installed_addons_scroll")
@@ -796,7 +796,7 @@ fn show_available_addons_tab(
         .filter(|r| r.enabled)
         .map(|r| r.manifest.id.clone())
         .collect();
-    let list_max_h = (ui.available_height() - 48.0).clamp(160.0, 460.0);
+    let list_max_h = ui.available_height().clamp(160.0, 520.0);
 
     egui::ScrollArea::vertical()
         .id_salt("available_addons_scroll")

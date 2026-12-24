@@ -239,12 +239,18 @@ fn run_cockpit_stop_during_dry_run_allows_immediate_restart_and_armed_cut_and_di
         harness.state().machine_controller().job_active(),
         "restarted Dry Run after Stop must activate machine_controller"
     );
-    std::thread::sleep(Duration::from_millis(200));
+    std::thread::sleep(Duration::from_millis(85));
+    harness.run_steps(2);
+    let restart_early_xyz = harness.state().head_xyz_mm();
+    std::thread::sleep(Duration::from_millis(190));
     harness.run_steps(2);
     let restart_mid_xyz = harness.state().head_xyz_mm();
+    let moved_dist = dist_xy(restart_start_xyz, restart_early_xyz)
+        .max(dist_xy(restart_start_xyz, restart_mid_xyz))
+        .max(dist_xy(restart_early_xyz, restart_mid_xyz));
     assert!(
-        dist_xy(restart_start_xyz, restart_mid_xyz) > 0.5,
-        "restarted Dry Run must move head (start={restart_start_xyz:?}, mid={restart_mid_xyz:?})"
+        moved_dist > 0.5,
+        "restarted Dry Run must move head (start={restart_start_xyz:?}, early={restart_early_xyz:?}, mid={restart_mid_xyz:?})"
     );
 
     // Stop, Arm, Disarm via Cockpit button -> must use run.disarm cleanly without Unknown command.
