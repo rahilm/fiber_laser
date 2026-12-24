@@ -844,6 +844,7 @@ pub struct SheetView {
     pub zoom: f32,
     pub pan_px: [f32; 2],
     pub show_remnant_cut: bool,
+    pub units: rslaser_services::config::UnitsConfig,
 }
 
 impl Default for SheetView {
@@ -863,6 +864,7 @@ impl Default for SheetView {
             zoom: 1.0,
             pan_px: [0.0, 0.0],
             show_remnant_cut: true,
+            units: rslaser_services::config::UnitsConfig::default(),
         }
     }
 }
@@ -1080,17 +1082,37 @@ impl SheetView {
             Sense::hover()
         };
         let (rect, resp) = ui.allocate_exact_size(size, sense);
-        resp.widget_info(|| {
-            WidgetInfo::labeled(
-                Role::Image,
-                true,
-                format!(
-                    "Nested sheet {:.0}x{:.0} mm, {:.1}% utilisation",
-                    self.width_mm,
-                    self.height_mm,
-                    self.utilisation * 100.0
-                ),
+        let len_is_in = self.units.length.eq_ignore_ascii_case("in");
+        let (disp_w, disp_h, unit_lbl) = if len_is_in {
+            (
+                format!("{:.2}", self.width_mm / 25.4)
+                    .trim_end_matches('0')
+                    .trim_end_matches('.')
+                    .to_string(),
+                format!("{:.2}", self.height_mm / 25.4)
+                    .trim_end_matches('0')
+                    .trim_end_matches('.')
+                    .to_string(),
+                "in",
             )
+        } else {
+            (
+                format!("{:.0}", self.width_mm),
+                format!("{:.0}", self.height_mm),
+                "mm",
+            )
+        };
+        resp.widget_info({
+            let util_pct = self.utilisation * 100.0;
+            move || {
+                WidgetInfo::labeled(
+                    Role::Image,
+                    true,
+                    format!(
+                        "Nested sheet {disp_w}x{disp_h} {unit_lbl}, {util_pct:.1}% utilisation"
+                    ),
+                )
+            }
         });
 
         if interactive && resp.hovered() {

@@ -715,6 +715,23 @@ fn load_populated_design(app: &mut RslaserApp, with_third_layer: bool) {
 }
 
 fn populate_nest_job(app: &mut RslaserApp) {
+    let mut nest_craft = Craft::default();
+    nest_craft.layer = 0;
+    nest_craft.lead_in.kind = 2; // Arc lead-in
+    nest_craft.lead_in.length = 10.0;
+    nest_craft.lead_in.angle_deg = 90.0;
+    nest_craft.lead_in.radius = 10.0;
+    nest_craft.lead_out.kind = 3; // Line+Arc lead-out
+    nest_craft.lead_out.length = 8.0;
+    nest_craft.lead_out.angle_deg = 90.0;
+    nest_craft.lead_out.radius = 3.5;
+
+    let mut l0 = LayerParams::new(0);
+    l0.speed = 35.0;
+    l0.power_pct = 100.0;
+    l0.gas = 2; // N2
+    app.document_mut().layers.insert(0, l0);
+
     let bracket = Part::new(
         "Bracket_SS304",
         vec![
@@ -724,7 +741,7 @@ fn populate_nest_job(app: &mut RslaserApp) {
             circle_contour(200.0, 110.0, 12.0),
             circle_contour(40.0, 110.0, 12.0),
         ],
-        Craft::default(),
+        nest_craft.clone(),
     );
     let flange = Part::new(
         "Flange_Ring",
@@ -732,12 +749,12 @@ fn populate_nest_job(app: &mut RslaserApp) {
             circle_contour(85.0, 85.0, 85.0),
             circle_contour(85.0, 85.0, 42.0),
         ],
-        Craft::default(),
+        nest_craft.clone(),
     );
     let gusset = Part::new(
         "Gusset_Plate",
         vec![rect_contour(0.0, 0.0, 180.0, 100.0)],
-        Craft::default(),
+        nest_craft,
     );
 
     *app.nest_job_mut() = NestJob {
@@ -1300,4 +1317,69 @@ fn dump_before_screenshots() {
         let mut sess = HeadlessSession::new(1280, 800);
         sess.run_and_save(&mut app, 25, &out_dir.join("13_lead_lines_modal.png"));
     }
+
+    // 14. Nest in Imperial units (in / in/min / psi) with Process & Arc Leads visible on 48x36 in sheet
+    {
+        let dir = tempdir().unwrap();
+        let mut app = new_app(dir.path(), None);
+        populate_nest_job(&mut app);
+        app.nest_job_mut().sheets[0].name = "SS304_48x36in".to_string();
+        app.nest_job_mut().sheets[0].width = 1219.2; // exact 48 in
+        app.nest_job_mut().sheets[0].height = 914.4; // exact 36 in
+        app.workspaces.nest.sheet_width_mm = 1219.2;
+        app.workspaces.nest.sheet_height_mm = 914.4;
+        app.run_nesting();
+        app.set_units_config(rslaser_services::config::UnitsConfig {
+            length: "in".to_string(),
+            speed: "in/min".to_string(),
+            pressure: "psi".to_string(),
+        });
+        app.set_workspace(WorkspaceId::Nest);
+        app.workspaces.nest.sub_tab = 0;
+        let mut sess = HeadlessSession::new(1280, 800);
+        sess.run_and_save(
+            &mut app,
+            4,
+            &out_dir.join("14_nest_imperial_and_process_leads.png"),
+        );
+    }
+}
+
+#[test]
+fn dump_polished_nest_screenshots() {
+    if std::env::var_os("RSLASER_DUMP_NEST_SCREENSHOTS").is_none() {
+        return;
+    }
+    let out_dir = PathBuf::from(
+        std::env::var("RSLASER_SCREENSHOT_OUT_DIR")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_OUT_DIR.to_string()),
+    );
+    std::fs::create_dir_all(&out_dir).expect("create screenshot output directory");
+
+    let dir = tempdir().unwrap();
+    let mut app = new_app(dir.path(), None);
+    populate_nest_job(&mut app);
+    app.set_workspace(WorkspaceId::Nest);
+    app.workspaces.nest.sub_tab = 0;
+    let mut sess = HeadlessSession::new(1280, 800);
+    sess.run_and_save(&mut app, 4, &out_dir.join("06_nest_populated.png"));
+
+    app.nest_job_mut().sheets[0].name = "SS304_48x36in".to_string();
+    app.nest_job_mut().sheets[0].width = 1219.2;
+    app.nest_job_mut().sheets[0].height = 914.4;
+    app.workspaces.nest.sheet_width_mm = 1219.2;
+    app.workspaces.nest.sheet_height_mm = 914.4;
+    app.run_nesting();
+    app.set_units_config(rslaser_services::config::UnitsConfig {
+        length: "in".to_string(),
+        speed: "in/min".to_string(),
+        pressure: "psi".to_string(),
+    });
+    sess.run_and_save(
+        &mut app,
+        4,
+        &out_dir.join("14_nest_imperial_and_process_leads.png"),
+    );
 }

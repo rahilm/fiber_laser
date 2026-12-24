@@ -1214,7 +1214,13 @@ impl RslaserApp {
         self.process_state.invalidate_caches();
         self.design_inspector.units = u.clone();
         self.nest_ctrl.units = u.clone();
+        self.orders_ui.units = u.clone();
+        self.remnants_ui.units = u.clone();
+        self.approval_ui.units = u.clone();
+        self.report_ui.units = u.clone();
+        self.sheet_view.units = u.clone();
         self.run_cockpit.units = u.clone();
+        self.run_cockpit.invalidate_caches();
         self.machine_tabs.units = u.clone();
         self.canvas.scene.options.length_unit = if u.length.eq_ignore_ascii_case("in") {
             rslaser_canvas::LengthUnit::Inch
@@ -1222,6 +1228,11 @@ impl RslaserApp {
             rslaser_canvas::LengthUnit::Millimeter
         };
         self.canvas.scene.mark_static_dirty();
+    }
+
+    pub fn set_units_config(&mut self, units: rslaser_services::config::UnitsConfig) {
+        self.app_settings.units = units;
+        self.apply_units_settings();
     }
 
     fn current_checked_commands(&self) -> BTreeSet<String> {
@@ -2376,13 +2387,9 @@ impl RslaserApp {
     fn export_all_nest_sheets(&self, dir: &Path) -> Result<usize, String> {
         let mut count = 0usize;
         for idx in 0..self.nest_job.result.layouts.len() {
-            let doc = apply_nest_sheet(
-                &self.nest_job,
-                &self.nest_job.result,
-                Some(idx),
-                false,
-                None,
-            );
+            let Some(doc) = self.build_nested_sheet_document(idx) else {
+                continue;
+            };
             let out = dir.join(format!("sheet_{:02}.rsz", idx + 1));
             save_project(&out, &Project::new(doc)).map_err(|e| e.to_string())?;
             count += 1;
@@ -3206,10 +3213,15 @@ impl RslaserApp {
                     let mut next_id =
                         self.nest_job.parts.iter().map(|p| p.id).max().unwrap_or(0) + 1;
                     if grouped.is_empty() && !doc.parts.is_empty() {
+                        let mut parts = doc.parts;
+                        for p in &mut parts {
+                            p.layer = Some(self.nest_ctrl.target_layer);
+                            p.craft.layer = self.nest_ctrl.target_layer;
+                        }
                         self.nest_job.parts.push(NestPart {
                             id: next_id,
                             name: fname,
-                            parts: doc.parts,
+                            parts,
                             quantity: 1,
                             allow_mirror: false,
                             rotations_deg: vec![0.0, 90.0, 180.0, 270.0],
@@ -3218,13 +3230,18 @@ impl RslaserApp {
                         added_parts += 1;
                     } else {
                         for (gi, mut mp) in grouped.into_iter().enumerate() {
-                            if mp.name.is_empty() || mp.name.starts_with("part_") {
+                            if mp.name.is_empty()
+                                || mp.name.starts_with("part_")
+                                || mp.name.contains('#')
+                            {
                                 mp.name = if gi == 0 {
                                     fname.clone()
                                 } else {
                                     format!("{fname}_{}", gi + 1)
                                 };
                             }
+                            mp.layer = Some(self.nest_ctrl.target_layer);
+                            mp.craft.layer = self.nest_ctrl.target_layer;
                             let pname = mp.name.clone();
                             self.nest_job.parts.push(NestPart {
                                 id: next_id,
@@ -3327,20 +3344,86 @@ impl RslaserApp {
         }
     }
 
-    fn apply_nest_layout_to_document(&mut self, layout_index: usize) -> bool {
+    fn target_nest_part_rows(&self, selected_only: bool) -> Vec<usize> {
+        if selected_only
+            && let Some(idx) = self.nest_ctrl.selected_part_row
+            && idx < self.nest_job.parts.len()
+        {
+            vec![idx]
+        } else {
+            (0..self.nest_job.parts.len()).collect()
+        }
+    }
+
+    fn apply_leads_to_nest_parts(
+        &mut self,
+        selected_only: bool,
+        lead_in: LeadParams,
+        lead_out: LeadParams,
+        opts: &ApplyLeadsOptions,
+    ) {
+        let rows = self.target_nest_part_rows(selected_only);
+        for row_idx in rows {
+            if let Some(np) = self.nest_job.parts.get_mut(row_idx) {
+                let mut tmp_doc = Document::default();
+                tmp_doc.parts = np.parts.clone();
+                let idxs: Vec<usize> = (0..tmp_doc.parts.len()).collect();
+                apply_leads_with_options(&mut tmp_doc, &idxs, lead_in, lead_out, opts);
+                np.parts = tmp_doc.parts;
+            }
+        }
+        self.nest_ctrl.dirty = true;
+    }
+
+    fn clear_leads_on_nest_parts(&mut self, selected_only: bool) {
+        let rows = self.target_nest_part_rows(selected_only);
+        for row_idx in rows {
+            if let Some(np) = self.nest_job.parts.get_mut(row_idx) {
+                let mut tmp_doc = Document::default();
+                tmp_doc.parts = np.parts.clone();
+                let idxs: Vec<usize> = (0..tmp_doc.parts.len()).collect();
+                apply_leads(
+                    &mut tmp_doc,
+                    &idxs,
+                    LeadParams::default(),
+                    LeadParams::default(),
+                );
+                for part in &mut tmp_doc.parts {
+                    part.craft.lead_error = false;
+                    part.craft.extra.shift_remove("lead_issue");
+                    for c in &mut part.contours {
+                        if let Some(cr) = c.craft.as_mut() {
+                            cr.lead_in = LeadParams::default();
+                            cr.lead_out = LeadParams::default();
+                            cr.lead_error = false;
+                        }
+                    }
+                }
+                np.parts = tmp_doc.parts;
+            }
+        }
+        self.nest_ctrl.dirty = true;
+    }
+
+    /// Build a complete, cutting-ready [`Document`] for nested sheet `layout_index` that
+    /// preserves all `self.document.layers` (recipes, speeds, powers, pierces, gas),
+    /// carries sheet dimensions & material/thickness metadata for `Run`'s `Load Sheet Card`,
+    /// preserves per-part/contour `Craft` (leads, kerf, micro-joints), and optionally applies
+    /// `fix_lead_collisions` and `tip_avoiding_order`.
+    fn build_nested_sheet_document(&self, layout_index: usize) -> Option<Document> {
         if self.nest_job.result.layouts.is_empty() {
-            self.push_log("No nested layout to apply yet.");
-            return false;
+            return None;
         }
         let idx = layout_index.min(self.nest_job.result.layouts.len() - 1);
-        let before = self.document.clone();
         let mut extras_by_part: BTreeMap<usize, Value> = BTreeMap::new();
         for np in &self.nest_job.parts {
             if let Some(ord) = np.parts.iter().find_map(|p| p.extra.get("order")) {
                 extras_by_part.insert(np.id, json!({ "order": ord }));
+            } else if let Some(ext) = self.nest_ctrl.part_extras.get(&np.id) {
+                extras_by_part.insert(np.id, ext.clone());
             }
         }
-        let doc = apply_nest_sheet(
+        let mut doc = apply_nest_sheet(
             &self.nest_job,
             &self.nest_job.result,
             Some(idx),
@@ -3351,8 +3434,112 @@ impl RslaserApp {
                 Some(&extras_by_part)
             },
         );
+
+        // Preserve all configured cutting layers & recipes (NEVER wipe `doc.layers`!).
+        doc.layers = self.document.layers.clone();
+        if let Some(ref rid) = self.nest_ctrl.selected_recipe_id {
+            let target_layer = self.nest_ctrl.target_layer;
+            let lp = doc
+                .layers
+                .entry(target_layer)
+                .or_insert_with(|| LayerParams::new(target_layer));
+            if !lp.extra.contains_key("technology") {
+                let _ = self.tech_store.apply_to_layer_by_id(rid, lp);
+            }
+        }
+        let used_layers: Vec<i32> = doc
+            .parts
+            .iter()
+            .map(|p| p.layer.unwrap_or(p.craft.layer))
+            .collect();
+        for li in used_layers {
+            let lp = doc.layers.entry(li).or_insert_with(|| LayerParams::new(li));
+            if !self.nest_ctrl.material.trim().is_empty() && !lp.extra.contains_key("material") {
+                lp.extra.insert(
+                    "material".to_string(),
+                    Value::String(self.nest_ctrl.material.trim().to_string()),
+                );
+            }
+            if self.nest_ctrl.thickness_mm > 0.0 && !lp.extra.contains_key("thickness_mm") {
+                lp.extra.insert(
+                    "thickness_mm".to_string(),
+                    json!(self.nest_ctrl.thickness_mm),
+                );
+            }
+        }
+
+        // Attach nested sheet dimensions & stock metadata so Run's Load Sheet Card knows exact stock!
+        let layout = &self.nest_job.result.layouts[idx];
+        let sheet = self
+            .nest_job
+            .sheets
+            .iter()
+            .find(|s| s.id == layout.sheet_id)
+            .or_else(|| self.nest_job.sheets.first());
+        let (sw, sh) = sheet.map(|s| (s.width, s.height)).unwrap_or((
+            self.workspaces.nest.sheet_width_mm,
+            self.workspaces.nest.sheet_height_mm,
+        ));
+        if sw > 0.0 && sh > 0.0 {
+            doc.extra.insert("sheet_width_mm".to_string(), json!(sw));
+            doc.extra.insert("sheet_height_mm".to_string(), json!(sh));
+            doc.extra
+                .insert("sheet_bounds".to_string(), json!([0.0, 0.0, sw, sh]));
+        }
+        if !self.nest_ctrl.material.trim().is_empty() {
+            doc.extra.insert(
+                "material".to_string(),
+                Value::String(self.nest_ctrl.material.trim().to_string()),
+            );
+        }
+        if self.nest_ctrl.thickness_mm > 0.0 {
+            doc.extra.insert(
+                "thickness_mm".to_string(),
+                json!(self.nest_ctrl.thickness_mm),
+            );
+        }
+
+        // Optional automated lead-collision fix & tip-avoiding order on the nested sheet.
+        let has_any_leads = doc.parts.iter().any(|p| {
+            p.craft.lead_in.kind != 0
+                || p.craft.lead_out.kind != 0
+                || p.contours.iter().any(|c| {
+                    c.craft
+                        .as_ref()
+                        .is_some_and(|cr| cr.lead_in.kind != 0 || cr.lead_out.kind != 0)
+                })
+        });
+        if self.nest_ctrl.fix_lead_collisions && has_any_leads {
+            let bounds = (sw > 0.0 && sh > 0.0).then_some([0.0, 0.0, sw, sh]);
+            let _ = fix_collisions(&mut doc, bounds, &LeadCheckParams::default());
+        }
+        if self.nest_ctrl.tip_avoiding_order && !doc.parts.is_empty() {
+            let _ = fix_tipping_risks(&mut doc, &SlatBed::default(), TipStrategy::Last, 0.5, true);
+        }
+
+        Some(doc)
+    }
+
+    fn apply_nest_layout_to_document(&mut self, layout_index: usize) -> bool {
+        let Some(doc) = self.build_nested_sheet_document(layout_index) else {
+            self.push_log("No nested layout to apply yet.");
+            return false;
+        };
+        let idx = layout_index.min(self.nest_job.result.layouts.len() - 1);
+        let before = self.document.clone();
         self.document = doc;
+        self.ensure_part_uids();
         self.push_undo_snapshot(format!("Apply nested sheet {}", idx + 1), before);
+        self.process_state.invalidate_caches();
+        self.run_cockpit.invalidate_caches();
+        let card = LoadSheetCardData::from_document(&self.document, Some(&self.tech_store));
+        if !card.material.is_empty() {
+            self.run_cockpit.loaded_material_draft = card.material;
+        }
+        if card.thickness_mm > 0.0 {
+            self.run_cockpit.loaded_thickness_draft = card.thickness_mm;
+        }
+        self.refresh_tech_form(true);
         self.sync_document_to_scene();
         true
     }
@@ -3364,33 +3551,29 @@ impl RslaserApp {
         }
         let mut added = 0usize;
         for (idx, layout) in self.nest_job.result.layouts.iter().enumerate() {
-            let mut sig_items: Vec<String> = layout
-                .placements
-                .iter()
-                .map(|p| format!("{}:{:.1}:{:.1}:{:.1}", p.part_id, p.x, p.y, p.angle_deg))
-                .collect();
-            sig_items.sort();
-            let sig = format!(
-                "{}|{}|{}",
-                layout.sheet_id,
-                layout.placements.len(),
-                sig_items.join(";")
-            );
-            // Deduplicate identical placements by counting part IDs on the sheet.
             let mut part_ids: Vec<usize> = layout.placements.iter().map(|p| p.part_id).collect();
             part_ids.sort();
             let part_sig = format!("sheet:{}:parts:{:?}", layout.sheet_id, part_ids);
-            let _ = sig;
-            let rsz_path = if let Some(ref dir) = self.config.data_dir {
+            let sheet_doc = self.build_nested_sheet_document(idx);
+            let (mat, thk) = if let Some(ref doc) = sheet_doc {
+                let card = LoadSheetCardData::from_document(doc, Some(&self.tech_store));
+                let m = if !self.nest_ctrl.material.trim().is_empty() {
+                    self.nest_ctrl.material.trim().to_string()
+                } else {
+                    card.material
+                };
+                let t = if self.nest_ctrl.thickness_mm > 0.0 {
+                    self.nest_ctrl.thickness_mm
+                } else {
+                    card.thickness_mm
+                };
+                (m, t)
+            } else {
+                (self.nest_ctrl.material.clone(), self.nest_ctrl.thickness_mm)
+            };
+            let rsz_path = if let (Some(dir), Some(doc)) = (&self.config.data_dir, sheet_doc) {
                 let qdir = dir.join("queue_sheets");
                 let _ = std::fs::create_dir_all(&qdir);
-                let doc = apply_nest_sheet(
-                    &self.nest_job,
-                    &self.nest_job.result,
-                    Some(idx),
-                    false,
-                    None,
-                );
                 let p = qdir.join(format!(
                     "nested_sheet_{}_{}.rsz",
                     idx + 1,
@@ -3404,13 +3587,8 @@ impl RslaserApp {
             } else {
                 String::new()
             };
-            let entry = QueueEntry::new_pending(
-                format!("Nested Sheet {}", idx + 1),
-                rsz_path,
-                self.nest_ctrl.material.clone(),
-                self.nest_ctrl.thickness_mm,
-                1,
-            );
+            let entry =
+                QueueEntry::new_pending(format!("Nested Sheet {}", idx + 1), rsz_path, mat, thk, 1);
             self.job_queue.enqueue_deduplicated(entry, Some(&part_sig));
             added += 1;
         }
@@ -3550,6 +3728,19 @@ impl RslaserApp {
                     self.set_workspace(WorkspaceId::Design);
                 }
             }
+            NestOrdersReportAction::OpenSheetInProcess { layout_index } => {
+                self.nest_ctrl.selected_layout_index = layout_index;
+                if self.apply_nest_layout_to_document(layout_index) {
+                    self.workspaces.process.active_layer = self.nest_ctrl.target_layer.clamp(0, 15);
+                    self.refresh_tech_form(true);
+                    self.set_workspace(WorkspaceId::Process);
+                    self.push_log(format!(
+                        "Opened nested sheet {} in Process (layer L{}).",
+                        layout_index + 1,
+                        self.nest_ctrl.target_layer
+                    ));
+                }
+            }
             NestOrdersReportAction::OpenSheetInRun { layout_index } => {
                 self.nest_ctrl.selected_layout_index = layout_index;
                 if self.apply_nest_layout_to_document(layout_index) {
@@ -3647,6 +3838,127 @@ impl RslaserApp {
                 self.nest_job.result = Default::default();
                 self.nest_ctrl
                     .sync_sheet_view(&self.nest_job, &mut self.sheet_view);
+            }
+            NestOrdersReportAction::OpenNestLeadsDialog => {
+                self.dialogs
+                    .lead_lines
+                    .open_from_nest_parts(&self.nest_job.parts, self.nest_ctrl.selected_part_row);
+                self.open_modal(ActiveModal::LeadLines);
+                self.push_log("Opened Lead-In / Lead-Out settings for Nest parts.");
+            }
+            NestOrdersReportAction::ClearNestLeads => {
+                self.clear_leads_on_nest_parts(false);
+                self.push_log("Cleared lead-ins and lead-outs on Nest parts.");
+            }
+            NestOrdersReportAction::AssignNestRecipe { layer, recipe_id } => {
+                let lp = self
+                    .document
+                    .layers
+                    .entry(layer)
+                    .or_insert_with(|| LayerParams::new(layer));
+                match self.tech_store.apply_to_layer_by_id(&recipe_id, lp) {
+                    Ok(rec) => {
+                        self.nest_ctrl.material = rec.key.material.clone();
+                        self.nest_ctrl.thickness_mm = rec.key.thickness_mm;
+                        for np in &mut self.nest_job.parts {
+                            let mut tmp_doc = Document::default();
+                            tmp_doc.parts = np.parts.clone();
+                            rslaser_services::technology::apply_craft(&rec, &mut tmp_doc);
+                            for p in &mut tmp_doc.parts {
+                                p.layer = Some(layer);
+                                p.craft.layer = layer;
+                            }
+                            np.parts = tmp_doc.parts;
+                        }
+                        self.workspaces.process.active_layer = layer.clamp(0, 15);
+                        self.process_state.invalidate_caches();
+                        self.run_cockpit.invalidate_caches();
+                        self.refresh_tech_form(true);
+                        self.push_log(format!(
+                            "Assigned cutting recipe '{recipe_id}' to layer L{layer} in Nest."
+                        ));
+                    }
+                    Err(e) => {
+                        self.push_log(format!("Failed assigning recipe '{recipe_id}': {e}"));
+                    }
+                }
+            }
+            NestOrdersReportAction::ApplyNestLayer { layer } => {
+                self.document
+                    .layers
+                    .entry(layer)
+                    .or_insert_with(|| LayerParams::new(layer));
+                let rows = self.target_nest_part_rows(false);
+                for idx in rows {
+                    if let Some(np) = self.nest_job.parts.get_mut(idx) {
+                        for p in &mut np.parts {
+                            p.layer = Some(layer);
+                            p.craft.layer = layer;
+                            for c in &mut p.contours {
+                                c.layer = Some(layer);
+                                if let Some(cr) = c.craft.as_mut() {
+                                    cr.layer = layer;
+                                }
+                            }
+                        }
+                    }
+                }
+                self.workspaces.process.active_layer = layer.clamp(0, 15);
+                self.refresh_tech_form(true);
+                self.push_log(format!("Assigned Nest parts to layer L{layer}."));
+            }
+            NestOrdersReportAction::ApplyNestKerf { mode, width_mm } => {
+                let rows = self.target_nest_part_rows(self.nest_ctrl.selected_part_row.is_some());
+                for idx in rows {
+                    if let Some(np) = self.nest_job.parts.get_mut(idx) {
+                        for p in &mut np.parts {
+                            p.craft.kerf_comp = mode;
+                            p.craft.kerf_width = if mode == 0 { 0.0 } else { width_mm };
+                            for c in &mut p.contours {
+                                if let Some(cr) = c.craft.as_mut() {
+                                    cr.kerf_comp = mode;
+                                    cr.kerf_width = if mode == 0 { 0.0 } else { width_mm };
+                                }
+                            }
+                        }
+                    }
+                }
+                if mode != 0 {
+                    self.nest_ctrl.exec_config.kerf_mm = width_mm;
+                }
+                self.nest_ctrl.dirty = true;
+                self.push_log(format!(
+                    "Applied kerf (mode={mode}, width={width_mm:.3} mm) to Nest parts."
+                ));
+            }
+            NestOrdersReportAction::ApplyNestMicroJoints { count, width_mm } => {
+                let rows = self.target_nest_part_rows(self.nest_ctrl.selected_part_row.is_some());
+                let mut total = 0usize;
+                for idx in rows {
+                    if let Some(np) = self.nest_job.parts.get_mut(idx) {
+                        for p in &mut np.parts {
+                            let mut mjs = Vec::new();
+                            if count > 0 {
+                                for c in &p.contours {
+                                    if c.closed {
+                                        for (pos, w) in
+                                            auto_joints(c, Some(count), None, width_mm, false)
+                                        {
+                                            mjs.push(MicroJoint::new(pos, w));
+                                        }
+                                    }
+                                }
+                            }
+                            total += mjs.len();
+                            p.craft.micro_joints = mjs;
+                            p.craft.joint_width = (count > 0).then_some(width_mm);
+                        }
+                    }
+                }
+                self.nest_ctrl.dirty = true;
+                self.push_log(format!(
+                    "Configured {total} micro-joint tab(s) on Nest parts."
+                ));
             }
             NestOrdersReportAction::OpenPluginWorkspace {
                 plugin_id,
@@ -6194,37 +6506,49 @@ impl RslaserApp {
                 self.push_log("Home reference pick tool active.");
             }
             "craft.lead" => {
-                let sel: Vec<usize> = self
-                    .document
-                    .parts
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, p)| p.selected.then_some(i))
-                    .collect();
-                self.dialogs
-                    .lead_lines
-                    .open_from_document(&self.document, &sel);
+                if self.workspaces.active == WorkspaceId::Nest && !self.nest_job.parts.is_empty() {
+                    self.dialogs.lead_lines.open_from_nest_parts(
+                        &self.nest_job.parts,
+                        self.nest_ctrl.selected_part_row,
+                    );
+                } else {
+                    let sel: Vec<usize> = self
+                        .document
+                        .parts
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, p)| p.selected.then_some(i))
+                        .collect();
+                    self.dialogs
+                        .lead_lines
+                        .open_from_document(&self.document, &sel);
+                }
                 self.open_modal(ActiveModal::LeadLines);
                 self.push_log("Opened Lead-In / Lead-Out settings dialog.");
             }
             "craft.lead_clear" | "craft.lead_clear_mark" => {
-                let before = self.document.clone();
-                let idxs = self.selected_or_all_indices();
-                apply_leads(
-                    &mut self.document,
-                    &idxs,
-                    LeadParams::default(),
-                    LeadParams::default(),
-                );
-                for i in idxs {
-                    self.document.parts[i]
-                        .craft
-                        .extra
-                        .shift_remove("lead_issue");
+                if self.workspaces.active == WorkspaceId::Nest && !self.nest_job.parts.is_empty() {
+                    self.clear_leads_on_nest_parts(false);
+                    self.push_log("Cleared leads on Nest parts.");
+                } else {
+                    let before = self.document.clone();
+                    let idxs = self.selected_or_all_indices();
+                    apply_leads(
+                        &mut self.document,
+                        &idxs,
+                        LeadParams::default(),
+                        LeadParams::default(),
+                    );
+                    for i in idxs {
+                        self.document.parts[i]
+                            .craft
+                            .extra
+                            .shift_remove("lead_issue");
+                    }
+                    self.push_undo_snapshot("Clear leads", before);
+                    self.sync_document_preserving_view();
+                    self.push_log("Cleared leads / collision marks.");
                 }
-                self.push_undo_snapshot("Clear leads", before);
-                self.sync_document_preserving_view();
-                self.push_log("Cleared leads / collision marks.");
             }
             "craft.kerf" | "craft.kerf_set" | "craft.kerf_clipper" => {
                 let before = self.document.clone();
@@ -6933,15 +7257,48 @@ impl RslaserApp {
             }
             "orders.to_nest" => {
                 let selected_lines = self.orders_ui.lines_for_nest();
+                if let Some(first_line) = selected_lines.first() {
+                    if !first_line.material.trim().is_empty() {
+                        self.nest_ctrl.material = first_line.material.trim().to_string();
+                    }
+                    if first_line.thickness_mm > 0.0 {
+                        self.nest_ctrl.thickness_mm = first_line.thickness_mm;
+                    }
+                    if !self.nest_ctrl.material.is_empty()
+                        && self.nest_ctrl.thickness_mm > 0.0
+                        && let Ok(matches) = self.tech_store.find_matching_thickness(
+                            &self.nest_ctrl.material,
+                            self.nest_ctrl.thickness_mm,
+                            None,
+                            None,
+                        )
+                        && let Some(rec) = matches.first()
+                    {
+                        let layer = self.nest_ctrl.target_layer;
+                        let lp = self
+                            .document
+                            .layers
+                            .entry(layer)
+                            .or_insert_with(|| LayerParams::new(layer));
+                        if self.tech_store.apply_to_layer_by_id(&rec.id, lp).is_ok() {
+                            self.nest_ctrl.selected_recipe_id = Some(rec.id.clone());
+                        }
+                    }
+                }
                 let (specs, problems) =
                     nest_parts_for_orders(&selected_lines, |p| self.load_document_from_path(p));
                 let mut next_id = 1usize;
                 self.nest_job.parts.clear();
                 for spec in specs {
+                    let mut parts = spec.parts;
+                    for p in &mut parts {
+                        p.layer = Some(self.nest_ctrl.target_layer);
+                        p.craft.layer = self.nest_ctrl.target_layer;
+                    }
                     self.nest_job.parts.push(NestPart {
                         id: next_id,
                         name: spec.name,
-                        parts: spec.parts,
+                        parts,
                         quantity: spec.quantity.max(1),
                         allow_mirror: false,
                         rotations_deg: vec![0.0, 90.0, 180.0, 270.0],
@@ -8593,6 +8950,8 @@ impl RslaserApp {
                         &mut self.nest_ctrl,
                         &mut self.sheet_view,
                         &mut self.nest_job,
+                        &self.document.layers,
+                        &self.tech_store,
                         &mut self.orders_ui,
                         &mut self.remnants_ui,
                         &mut self.approval_ui,
@@ -9105,6 +9464,7 @@ impl RslaserApp {
         }
 
         // Lead-In / Lead-Out Settings dialog
+        let lead_targets_nest = self.dialogs.lead_lines.target_nest;
         match self
             .dialogs
             .lead_lines
@@ -9120,19 +9480,6 @@ impl RslaserApp {
                 small_hole_max_mm,
                 small_hole_lead_len_mm,
             } => {
-                let before = self.document.clone();
-                let sel: Vec<usize> = self
-                    .document
-                    .parts
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, p)| p.selected.then_some(i))
-                    .collect();
-                let idxs = if selected_only && !sel.is_empty() {
-                    sel
-                } else {
-                    (0..self.document.parts.len()).collect()
-                };
                 let opts = ApplyLeadsOptions {
                     closed_only,
                     target_outers,
@@ -9140,62 +9487,92 @@ impl RslaserApp {
                     small_hole_max_mm,
                     small_hole_lead_len_mm,
                 };
-                apply_leads_with_options(&mut self.document, &idxs, lead_in, lead_out, &opts);
-                self.lead_diagram.set_leads(&lead_in, &lead_out);
-                self.canvas.scene.options.show_toolpath = true;
-                self.push_undo_snapshot("Apply leads", before);
-                self.sync_document_preserving_view();
+                if lead_targets_nest {
+                    self.apply_leads_to_nest_parts(selected_only, lead_in, lead_out, &opts);
+                    self.lead_diagram.set_leads(&lead_in, &lead_out);
+                    self.nest_ctrl.show_leads = true;
+                    self.push_log("Applied lead-in / lead-out settings to Nest parts.");
+                } else {
+                    let before = self.document.clone();
+                    let sel: Vec<usize> = self
+                        .document
+                        .parts
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, p)| p.selected.then_some(i))
+                        .collect();
+                    let idxs = if selected_only && !sel.is_empty() {
+                        sel
+                    } else {
+                        (0..self.document.parts.len()).collect()
+                    };
+                    apply_leads_with_options(&mut self.document, &idxs, lead_in, lead_out, &opts);
+                    self.lead_diagram.set_leads(&lead_in, &lead_out);
+                    self.canvas.scene.options.show_toolpath = true;
+                    self.push_undo_snapshot("Apply leads", before);
+                    self.sync_document_preserving_view();
+                    self.push_log("Applied lead-in / lead-out settings.");
+                }
                 self.dialogs.lead_lines.open = false;
+                self.dialogs.lead_lines.target_nest = false;
                 if self.dialogs.active_modal == ActiveModal::LeadLines {
                     self.dialogs.active_modal = ActiveModal::None;
                 }
-                self.push_log("Applied lead-in / lead-out settings.");
             }
             LeadLinesAction::Clear { selected_only } => {
-                let before = self.document.clone();
-                let sel: Vec<usize> = self
-                    .document
-                    .parts
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, p)| p.selected.then_some(i))
-                    .collect();
-                let idxs = if selected_only && !sel.is_empty() {
-                    sel
+                if lead_targets_nest {
+                    self.clear_leads_on_nest_parts(selected_only);
+                    self.lead_diagram
+                        .set_leads(&LeadParams::default(), &LeadParams::default());
+                    self.push_log("Cleared lead-in / lead-out settings on Nest parts.");
                 } else {
-                    (0..self.document.parts.len()).collect()
-                };
-                apply_leads(
-                    &mut self.document,
-                    &idxs,
-                    LeadParams::default(),
-                    LeadParams::default(),
-                );
-                for &i in &idxs {
-                    if let Some(part) = self.document.parts.get_mut(i) {
-                        part.craft.lead_error = false;
-                        part.craft.extra.shift_remove("lead_issue");
-                        for c in &mut part.contours {
-                            if let Some(cr) = c.craft.as_mut() {
-                                cr.lead_in = LeadParams::default();
-                                cr.lead_out = LeadParams::default();
-                                cr.lead_error = false;
+                    let before = self.document.clone();
+                    let sel: Vec<usize> = self
+                        .document
+                        .parts
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, p)| p.selected.then_some(i))
+                        .collect();
+                    let idxs = if selected_only && !sel.is_empty() {
+                        sel
+                    } else {
+                        (0..self.document.parts.len()).collect()
+                    };
+                    apply_leads(
+                        &mut self.document,
+                        &idxs,
+                        LeadParams::default(),
+                        LeadParams::default(),
+                    );
+                    for &i in &idxs {
+                        if let Some(part) = self.document.parts.get_mut(i) {
+                            part.craft.lead_error = false;
+                            part.craft.extra.shift_remove("lead_issue");
+                            for c in &mut part.contours {
+                                if let Some(cr) = c.craft.as_mut() {
+                                    cr.lead_in = LeadParams::default();
+                                    cr.lead_out = LeadParams::default();
+                                    cr.lead_error = false;
+                                }
                             }
                         }
                     }
+                    self.lead_diagram
+                        .set_leads(&LeadParams::default(), &LeadParams::default());
+                    self.push_undo_snapshot("Clear leads", before);
+                    self.sync_document_preserving_view();
+                    self.push_log("Cleared lead-in / lead-out settings.");
                 }
-                self.lead_diagram
-                    .set_leads(&LeadParams::default(), &LeadParams::default());
-                self.push_undo_snapshot("Clear leads", before);
-                self.sync_document_preserving_view();
                 self.dialogs.lead_lines.open = false;
+                self.dialogs.lead_lines.target_nest = false;
                 if self.dialogs.active_modal == ActiveModal::LeadLines {
                     self.dialogs.active_modal = ActiveModal::None;
                 }
-                self.push_log("Cleared lead-in / lead-out settings.");
             }
             LeadLinesAction::Close => {
                 self.dialogs.lead_lines.open = false;
+                self.dialogs.lead_lines.target_nest = false;
                 if self.dialogs.active_modal == ActiveModal::LeadLines {
                     self.dialogs.active_modal = ActiveModal::None;
                 }

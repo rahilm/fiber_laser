@@ -18,6 +18,7 @@ use egui::{
     Stroke, StrokeKind, Vec2, WidgetInfo, pos2, vec2,
 };
 use indexmap::IndexMap;
+use rslaser_cam_nc::cam::leads::{lead_in as cam_lead_in, lead_out as cam_lead_out};
 use rslaser_diag_report::ledger::{
     AlarmRecord, CostRates, DaySummary, Ledger, LedgerSummary, ProductionRecord, SummaryReport,
     by_day_with_alarms, export_alarms_csv, export_csv_bom, export_days_csv, summary,
@@ -25,12 +26,13 @@ use rslaser_diag_report::ledger::{
 };
 use rslaser_diag_report::pdf_report::{ProductionReportOptions, render_production_report_pdf};
 use rslaser_diag_report::registers::DeviceRunInfo;
+use rslaser_geom::{is_ccw, rotate_start, seg_tangent};
 use rslaser_io::dxf_import::{DxfImportOptions, import_dxf};
 use rslaser_io::svg_import::{SvgImportOptions, import_svg};
-use rslaser_model::{Part, Point, py312_fsum};
+use rslaser_model::{LayerParams, Part, Point, Segment, py312_fsum};
 use rslaser_nest::shapes::{
     extract_part_geometry, point_in_ring, ring_bbox, ring_to_contour, sheet_io_shapes,
-    triangulate_ring_with_holes,
+    transform_part, triangulate_ring_with_holes,
 };
 use rslaser_nest::{
     GrainAxis, NestEngineKind, NestExecutionConfig, NestExecutionReport, NestGravity, NestJob,
@@ -42,6 +44,7 @@ use rslaser_services::nesting::{NestRunHistory, NestRunSummary};
 use rslaser_services::orders::{OrderBook, OrderLine};
 use rslaser_services::plugin_manager::{ActiveSlotContribution, PluginManager};
 use rslaser_services::remnants::{Remnant, RemnantLibrary, RemnantStatus};
+use rslaser_services::technology::TechnologyStore;
 use serde_json::Value;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet};
@@ -367,6 +370,93 @@ fn nest_len_factor_unit(units: &UnitsConfig) -> (f64, &'static str) {
     } else {
         (1.0, "mm")
     }
+}
+
+fn fmt_trimmed_float(val: f64, decimals: usize) -> String {
+    if !val.is_finite() {
+        return "0".to_string();
+    }
+    let s = format!("{val:.decimals$}");
+    if decimals == 0 || !s.contains('.') {
+        return if s == "-0" { "0".to_string() } else { s };
+    }
+    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+    if trimmed.is_empty() || trimmed == "-0" {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Format a dimension (`mm` canonically) in active units (`118.11` / `5` for `in`, `3000` / `120.5` for `mm`).
+fn fmt_nest_dim(mm: f64, units: &UnitsConfig) -> String {
+    if units.length.eq_ignore_ascii_case("in") {
+        fmt_trimmed_float(mm / 25.4, 2)
+    } else {
+        fmt_trimmed_float(mm, 1)
+    }
+}
+
+/// Format a sheet/material thickness (`mm` canonically) in active units (`0.118` for `in`, `3` / `1.5` for `mm`).
+fn fmt_nest_thk(mm: f64, units: &UnitsConfig) -> String {
+    if units.length.eq_ignore_ascii_case("in") {
+        fmt_trimmed_float(mm / 25.4, 3)
+    } else {
+        fmt_trimmed_float(mm, 2)
+    }
+}
+
+/// Format a cutting speed (`mm/s` canonically) in active speed units (`mm/s`, `mm/min`, `in/min`).
+fn fmt_nest_speed(mm_s: f64, units: &UnitsConfig) -> String {
+    if units.speed.eq_ignore_ascii_case("in/min") {
+        format!("{:.1} in/min", mm_s * 60.0 / 25.4)
+    } else if units.speed.eq_ignore_ascii_case("mm/min") {
+        format!("{:.0} mm/min", mm_s * 60.0)
+    } else {
+        format!("{:.1} mm/s", mm_s)
+    }
+}
+
+fn nest_gas_short_name(gas_code: i32) -> &'static str {
+    match gas_code {
+        1 | 4 => "O2",
+        2 | 5 => "N2",
+        _ => "Air",
+    }
+}
+
+fn nest_lead_kind_name(kind: i32) -> &'static str {
+    match kind {
+        0 => "None",
+        1 => "Line",
+        2 => "Arc",
+        _ => "Line+Arc",
+    }
+}
+
+fn sample_nest_lead_segments(segs: &[Segment], arc_step_mm: f64) -> Vec<[f64; 2]> {
+    let mut out = Vec::new();
+    let step = arc_step_mm.max(0.03);
+    for (si, seg) in segs.iter().enumerate() {
+        match seg {
+            Segment::Line(l) => {
+                if si == 0 {
+                    out.push([l.start.x, l.start.y]);
+                }
+                out.push([l.end.x, l.end.y]);
+            }
+            Segment::Arc(a) => {
+                let len = a.length().max(0.01);
+                let n = ((len / step).ceil() as usize).clamp(8, 72);
+                let k0 = usize::from(si > 0);
+                for k in k0..=n {
+                    let p = a.point_at(k as f64 / n as f64);
+                    out.push([p.x, p.y]);
+                }
+            }
+        }
+    }
+    out
 }
 
 // =============================================================================
@@ -898,6 +988,9 @@ pub enum NestOrdersReportAction {
     ApplyToDesign {
         layout_index: usize,
     },
+    OpenSheetInProcess {
+        layout_index: usize,
+    },
     OpenSheetInRun {
         layout_index: usize,
     },
@@ -919,6 +1012,23 @@ pub enum NestOrdersReportAction {
         part_id: usize,
     },
     ClearNestParts,
+    OpenNestLeadsDialog,
+    ClearNestLeads,
+    AssignNestRecipe {
+        layer: i32,
+        recipe_id: String,
+    },
+    ApplyNestLayer {
+        layer: i32,
+    },
+    ApplyNestKerf {
+        mode: i32,
+        width_mm: f64,
+    },
+    ApplyNestMicroJoints {
+        count: usize,
+        width_mm: f64,
+    },
     OpenPluginWorkspace {
         plugin_id: String,
         workspace_id: String,
@@ -992,6 +1102,15 @@ pub struct NestUiController {
     pub match_remnant_material: bool,
     pub material: String,
     pub thickness_mm: f64,
+    pub target_layer: i32,
+    pub selected_recipe_id: Option<String>,
+    pub kerf_mode: i32,
+    pub kerf_width_mm: f64,
+    pub micro_joint_count: usize,
+    pub micro_joint_width_mm: f64,
+    pub show_leads: bool,
+    pub fix_lead_collisions: bool,
+    pub tip_avoiding_order: bool,
     pub new_sheet_name: String,
     pub new_sheet_width_mm: f64,
     pub new_sheet_height_mm: f64,
@@ -1033,6 +1152,15 @@ impl NestUiController {
             match_remnant_material: false,
             material: String::new(),
             thickness_mm: 0.0,
+            target_layer: 0,
+            selected_recipe_id: None,
+            kerf_mode: 0,
+            kerf_width_mm: 0.20,
+            micro_joint_count: 0,
+            micro_joint_width_mm: 0.40,
+            show_leads: true,
+            fix_lead_collisions: true,
+            tip_avoiding_order: false,
             new_sheet_name: String::new(),
             new_sheet_width_mm: 3000.0,
             new_sheet_height_mm: 1500.0,
@@ -1191,6 +1319,7 @@ pub struct OrdersUiState {
     pub parse_errors: Vec<String>,
     pub status_message: String,
     pub dirty: bool,
+    pub units: UnitsConfig,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1288,6 +1417,7 @@ pub struct ApprovalUiState {
     pub status_message: String,
     pub thumbnail_cache: BTreeMap<String, Option<Vec<Part>>>,
     pub pending_extra_action: Option<NestExtraAction>,
+    pub units: UnitsConfig,
     thumb_geom_cache: BTreeMap<String, CachedPartGeom>,
 }
 
@@ -1368,6 +1498,7 @@ pub struct RemnantsUiState {
     pub manual_height_mm: f64,
     pub manual_location: String,
     pub status_message: String,
+    pub units: UnitsConfig,
     ring_geom_cache: BTreeMap<String, CachedRingMesh>,
 }
 
@@ -1385,6 +1516,7 @@ impl Default for RemnantsUiState {
             manual_height_mm: 300.0,
             manual_location: String::new(),
             status_message: String::new(),
+            units: UnitsConfig::default(),
             ring_geom_cache: BTreeMap::new(),
         }
     }
@@ -1446,6 +1578,7 @@ pub struct ReportUiState {
     pub available_materials: Vec<String>,
     pub status_message: String,
     pub loaded_once: bool,
+    pub units: UnitsConfig,
 }
 
 impl Default for ReportUiState {
@@ -1473,6 +1606,7 @@ impl ReportUiState {
             available_materials: Vec::new(),
             status_message: String::new(),
             loaded_once: false,
+            units: UnitsConfig::default(),
         }
     }
 
@@ -1607,6 +1741,8 @@ pub fn show_nest_workspace_full(
     ctrl: &mut NestUiController,
     sheet_view: &mut SheetView,
     nest_job: &mut NestJob,
+    doc_layers: &IndexMap<i32, LayerParams>,
+    tech_store: &TechnologyStore,
     orders: &mut OrdersUiState,
     remnants: &mut RemnantsUiState,
     approval: &mut ApprovalUiState,
@@ -1648,6 +1784,8 @@ pub fn show_nest_workspace_full(
             ctrl,
             sheet_view,
             nest_job,
+            doc_layers,
+            tech_store,
             remnants,
             nest_import_contribs,
         ),
@@ -1676,6 +1814,8 @@ pub fn show_nest_tab(
     ctrl: &mut NestUiController,
     sheet_view: &mut SheetView,
     nest_job: &mut NestJob,
+    doc_layers: &IndexMap<i32, LayerParams>,
+    tech_store: &TechnologyStore,
     remnants: &RemnantsUiState,
     nest_import_contribs: &[ActiveSlotContribution],
 ) -> Option<NestOrdersReportAction> {
@@ -1685,6 +1825,15 @@ pub fn show_nest_tab(
     ctrl.clamp_selected_layout(nest_job.result.layouts.len());
 
     let layouts_len = nest_job.result.layouts.len();
+    let open_proc_tooltip = if layouts_len > 0 {
+        format!(
+            "Open sheet {} of {} in Process to adjust parameters or cutting strategy",
+            ctrl.selected_layout_index + 1,
+            layouts_len
+        )
+    } else {
+        "Run Nest first to create a sheet layout".to_string()
+    };
     let open_run_tooltip = if layouts_len > 0 {
         format!(
             "Open sheet {} of {} in Run",
@@ -1695,7 +1844,7 @@ pub fn show_nest_tab(
         "Run Nest first to create a sheet layout".to_string()
     };
     let bar_h = 30.0;
-    let use_single_row = ui.available_width() >= 960.0;
+    let use_single_row = ui.available_width() >= 1080.0;
 
     let render_input_and_cta =
         |ui: &mut egui::Ui,
@@ -1859,6 +2008,19 @@ pub fn show_nest_tab(
                 *action = Some(NestOrdersReportAction::SendAllToQueue);
             }
 
+            let proc_resp = ui
+                .add_enabled(
+                    layouts_len > 0,
+                    egui::Button::new("Open in Process").min_size(vec2(0.0, bar_h)),
+                )
+                .on_hover_text(&open_proc_tooltip)
+                .on_disabled_hover_text("Run Nest first to create a sheet layout");
+            if proc_resp.clicked() {
+                *action = Some(NestOrdersReportAction::OpenSheetInProcess {
+                    layout_index: ctrl.selected_layout_index,
+                });
+            }
+
             let open_resp = ui
                 .add_enabled(
                     layouts_len > 0,
@@ -1987,6 +2149,12 @@ pub fn show_nest_tab(
                             action = Some(a);
                         }
                         ui.separator();
+                        if let Some(a) = show_nest_process_and_leads_section(
+                            ui, ctrl, nest_job, doc_layers, tech_store,
+                        ) {
+                            action = Some(a);
+                        }
+                        ui.separator();
                         if let Some(a) = show_nest_stock_section(
                             ui,
                             sheet_width_mm,
@@ -2024,6 +2192,12 @@ pub fn show_nest_tab(
                 }
                 ui.separator();
                 if let Some(a) = show_nest_parts_section(ui, ctrl, nest_job) {
+                    action = Some(a);
+                }
+                ui.separator();
+                if let Some(a) =
+                    show_nest_process_and_leads_section(ui, ctrl, nest_job, doc_layers, tech_store)
+                {
                     action = Some(a);
                 }
                 ui.separator();
@@ -2124,10 +2298,10 @@ fn show_nest_parts_section(
                             format!("{area:.0} mm²")
                         };
                         let detail_tip = format!(
-                            "{} · {:.1}×{:.1} {len_unit} · {area_txt} · {holes} hole(s) · Placed {placed}/{}{}{} · Prio {prio_val}",
+                            "{} · {}×{} {len_unit} · {area_txt} · {holes} hole(s) · Placed {placed}/{}{}{} · Prio {prio_val}",
                             np.name,
-                            w * len_mul,
-                            h * len_mul,
+                            fmt_nest_dim(w, &ctrl.units),
+                            fmt_nest_dim(h, &ctrl.units),
                             np.quantity,
                             if unplaced > 0 {
                                 format!(" ({unplaced} unplaced)")
@@ -2173,9 +2347,9 @@ fn show_nest_parts_section(
                                         ctrl.selected_part_row = Some(idx);
                                     }
                                     let mut sub = format!(
-                                        "{:.0}×{:.0} {len_unit}",
-                                        w * len_mul,
-                                        h * len_mul
+                                        "{}×{} {len_unit}",
+                                        fmt_nest_dim(w, &ctrl.units),
+                                        fmt_nest_dim(h, &ctrl.units)
                                     );
                                     if unplaced > 0 {
                                         sub.push_str(&format!(" · {unplaced} miss"));
@@ -2337,9 +2511,9 @@ fn show_nest_parts_section(
                 };
                 ui.label(
                     RichText::new(format!(
-                        "{:.1}×{:.1} {len_unit} · {area_txt} · {holes} hole(s)",
-                        w * len_mul,
-                        h * len_mul
+                        "{}×{} {len_unit} · {area_txt} · {holes} hole(s)",
+                        fmt_nest_dim(w, &ctrl.units),
+                        fmt_nest_dim(h, &ctrl.units)
                     ))
                     .small()
                     .weak()
@@ -2397,6 +2571,352 @@ fn show_nest_parts_section(
     action
 }
 
+fn show_nest_process_and_leads_section(
+    ui: &mut egui::Ui,
+    ctrl: &mut NestUiController,
+    nest_job: &NestJob,
+    doc_layers: &IndexMap<i32, LayerParams>,
+    tech_store: &TechnologyStore,
+) -> Option<NestOrdersReportAction> {
+    let mut action = None;
+    let tokens = ThemeTokens::for_theme(current_theme_from_ctx(ui.ctx()));
+    let (len_mul, len_unit) = nest_len_factor_unit(&ctrl.units);
+    let len_suffix = format!(" {len_unit}");
+
+    let active_lp = doc_layers.get(&ctrl.target_layer);
+    let layer_badge = if let Some(lp) = active_lp {
+        format!(
+            "L{} · {} · {:.0}% · {}",
+            ctrl.target_layer,
+            fmt_nest_speed(lp.speed, &ctrl.units),
+            lp.power_pct,
+            nest_gas_short_name(lp.gas)
+        )
+    } else {
+        format!("L{} · Default", ctrl.target_layer)
+    };
+
+    ui.horizontal(|ui| {
+        ui.strong("Cutting Process & Leads");
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(
+                RichText::new(&layer_badge)
+                    .small()
+                    .monospace()
+                    .color(tokens.info),
+            );
+        });
+    });
+
+    let all_recipes = tech_store.list().unwrap_or_default();
+    let selected_recipe_label = ctrl
+        .selected_recipe_id
+        .as_deref()
+        .and_then(|rid| all_recipes.iter().find(|r| r.id == rid))
+        .map(|r| {
+            format!(
+                "{} {} {len_unit} · {} · {}W",
+                r.key.material,
+                fmt_nest_thk(r.key.thickness_mm, &ctrl.units),
+                r.key.gas,
+                r.key.power_w
+            )
+        })
+        .unwrap_or_else(|| {
+            if !ctrl.material.trim().is_empty() && ctrl.thickness_mm > 0.0 {
+                format!(
+                    "{} {} {len_unit} (custom)",
+                    ctrl.material.trim(),
+                    fmt_nest_thk(ctrl.thickness_mm, &ctrl.units)
+                )
+            } else {
+                "Select cutting recipe...".to_string()
+            }
+        });
+
+    let sample_part = ctrl
+        .selected_part_row
+        .and_then(|idx| nest_job.parts.get(idx))
+        .or_else(|| nest_job.parts.first())
+        .and_then(|np| np.parts.first());
+    let has_any_leads = nest_job.parts.iter().any(|np| {
+        np.parts.iter().any(|p| {
+            p.craft.lead_in.kind != 0
+                || p.craft.lead_out.kind != 0
+                || p.contours.iter().any(|c| {
+                    c.craft
+                        .as_ref()
+                        .is_some_and(|cr| cr.lead_in.kind != 0 || cr.lead_out.kind != 0)
+                })
+        })
+    });
+    let lead_summary = if let Some(p) = sample_part {
+        let li = &p.craft.lead_in;
+        let lo = &p.craft.lead_out;
+        if li.kind == 0 && lo.kind == 0 {
+            "None".to_string()
+        } else {
+            let in_txt = if li.kind == 0 {
+                "None".to_string()
+            } else {
+                format!(
+                    "{} {}",
+                    nest_lead_kind_name(li.kind),
+                    fmt_nest_dim(li.length, &ctrl.units)
+                )
+            };
+            let out_txt = if lo.kind == 0 {
+                "None".to_string()
+            } else {
+                format!(
+                    "{} {}",
+                    nest_lead_kind_name(lo.kind),
+                    fmt_nest_dim(lo.length, &ctrl.units)
+                )
+            };
+            format!("{in_txt} / {out_txt} {len_unit}")
+        }
+    } else {
+        "Add parts first".to_string()
+    };
+
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.set_min_width((ui.available_width() - 4.0).max(180.0));
+        egui::Grid::new("nest_process_leads_grid")
+            .num_columns(2)
+            .spacing(vec2(10.0, 6.0))
+            .show(ui, |ui| {
+                // Row 1: Cutting Recipe (from TechnologyStore)
+                ui.label("Recipe:");
+                let rec_w = (ui.available_width() - 6.0).clamp(160.0, 340.0);
+                let rec_cb = egui::ComboBox::from_id_salt("nest_cutting_recipe_cb")
+                    .width(rec_w)
+                    .selected_text(&selected_recipe_label)
+                    .show_ui(ui, |ui| {
+                        if all_recipes.is_empty() {
+                            ui.label(RichText::new("No recipes in Technology Library").weak());
+                        } else {
+                            let mat_filter = ctrl.material.trim().to_ascii_lowercase();
+                            for rec in &all_recipes {
+                                let matches_mat = mat_filter.is_empty()
+                                    || rec.key.material.to_ascii_lowercase().contains(&mat_filter);
+                                let item_lbl = format!(
+                                    "{} {} {len_unit} · {} · {} · {}W",
+                                    rec.key.material,
+                                    fmt_nest_thk(rec.key.thickness_mm, &ctrl.units),
+                                    rec.key.gas,
+                                    rec.key.nozzle,
+                                    rec.key.power_w
+                                );
+                                let txt = if matches_mat && !mat_filter.is_empty() {
+                                    RichText::new(&item_lbl).strong()
+                                } else {
+                                    RichText::new(&item_lbl)
+                                };
+                                let is_sel =
+                                    ctrl.selected_recipe_id.as_deref() == Some(rec.id.as_str());
+                                if ui.selectable_label(is_sel, txt).clicked() {
+                                    ctrl.selected_recipe_id = Some(rec.id.clone());
+                                    ctrl.material = rec.key.material.clone();
+                                    ctrl.thickness_mm = rec.key.thickness_mm;
+                                    ctrl.dirty = true;
+                                    action = Some(NestOrdersReportAction::AssignNestRecipe {
+                                        layer: ctrl.target_layer,
+                                        recipe_id: rec.id.clone(),
+                                    });
+                                }
+                            }
+                        }
+                    });
+                rec_cb.response.widget_info({
+                    let lbl = format!("Cutting recipe ({selected_recipe_label})");
+                    move || WidgetInfo::labeled(Role::ComboBox, true, lbl.clone())
+                });
+                ui.end_row();
+
+                // Row 2: Layer + Sheet Material + Thickness
+                ui.label("Stock:");
+                ui.horizontal_wrapped(|ui| {
+                    let layer_lbl = format!("L{}", ctrl.target_layer);
+                    let layer_cb = egui::ComboBox::from_id_salt("nest_target_layer_cb")
+                        .width(54.0)
+                        .selected_text(&layer_lbl)
+                        .show_ui(ui, |ui| {
+                            for li in 0..=10 {
+                                if ui
+                                    .selectable_label(ctrl.target_layer == li, format!("L{li}"))
+                                    .clicked()
+                                {
+                                    ctrl.target_layer = li;
+                                    ctrl.dirty = true;
+                                    action =
+                                        Some(NestOrdersReportAction::ApplyNestLayer { layer: li });
+                                }
+                            }
+                        });
+                    layer_cb.response.widget_info({
+                        let lbl = format!("Nest cutting layer ({layer_lbl})");
+                        move || WidgetInfo::labeled(Role::ComboBox, true, lbl.clone())
+                    });
+
+                    let mat_r = ui.add(
+                        egui::TextEdit::singleline(&mut ctrl.material)
+                            .hint_text("Material")
+                            .desired_width(110.0),
+                    );
+                    mat_r.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Sheet material"));
+                    if mat_r.changed() {
+                        ctrl.dirty = true;
+                    }
+
+                    let mut disp_thk = ctrl.thickness_mm * len_mul;
+                    let thk_r = ui.add(
+                        egui::DragValue::new(&mut disp_thk)
+                            .range(0.0..=(100.0 * len_mul))
+                            .speed(if len_unit == "in" { 0.005 } else { 0.1 })
+                            .max_decimals(if len_unit == "in" { 3 } else { 2 })
+                            .suffix(len_suffix.as_str()),
+                    );
+                    thk_r.widget_info(|| {
+                        WidgetInfo::labeled(
+                            Role::SpinButton,
+                            true,
+                            format!("Sheet thickness ({len_unit})"),
+                        )
+                    });
+                    if thk_r.changed() {
+                        ctrl.thickness_mm = (disp_thk / len_mul).clamp(0.0, 100.0);
+                        ctrl.dirty = true;
+                    }
+                });
+                ui.end_row();
+
+                // Row 3: Lead-In / Lead-Out controls
+                ui.label("Leads:");
+                ui.horizontal_wrapped(|ui| {
+                    let can_cfg = !nest_job.parts.is_empty();
+                    let cfg_btn = ui
+                        .add_enabled(can_cfg, egui::Button::new("Configure Leads..."))
+                        .on_hover_text(
+                            "Configure Line, Arc, or Line+Arc lead-ins, lead-outs, and small-hole rules",
+                        )
+                        .on_disabled_hover_text("Import or add parts to Nest first");
+                    if cfg_btn.clicked() {
+                        action = Some(NestOrdersReportAction::OpenNestLeadsDialog);
+                    }
+                    if ui
+                        .add_enabled(can_cfg && has_any_leads, egui::Button::new("Clear"))
+                        .on_hover_text("Clear lead-ins and lead-outs on Nest parts")
+                        .on_disabled_hover_text("No active leads on Nest parts")
+                        .clicked()
+                    {
+                        action = Some(NestOrdersReportAction::ClearNestLeads);
+                    }
+                    ui.label(
+                        RichText::new(&lead_summary)
+                            .small()
+                            .monospace()
+                            .color(if has_any_leads {
+                                tokens.text
+                            } else {
+                                tokens.muted
+                            }),
+                    );
+                });
+                ui.end_row();
+
+                // Row 4: Kerf & Micro-joints quick craft bar
+                ui.label("Craft:");
+                ui.horizontal_wrapped(|ui| {
+                    let can_craft = !nest_job.parts.is_empty();
+                    let kerf_lbl = match ctrl.kerf_mode {
+                        1 => "Kerf Out",
+                        -1 => "Kerf In",
+                        _ => "Kerf Off",
+                    };
+                    let kerf_cb = egui::ComboBox::from_id_salt("nest_kerf_mode_cb")
+                        .width(78.0)
+                        .selected_text(kerf_lbl)
+                        .show_ui(ui, |ui| {
+                            for (m, lbl) in [(0, "Kerf Off"), (1, "Kerf Out"), (-1, "Kerf In")] {
+                                if ui.selectable_label(ctrl.kerf_mode == m, lbl).clicked() {
+                                    ctrl.kerf_mode = m;
+                                    if can_craft {
+                                        action = Some(NestOrdersReportAction::ApplyNestKerf {
+                                            mode: ctrl.kerf_mode,
+                                            width_mm: ctrl.kerf_width_mm,
+                                        });
+                                    }
+                                }
+                            }
+                        });
+                    kerf_cb.response.widget_info({
+                        let lbl = format!("Nest kerf compensation ({kerf_lbl})");
+                        move || WidgetInfo::labeled(Role::ComboBox, true, lbl.clone())
+                    });
+
+                    if ctrl.kerf_mode != 0 {
+                        let mut disp_kw = ctrl.kerf_width_mm * len_mul;
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut disp_kw)
+                                    .range((0.01 * len_mul)..=(5.0 * len_mul))
+                                    .speed(if len_unit == "in" { 0.001 } else { 0.02 })
+                                    .max_decimals(if len_unit == "in" { 4 } else { 2 })
+                                    .suffix(len_suffix.as_str()),
+                            )
+                            .changed()
+                        {
+                            ctrl.kerf_width_mm = (disp_kw / len_mul).clamp(0.01, 5.0);
+                            if can_craft {
+                                action = Some(NestOrdersReportAction::ApplyNestKerf {
+                                    mode: ctrl.kerf_mode,
+                                    width_mm: ctrl.kerf_width_mm,
+                                });
+                            }
+                        }
+                    }
+
+                    ui.separator();
+                    ui.label(RichText::new("Tabs:").small());
+                    ui.add(
+                        egui::DragValue::new(&mut ctrl.micro_joint_count)
+                            .range(0..=32)
+                            .prefix("×"),
+                    )
+                    .on_hover_text("Number of micro-joints (holding tabs) per outer contour");
+                    let mut disp_jw = ctrl.micro_joint_width_mm * len_mul;
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut disp_jw)
+                                .range((0.05 * len_mul)..=(10.0 * len_mul))
+                                .speed(if len_unit == "in" { 0.002 } else { 0.05 })
+                                .max_decimals(if len_unit == "in" { 3 } else { 2 })
+                                .suffix(len_suffix.as_str()),
+                        )
+                        .on_hover_text("Micro-joint tab width")
+                        .changed()
+                    {
+                        ctrl.micro_joint_width_mm = (disp_jw / len_mul).clamp(0.05, 10.0);
+                    }
+                    if ui
+                        .add_enabled(can_craft, egui::Button::new("Apply Tabs").small())
+                        .on_disabled_hover_text("Import or add parts to Nest first")
+                        .clicked()
+                    {
+                        action = Some(NestOrdersReportAction::ApplyNestMicroJoints {
+                            count: ctrl.micro_joint_count,
+                            width_mm: ctrl.micro_joint_width_mm,
+                        });
+                    }
+                });
+                ui.end_row();
+            });
+    });
+
+    action
+}
+
 fn show_nest_stock_section(
     ui: &mut egui::Ui,
     sheet_width_mm: &mut f64,
@@ -2407,30 +2927,55 @@ fn show_nest_stock_section(
 ) -> Option<NestOrdersReportAction> {
     let mut action = None;
 
+    let (len_mul, len_unit) = nest_len_factor_unit(&ctrl.units);
+    let len_suffix = format!(" {len_unit}");
+    let dim_decimals = if len_unit == "in" { 2 } else { 1 };
+    let dim_speed = if len_unit == "in" { 0.25 } else { 5.0 };
+
     ui.strong("Stock Sheets");
     ui.horizontal_wrapped(|ui| {
         ui.label("Default:");
+        let mut disp_w = *sheet_width_mm * len_mul;
         if ui
             .add(
-                egui::DragValue::new(sheet_width_mm)
-                    .range(50.0..=10_000.0)
-                    .suffix(" mm"),
+                egui::DragValue::new(&mut disp_w)
+                    .range((50.0 * len_mul)..=(10_000.0 * len_mul))
+                    .speed(dim_speed)
+                    .max_decimals(dim_decimals)
+                    .suffix(len_suffix.as_str()),
             )
             .changed()
         {
+            *sheet_width_mm = (disp_w / len_mul).clamp(50.0, 10_000.0);
             ctrl.new_sheet_width_mm = *sheet_width_mm;
+            if nest_job.sheets.len() == 1
+                && nest_job.sheets[0].boundary.is_none()
+                && nest_job.sheets[0].holes.is_empty()
+            {
+                nest_job.sheets[0].width = *sheet_width_mm;
+            }
             ctrl.dirty = true;
         }
         ui.label("×");
+        let mut disp_h = *sheet_height_mm * len_mul;
         if ui
             .add(
-                egui::DragValue::new(sheet_height_mm)
-                    .range(50.0..=6_000.0)
-                    .suffix(" mm"),
+                egui::DragValue::new(&mut disp_h)
+                    .range((50.0 * len_mul)..=(6_000.0 * len_mul))
+                    .speed(dim_speed)
+                    .max_decimals(dim_decimals)
+                    .suffix(len_suffix.as_str()),
             )
             .changed()
         {
+            *sheet_height_mm = (disp_h / len_mul).clamp(50.0, 6_000.0);
             ctrl.new_sheet_height_mm = *sheet_height_mm;
+            if nest_job.sheets.len() == 1
+                && nest_job.sheets[0].boundary.is_none()
+                && nest_job.sheets[0].holes.is_empty()
+            {
+                nest_job.sheets[0].height = *sheet_height_mm;
+            }
             ctrl.dirty = true;
         }
         ui.label("Qty:");
@@ -2456,8 +3001,8 @@ fn show_nest_stock_section(
                         .spacing(vec2(10.0, 4.0))
                         .show(ui, |ui| {
                             ui.strong("Sheet");
-                            ui.strong("Width mm");
-                            ui.strong("Height mm");
+                            ui.strong(format!("Width ({len_unit})"));
+                            ui.strong(format!("Height ({len_unit})"));
                             ui.strong("Qty");
                             ui.strong("Shape");
                             ui.strong("");
@@ -2470,30 +3015,42 @@ fn show_nest_stock_section(
                                     ui.label(&sh.name);
                                 });
                                 if is_irregular {
-                                    ui.label(RichText::new(format!("{:.1}", sh.width)).monospace());
                                     ui.label(
-                                        RichText::new(format!("{:.1}", sh.height)).monospace(),
+                                        RichText::new(fmt_nest_dim(sh.width, &ctrl.units))
+                                            .monospace(),
+                                    );
+                                    ui.label(
+                                        RichText::new(fmt_nest_dim(sh.height, &ctrl.units))
+                                            .monospace(),
                                     );
                                 } else {
                                     ui.push_id(("sh_w", sid), |ui| {
+                                        let mut sw_disp = sh.width * len_mul;
                                         if ui
                                             .add(
-                                                egui::DragValue::new(&mut sh.width)
-                                                    .range(50.0..=10_000.0),
+                                                egui::DragValue::new(&mut sw_disp)
+                                                    .range((50.0 * len_mul)..=(10_000.0 * len_mul))
+                                                    .speed(dim_speed)
+                                                    .max_decimals(dim_decimals),
                                             )
                                             .changed()
                                         {
+                                            sh.width = (sw_disp / len_mul).clamp(50.0, 10_000.0);
                                             ctrl.dirty = true;
                                         }
                                     });
                                     ui.push_id(("sh_h", sid), |ui| {
+                                        let mut sh_disp = sh.height * len_mul;
                                         if ui
                                             .add(
-                                                egui::DragValue::new(&mut sh.height)
-                                                    .range(50.0..=6_000.0),
+                                                egui::DragValue::new(&mut sh_disp)
+                                                    .range((50.0 * len_mul)..=(6_000.0 * len_mul))
+                                                    .speed(dim_speed)
+                                                    .max_decimals(dim_decimals),
                                             )
                                             .changed()
                                         {
+                                            sh.height = (sh_disp / len_mul).clamp(50.0, 6_000.0);
                                             ctrl.dirty = true;
                                         }
                                     });
@@ -2564,8 +3121,13 @@ fn show_nest_stock_section(
             let mut active = ctrl.is_remnant_selected(&rem.id)
                 || nest_job.sheets.iter().any(|s| s.name == rem.id);
             let lbl = format!(
-                "{}  {:.0}×{:.0} mm  {} {:.1} mm ({} hole(s))",
-                rem.id, w, h, rem.material, rem.thickness_mm, holes
+                "{}  {}×{} {len_unit}  {} {} {len_unit} ({} hole(s))",
+                rem.id,
+                fmt_nest_dim(w, &ctrl.units),
+                fmt_nest_dim(h, &ctrl.units),
+                rem.material,
+                fmt_nest_thk(rem.thickness_mm, &ctrl.units),
+                holes
             );
             ui.push_id(("rem_pick", &rem.id), |ui| {
                 ui.horizontal(|ui| {
@@ -2804,6 +3366,10 @@ fn show_nest_stock_section(
                             (disp_rem_w / len_mul).clamp(10.0, 2000.0);
                     }
                     ui.end_row();
+
+                    ui.checkbox(&mut ctrl.fix_lead_collisions, "Fix lead collisions");
+                    ui.checkbox(&mut ctrl.tip_avoiding_order, "Tip-avoiding order");
+                    ui.end_row();
                 });
         });
     }
@@ -2835,6 +3401,10 @@ fn show_nest_canvas_and_results(
             if ui.small_button("−").on_hover_text("Zoom out").clicked() {
                 ctrl.zoom = (ctrl.zoom / 1.25).clamp(0.25, 16.0);
             }
+            ui.separator();
+            ui.checkbox(&mut ctrl.show_leads, "Show leads").on_hover_text(
+                "Preview configured Line, Arc, and Line+Arc lead-ins, lead-outs, and pierce points on nested parts",
+            );
         });
     });
 
@@ -2917,7 +3487,11 @@ fn show_nest_canvas_and_results(
                         ui.strong("Util %");
                         ui.strong("Placed");
                         ui.strong("Unplaced");
-                        ui.strong("Cut m");
+                        ui.strong(if len_unit == "in" {
+                            "Cut (ft)"
+                        } else {
+                            "Cut (m)"
+                        });
                         ui.strong("Pierces");
                         ui.end_row();
                         for r in ctrl.history.runs().iter().rev() {
@@ -2937,11 +3511,12 @@ fn show_nest_canvas_and_results(
                             );
                             ui.label(RichText::new(format!("{}", r.placed)).monospace().small());
                             ui.label(RichText::new(format!("{}", r.unplaced)).monospace().small());
-                            ui.label(
-                                RichText::new(format!("{:.2}", r.cut_length_mm / 1000.0))
-                                    .monospace()
-                                    .small(),
-                            );
+                            let cut_disp = if len_unit == "in" {
+                                r.cut_length_mm / 304.8
+                            } else {
+                                r.cut_length_mm / 1000.0
+                            };
+                            ui.label(RichText::new(format!("{cut_disp:.2}")).monospace().small());
                             ui.label(RichText::new(format!("{}", r.pierces)).monospace().small());
                             ui.end_row();
                         }
@@ -3084,7 +3659,8 @@ fn paint_nest_sheet_core(
         .max(1.0);
     let util = sel_layout.map(|l| l.utilization).unwrap_or(0.0);
 
-    // Keep SheetView metadata aligned with the selected sheet layout.
+    // Keep SheetView metadata aligned with the selected sheet layout and units.
+    sheet_view.units = ctrl.units.clone();
     if (sheet_view.width_mm - sheet_w).abs() > 1e-6
         || (sheet_view.height_mm - sheet_h).abs() > 1e-6
         || (sheet_view.utilisation - util).abs() > 1e-9
@@ -3094,17 +3670,20 @@ fn paint_nest_sheet_core(
         sheet_view.utilisation = util;
     }
 
-    resp.widget_info(|| {
-        WidgetInfo::labeled(
-            Role::Image,
-            true,
-            format!(
-                "True-shape nested sheet {:.0}x{:.0} mm, {:.1}% used",
-                sheet_w,
-                sheet_h,
-                util * 100.0
-            ),
-        )
+    let (_, len_unit) = nest_len_factor_unit(&ctrl.units);
+    let sheet_w_txt = fmt_nest_dim(sheet_w, &ctrl.units);
+    let sheet_h_txt = fmt_nest_dim(sheet_h, &ctrl.units);
+    resp.widget_info({
+        let w_txt = sheet_w_txt.clone();
+        let h_txt = sheet_h_txt.clone();
+        let util_pct = util * 100.0;
+        move || {
+            WidgetInfo::labeled(
+                Role::Image,
+                true,
+                format!("True-shape nested sheet {w_txt}x{h_txt} {len_unit}, {util_pct:.1}% used"),
+            )
+        }
     });
 
     // Pan & wheel-zoom interaction
@@ -3383,7 +3962,8 @@ fn paint_nest_sheet_core(
                     let cy_px = 0.5 * (to_px([bb[0], bb[1]]).y + to_px([bb[2], bb[3]]).y);
                     let px_w = (bb[2] - bb[0]) as f32 * scale;
                     let px_h = (bb[3] - bb[1]) as f32 * scale;
-                    if px_w > 46.0 && px_h > 20.0 && solid.holes.is_empty() {
+                    let approx_lbl_w = (np.name.chars().count() as f32) * 6.0 + 10.0;
+                    if px_w >= approx_lbl_w.max(46.0) && px_h > 20.0 && solid.holes.is_empty() {
                         p.text(
                             pos2(cx_px, cy_px),
                             Align2::CENTER_CENTER,
@@ -3405,6 +3985,106 @@ fn paint_nest_sheet_core(
                     .collect();
                 if pts.len() >= 2 {
                     p.add(egui::Shape::line(pts, border_stroke));
+                }
+            }
+
+            // Render live Line / Arc / Line+Arc lead-in, pierce ring, and lead-out directly on the nested sheet!
+            if ctrl.show_leads {
+                let lead_in_stroke = Stroke::new(1.8, Color32::from_rgb(0xFF, 0x4F, 0xA0));
+                let lead_out_stroke = Stroke::new(1.6, Color32::from_rgb(0x38, 0xBD, 0xF8));
+                let pierce_stroke = Stroke::new(1.4, Color32::from_rgb(0xFF, 0x4F, 0xA0));
+                for src_part in &np.parts {
+                    let has_leads = src_part.craft.lead_in.kind != 0
+                        || src_part.craft.lead_out.kind != 0
+                        || src_part.contours.iter().any(|c| {
+                            c.craft
+                                .as_ref()
+                                .is_some_and(|cr| cr.lead_in.kind != 0 || cr.lead_out.kind != 0)
+                        });
+                    if !has_leads {
+                        continue;
+                    }
+                    let placed_part = transform_part(src_part, pl);
+                    let c_bbs: Vec<Option<rslaser_model::BBox>> = placed_part
+                        .contours
+                        .iter()
+                        .map(|c| {
+                            (c.closed && !c.segments.is_empty())
+                                .then(|| rslaser_geom::segments_bbox(&c.segments))
+                        })
+                        .collect();
+                    for (ci, c) in placed_part.contours.iter().enumerate() {
+                        if !c.closed || c.segments.is_empty() {
+                            continue;
+                        }
+                        let craft = c.craft.as_ref().unwrap_or(&placed_part.craft);
+                        if craft.lead_in.kind == 0 && craft.lead_out.kind == 0 {
+                            continue;
+                        }
+                        let raw_len = c.length();
+                        let body = if raw_len > 1e-6 {
+                            if let Some(sp) = craft.start_param {
+                                rotate_start(c, sp.rem_euclid(1.0) * raw_len)
+                            } else {
+                                c.clone()
+                            }
+                        } else {
+                            c.clone()
+                        };
+                        if body.segments.is_empty() {
+                            continue;
+                        }
+                        let p_start = body.segments[0].start();
+                        let mut depth = 0usize;
+                        if let Some(ref my_bb) = c_bbs[ci] {
+                            let my_area = (my_bb.max.x - my_bb.min.x) * (my_bb.max.y - my_bb.min.y);
+                            for (oj, other_c) in placed_part.contours.iter().enumerate() {
+                                if oj == ci {
+                                    continue;
+                                }
+                                if let Some(ref obb) = c_bbs[oj] {
+                                    let o_area = (obb.max.x - obb.min.x) * (obb.max.y - obb.min.y);
+                                    if o_area > my_area + 1e-6
+                                        && p_start.x >= obb.min.x
+                                        && p_start.x <= obb.max.x
+                                        && p_start.y >= obb.min.y
+                                        && p_start.y <= obb.max.y
+                                        && rslaser_geom::point_in_polygon(
+                                            p_start,
+                                            &other_c.points(0.25),
+                                        )
+                                    {
+                                        depth += 1;
+                                    }
+                                }
+                            }
+                        }
+                        let ccw = is_ccw(&body, 0.02);
+                        let inside = ((depth & 1) == 0) ^ (!ccw);
+                        let d_tan = seg_tangent(&body.segments[0], 0.0);
+                        if craft.lead_in.kind != 0 {
+                            let li_pts = sample_nest_lead_segments(
+                                &cam_lead_in(p_start, d_tan, &craft.lead_in, inside),
+                                0.08,
+                            );
+                            if li_pts.len() >= 2 {
+                                let pierce_px = to_px(li_pts[0]);
+                                let px_pts: Vec<Pos2> = li_pts.into_iter().map(&to_px).collect();
+                                p.add(egui::Shape::line(px_pts, lead_in_stroke));
+                                p.circle_stroke(pierce_px, 2.8, pierce_stroke);
+                            }
+                        }
+                        if craft.lead_out.kind != 0 {
+                            let lo_pts = sample_nest_lead_segments(
+                                &cam_lead_out(p_start, d_tan, &craft.lead_out, inside),
+                                0.08,
+                            );
+                            if lo_pts.len() >= 2 {
+                                let px_pts: Vec<Pos2> = lo_pts.into_iter().map(&to_px).collect();
+                                p.add(egui::Shape::line(px_pts, lead_out_stroke));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -3442,14 +4122,11 @@ fn paint_nest_sheet_core(
         );
     }
 
-    let (len_mul, len_unit) = nest_len_factor_unit(&ctrl.units);
     p.text(
         pos2(rect.max.x - 10.0, rect.max.y - 10.0),
         Align2::RIGHT_CENTER,
         format!(
-            "{:.0}×{:.0} {len_unit} · {:.1}% used",
-            sheet_w * len_mul,
-            sheet_h * len_mul,
+            "{sheet_w_txt}×{sheet_h_txt} {len_unit} · {:.1}% used",
             util * 100.0
         ),
         FontId::monospace(10.0),
@@ -3567,6 +4244,7 @@ pub fn show_orders_tab(
     });
 
     // Material × thickness group selector chips (direct single-click AccessKit buttons!)
+    let (orders_len_mul, orders_len_unit) = nest_len_factor_unit(&orders.units);
     let groups = orders.book.group_by_material_thickness();
     let filter_avail = ui.available_width();
     if filter_avail >= 520.0 {
@@ -3591,7 +4269,19 @@ pub fn show_orders_tab(
                             .map(|l| l.material.trim())
                             .filter(|s| !s.is_empty())
                             .unwrap_or(&key.0);
-                        let lbl = format!("{disp_mat} · {} mm ({})", key.1, lines.len());
+                        let lbl = if orders_len_unit == "in" {
+                            let thk_mm = lines
+                                .first()
+                                .map(|l| l.thickness_mm)
+                                .unwrap_or_else(|| key.1.parse::<f64>().unwrap_or(0.0));
+                            format!(
+                                "{disp_mat} · {} in ({})",
+                                fmt_nest_thk(thk_mm, &orders.units),
+                                lines.len()
+                            )
+                        } else {
+                            format!("{disp_mat} · {} mm ({})", key.1, lines.len())
+                        };
                         let selected = orders.selected_group.as_ref() == Some(key);
                         if ui.selectable_label(selected, &lbl).clicked() {
                             orders.selected_group = Some(key.clone());
@@ -3631,7 +4321,19 @@ pub fn show_orders_tab(
                     .map(|l| l.material.trim())
                     .filter(|s| !s.is_empty())
                     .unwrap_or(&key.0);
-                let lbl = format!("{disp_mat} · {} mm ({})", key.1, lines.len());
+                let lbl = if orders_len_unit == "in" {
+                    let thk_mm = lines
+                        .first()
+                        .map(|l| l.thickness_mm)
+                        .unwrap_or_else(|| key.1.parse::<f64>().unwrap_or(0.0));
+                    format!(
+                        "{disp_mat} · {} in ({})",
+                        fmt_nest_thk(thk_mm, &orders.units),
+                        lines.len()
+                    )
+                } else {
+                    format!("{disp_mat} · {} mm ({})", key.1, lines.len())
+                };
                 let selected = orders.selected_group.as_ref() == Some(key);
                 if ui.selectable_label(selected, &lbl).clicked() {
                     orders.selected_group = Some(key.clone());
@@ -3707,7 +4409,7 @@ pub fn show_orders_tab(
                         ui.strong("Customer");
                         ui.strong("File");
                         ui.strong("Material");
-                        ui.strong("Thickness mm");
+                        ui.strong(format!("Thickness ({orders_len_unit})"));
                         ui.strong("Qty");
                         ui.strong("Progress");
                         ui.strong("Priority");
@@ -3781,9 +4483,12 @@ pub fn show_orders_tab(
                                 };
                                 ui.label(mat_disp);
                                 // Col 5: Thickness
-                                ui.label(
-                                    RichText::new(format!("{:.2}", line.thickness_mm)).monospace(),
-                                );
+                                let thk_txt = if orders_len_unit == "in" {
+                                    fmt_nest_thk(line.thickness_mm, &orders.units)
+                                } else {
+                                    format!("{:.2}", line.thickness_mm)
+                                };
+                                ui.label(RichText::new(thk_txt).monospace());
                             }
 
                             // Col 6: Qty
@@ -3861,7 +4566,7 @@ pub fn show_orders_tab(
                                                     && thk.is_finite()
                                                     && thk > 0.0
                                                 {
-                                                    upd.thickness_mm = thk;
+                                                    upd.thickness_mm = thk / orders_len_mul;
                                                 }
                                                 upd.due = draft.due.trim().to_string();
                                                 upd.notes = draft.notes.trim().to_string();
@@ -3893,11 +4598,16 @@ pub fn show_orders_tab(
     }
     if let Some(line) = start_edit {
         orders.editing_id = Some(line.id.clone());
+        let thk_init = if orders_len_unit == "in" {
+            fmt_nest_thk(line.thickness_mm, &orders.units)
+        } else {
+            format!("{:.2}", line.thickness_mm)
+        };
         orders.edit_draft = Some(OrderDraft {
             order_ref: line.order_ref,
             customer: line.customer,
             material: line.material,
-            thickness_text: format!("{:.2}", line.thickness_mm),
+            thickness_text: thk_init,
             due: line.due,
             notes: line.notes,
             recognition: line.recognition,
@@ -3969,6 +4679,7 @@ pub fn show_approval_panel(
 
     let selected_id = approval.selected_pending_id();
 
+    let (_, ap_len_unit) = nest_len_factor_unit(&approval.units);
     if compact {
         egui::ScrollArea::vertical()
             .id_salt("approval_compact_scroll")
@@ -3983,10 +4694,10 @@ pub fn show_approval_panel(
                         approval.selected_id = Some(id.clone());
                     }
                     let detail = format!(
-                        "Qty {} · {} {:.1} mm · {} · {}",
+                        "Qty {} · {} {} {ap_len_unit} · {} · {}",
                         meta.quantity.max(1),
                         meta.material,
-                        meta.thickness_mm,
+                        fmt_nest_thk(meta.thickness_mm, &approval.units),
                         meta.reference,
                         meta.note
                     );
@@ -4051,7 +4762,11 @@ pub fn show_approval_panel(
                                     .to_string(),
                             );
                             let mat = if meta.thickness_mm > 0.0 {
-                                format!("{} {:.2} mm", meta.material, meta.thickness_mm)
+                                format!(
+                                    "{} {} {ap_len_unit}",
+                                    meta.material,
+                                    fmt_nest_thk(meta.thickness_mm, &approval.units)
+                                )
                             } else {
                                 meta.material.clone()
                             };
@@ -4158,6 +4873,8 @@ pub fn show_remnants_tab(
             .widget_info(|| WidgetInfo::labeled(Role::ComboBox, true, "Remnant status filter"));
     });
 
+    let (rem_len_mul, rem_len_unit) = nest_len_factor_unit(&remnants.units);
+    let rem_suffix = format!(" {rem_len_unit}");
     if remnants.show_add_manual {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -4166,23 +4883,47 @@ pub fn show_remnants_tab(
                     egui::TextEdit::singleline(&mut remnants.manual_material).desired_width(90.0),
                 );
                 ui.label("Thk:");
-                ui.add(
-                    egui::DragValue::new(&mut remnants.manual_thickness_mm)
-                        .range(0.1..=100.0)
-                        .suffix(" mm"),
-                );
+                let mut disp_thk = remnants.manual_thickness_mm * rem_len_mul;
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut disp_thk)
+                            .range((0.1 * rem_len_mul)..=(100.0 * rem_len_mul))
+                            .speed(if rem_len_unit == "in" { 0.005 } else { 0.1 })
+                            .max_decimals(if rem_len_unit == "in" { 3 } else { 2 })
+                            .suffix(rem_suffix.as_str()),
+                    )
+                    .changed()
+                {
+                    remnants.manual_thickness_mm = (disp_thk / rem_len_mul).clamp(0.1, 100.0);
+                }
                 ui.label("W:");
-                ui.add(
-                    egui::DragValue::new(&mut remnants.manual_width_mm)
-                        .range(50.0..=10_000.0)
-                        .suffix(" mm"),
-                );
+                let mut disp_w = remnants.manual_width_mm * rem_len_mul;
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut disp_w)
+                            .range((50.0 * rem_len_mul)..=(10_000.0 * rem_len_mul))
+                            .speed(if rem_len_unit == "in" { 0.25 } else { 5.0 })
+                            .max_decimals(if rem_len_unit == "in" { 2 } else { 1 })
+                            .suffix(rem_suffix.as_str()),
+                    )
+                    .changed()
+                {
+                    remnants.manual_width_mm = (disp_w / rem_len_mul).clamp(50.0, 10_000.0);
+                }
                 ui.label("H:");
-                ui.add(
-                    egui::DragValue::new(&mut remnants.manual_height_mm)
-                        .range(50.0..=6_000.0)
-                        .suffix(" mm"),
-                );
+                let mut disp_h = remnants.manual_height_mm * rem_len_mul;
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut disp_h)
+                            .range((50.0 * rem_len_mul)..=(6_000.0 * rem_len_mul))
+                            .speed(if rem_len_unit == "in" { 0.25 } else { 5.0 })
+                            .max_decimals(if rem_len_unit == "in" { 2 } else { 1 })
+                            .suffix(rem_suffix.as_str()),
+                    )
+                    .changed()
+                {
+                    remnants.manual_height_mm = (disp_h / rem_len_mul).clamp(50.0, 6_000.0);
+                }
                 ui.label("Rack:");
                 ui.add(
                     egui::TextEdit::singleline(&mut remnants.manual_location).desired_width(90.0),
@@ -4242,9 +4983,13 @@ pub fn show_remnants_tab(
                         ui.strong("Shape");
                         ui.strong("ID");
                         ui.strong("Material");
-                        ui.strong("Thickness");
-                        ui.strong("Size (mm)");
-                        ui.strong("Area (m²)");
+                        ui.strong(format!("Thickness ({rem_len_unit})"));
+                        ui.strong(format!("Size ({rem_len_unit})"));
+                        ui.strong(if rem_len_unit == "in" {
+                            "Area (ft²)"
+                        } else {
+                            "Area (m²)"
+                        });
                         ui.strong("Holes");
                         ui.strong("Location");
                         ui.strong("Status");
@@ -4284,14 +5029,26 @@ pub fn show_remnants_tab(
                                 }
                             });
                             ui.label(&rem.material);
+                            let thk_cell = if rem_len_unit == "in" {
+                                format!("{} in", fmt_nest_thk(rem.thickness_mm, &remnants.units))
+                            } else {
+                                format!("{:.2} mm", rem.thickness_mm)
+                            };
+                            ui.label(RichText::new(thk_cell).monospace());
                             ui.label(
-                                RichText::new(format!("{:.2} mm", rem.thickness_mm)).monospace(),
+                                RichText::new(format!(
+                                    "{} × {}",
+                                    fmt_nest_dim(w, &remnants.units),
+                                    fmt_nest_dim(h, &remnants.units)
+                                ))
+                                .monospace(),
                             );
-                            ui.label(RichText::new(format!("{w:.0} × {h:.0}")).monospace());
-                            ui.label(
-                                RichText::new(format!("{:.3}", round4_area_m2(rem.area_mm2())))
-                                    .monospace(),
-                            );
+                            let area_cell = if rem_len_unit == "in" {
+                                rem.area_mm2() / 92_903.04
+                            } else {
+                                round4_area_m2(rem.area_mm2())
+                            };
+                            ui.label(RichText::new(format!("{area_cell:.3}")).monospace());
                             ui.label(RichText::new(format!("{holes}")).monospace());
                             ui.label(&rem.location);
                             let (st_text, st_col) = match rem.status {
@@ -4546,15 +5303,21 @@ pub fn show_report_workspace_full(
             ui.separator();
 
             // 8 equal-width computed KPI tiles (all zeroed when ledger is empty — ZERO hardcoded demo literals)
+            let (_, rep_len_unit) = nest_len_factor_unit(&report.units);
             let sr = &report.summary;
             let cur = if sr.currency.is_empty() {
                 report.rates.currency.as_str()
             } else {
                 sr.currency.as_str()
             };
+            let cut_kpi_txt = if rep_len_unit == "in" {
+                format!("{:.1} ft", sr.total_cut_m * (1000.0 / 304.8))
+            } else {
+                format!("{:.1} m", sr.total_cut_m)
+            };
             let kpis = [
                 ("Jobs", format!("{} / {}", sr.ok_jobs, sr.total_jobs)),
-                ("Cut length", format!("{:.1} m", sr.total_cut_m)),
+                ("Cut length", cut_kpi_txt),
                 ("Cutting time", format_duration_hms(sr.laser_on_s)),
                 (
                     "Avg utilisation",

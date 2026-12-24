@@ -4392,6 +4392,8 @@ pub struct LeadLinesDialog {
     pub preview_inside: bool,
     pub selected_count: usize,
     pub total_parts: usize,
+    /// When `true`, applying/clearing leads targets `nest_job.parts` instead of `document.parts`.
+    pub target_nest: bool,
 }
 
 impl Default for LeadLinesDialog {
@@ -4421,6 +4423,7 @@ impl Default for LeadLinesDialog {
             preview_inside: false,
             selected_count: 0,
             total_parts: 0,
+            target_nest: false,
         }
     }
 }
@@ -4442,68 +4445,71 @@ fn render_lead_params_grid(
     len_unit: &str,
 ) {
     let has_lead = params.kind != 0;
-    let uses_angle = params.kind == 1 || params.kind == 3;
+    let uses_angle = has_lead;
     let uses_radius = params.kind == 2 || params.kind == 3;
     let suffix = format!(" {len_unit}");
 
-    egui::Grid::new(id_salt)
-        .num_columns(2)
-        .spacing(vec2(12.0, 6.0))
-        .show(ui, |ui| {
-            ui.label("Type:");
-            ui.horizontal_wrapped(|ui| {
-                for (k, lbl) in [(0, "None"), (1, "Line"), (2, "Arc"), (3, "Line+Arc")] {
-                    if ui.selectable_label(params.kind == k, lbl).clicked() {
-                        params.kind = k;
+    ui.push_id(id_salt, |ui| {
+        egui::Grid::new(id_salt)
+            .num_columns(2)
+            .spacing(vec2(12.0, 6.0))
+            .show(ui, |ui| {
+                ui.label("Type:");
+                ui.horizontal_wrapped(|ui| {
+                    for (k, lbl) in [(0, "None"), (1, "Line"), (2, "Arc"), (3, "Line+Arc")] {
+                        if ui.selectable_label(params.kind == k, lbl).clicked() {
+                            params.kind = k;
+                        }
                     }
+                });
+                ui.end_row();
+
+                ui.label("Length:");
+                let mut disp_len = params.length * len_fac;
+                let len_r = ui.add_enabled(
+                    has_lead,
+                    egui::DragValue::new(&mut disp_len)
+                        .range(0.0..=(100.0 * len_fac))
+                        .speed(0.1 * len_fac)
+                        .suffix(&suffix),
+                );
+                if len_r.changed() {
+                    params.length = (disp_len / len_fac).max(0.0);
                 }
+                ui.end_row();
+
+                ui.label("Angle (°):");
+                ui.add_enabled(
+                    uses_angle,
+                    egui::DragValue::new(&mut params.angle_deg)
+                        .range(0.0..=180.0)
+                        .speed(1.0)
+                        .suffix("°"),
+                );
+                ui.end_row();
+
+                ui.label("Radius:");
+                let mut disp_rad = params.radius * len_fac;
+                let rad_r = ui.add_enabled(
+                    uses_radius,
+                    egui::DragValue::new(&mut disp_rad)
+                        .range((0.05 * len_fac)..=(100.0 * len_fac))
+                        .speed(0.1 * len_fac)
+                        .suffix(&suffix),
+                );
+                if rad_r.changed() {
+                    params.radius = (disp_rad / len_fac).max(0.05);
+                }
+                ui.end_row();
             });
-            ui.end_row();
-
-            ui.label("Length:");
-            let mut disp_len = params.length * len_fac;
-            let len_r = ui.add_enabled(
-                has_lead,
-                egui::DragValue::new(&mut disp_len)
-                    .range(0.0..=(100.0 * len_fac))
-                    .speed(0.1 * len_fac)
-                    .suffix(&suffix),
-            );
-            if len_r.changed() {
-                params.length = (disp_len / len_fac).max(0.0);
-            }
-            ui.end_row();
-
-            ui.label("Angle (°):");
-            ui.add_enabled(
-                uses_angle,
-                egui::DragValue::new(&mut params.angle_deg)
-                    .range(0.0..=180.0)
-                    .speed(1.0)
-                    .suffix("°"),
-            );
-            ui.end_row();
-
-            ui.label("Radius:");
-            let mut disp_rad = params.radius * len_fac;
-            let rad_r = ui.add_enabled(
-                uses_radius,
-                egui::DragValue::new(&mut disp_rad)
-                    .range((0.05 * len_fac)..=(100.0 * len_fac))
-                    .speed(0.1 * len_fac)
-                    .suffix(&suffix),
-            );
-            if rad_r.changed() {
-                params.radius = (disp_rad / len_fac).max(0.05);
-            }
-            ui.end_row();
-        });
+    });
 }
 
 impl LeadLinesDialog {
     /// Seed the dialog from the document's selected parts (falling back to the first part or defaults).
     pub fn open_from_document(&mut self, doc: &Document, selected: &[usize]) {
         self.open = true;
+        self.target_nest = false;
         self.total_parts = doc.parts.len();
         let first_sel = selected.iter().copied().find(|&i| i < doc.parts.len());
         self.selected_count = selected.iter().filter(|&&i| i < doc.parts.len()).count();
@@ -4511,9 +4517,41 @@ impl LeadLinesDialog {
         let sample_part = first_sel
             .and_then(|i| doc.parts.get(i))
             .or_else(|| doc.parts.first());
+        self.seed_from_sample_part(sample_part);
+    }
+
+    /// Seed the dialog directly from `nest_job.parts` so operators working in **Nest** can
+    /// configure Line / Arc / Line+Arc leads even when `Design` `document.parts` is empty.
+    pub fn open_from_nest_parts(
+        &mut self,
+        nest_parts: &[rslaser_nest::NestPart],
+        selected_row: Option<usize>,
+    ) {
+        self.open = true;
+        self.target_nest = true;
+        self.total_parts = nest_parts.len();
+        let valid_sel = selected_row.filter(|&i| i < nest_parts.len());
+        self.selected_count = usize::from(valid_sel.is_some());
+        self.selected_only = self.selected_count > 0;
+        let sample_part = valid_sel
+            .and_then(|i| nest_parts.get(i))
+            .or_else(|| nest_parts.first())
+            .and_then(|np| np.parts.first());
+        self.seed_from_sample_part(sample_part);
+    }
+
+    fn seed_from_sample_part(&mut self, sample_part: Option<&rslaser_model::Part>) {
         if let Some(part) = sample_part {
             self.lead_in = part.craft.lead_in;
             self.lead_out = part.craft.lead_out;
+            if self.lead_in.length < 0.05 && self.lead_in.kind == 0 {
+                self.lead_in.length = 3.0;
+                self.lead_in.angle_deg = 45.0;
+            }
+            if self.lead_out.length < 0.05 && self.lead_out.kind == 0 {
+                self.lead_out.length = 2.0;
+                self.lead_out.angle_deg = 45.0;
+            }
             if self.lead_in.radius < 0.05 {
                 self.lead_in.radius = 1.0;
             }
