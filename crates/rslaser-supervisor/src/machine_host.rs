@@ -49,7 +49,7 @@ impl<'a> Drop for JobEndedGuard<'a> {
 pub struct MachineHost {
     driver: Arc<dyn MachineDriver>,
     profile: Mutex<MachineProfile>,
-    capabilities: MachineCapabilities,
+    live_capabilities: ArcSwap<MachineCapabilities>,
     clock: Arc<dyn Clock>,
     sim_override: Mutex<Option<Arc<dyn SimBackend>>>,
     events: EventBus,
@@ -83,7 +83,8 @@ impl MachineHost {
         clock: Arc<dyn Clock>,
         sim_override: Option<Arc<dyn SimBackend>>,
     ) -> Self {
-        let capabilities = driver.static_capabilities();
+        let mut capabilities = driver.static_capabilities();
+        profile.apply_capability_overrides(&mut capabilities);
         let is_sim = matches!(profile.endpoint, EndpointUri::Sim { .. }) || sim_override.is_some();
         let follower_configured = capabilities.supports_height_follower
             && profile
@@ -132,7 +133,7 @@ impl MachineHost {
         Self {
             driver,
             profile: Mutex::new(profile),
-            capabilities,
+            live_capabilities: ArcSwap::from_pointee(capabilities),
             clock,
             sim_override: Mutex::new(sim_override),
             events,
@@ -207,16 +208,18 @@ impl MachineHost {
 
     /// Poll fresh telemetry from the active session and update state snapshot & interlocks.
     pub fn poll_once(&self) -> Result<DriverTelemetry, HalError> {
-        let (tel, aux_health) = {
+        let (tel, sess_caps, aux_health) = {
             let mut guard = self.session.lock();
             let Some(active) = guard.as_mut() else {
                 return Err(HalError::Closed);
             };
             let mut link = self.supervisor.guarded_link_ref(&mut active.transport);
             let tel = active.session.poll_telemetry(&mut link)?;
+            let sess_caps = active.session.capabilities();
             let health = self.aux_bus.lock().poll_all(self.clock.as_ref());
-            (tel, health)
+            (tel, sess_caps, health)
         };
+        self.live_capabilities.store(Arc::new(sess_caps.clone()));
 
         let job_active = self.job_active();
         let armed = self.supervisor.fsm().armed();
@@ -225,7 +228,7 @@ impl MachineHost {
             let bus_opt = if bus.is_empty() { None } else { Some(&*bus) };
             self.interlocks.evaluate(
                 &tel,
-                &self.capabilities,
+                &sess_caps,
                 self.follower_configured.load(Ordering::Acquire),
                 bus_opt,
                 &aux_health,
@@ -392,6 +395,7 @@ impl MachineHost {
         let is_paused = matches!(safety_state, SafetyState::Paused { .. });
         let allow_paused_resume = is_resume && is_paused;
         let current_gen = self.generation.load(Ordering::Acquire);
+        let live_caps = self.live_capabilities.load();
         let token = {
             let bus = self.aux_bus.lock();
             let bus_opt = if bus.is_empty() { None } else { Some(&*bus) };
@@ -415,7 +419,7 @@ impl MachineHost {
                 follower_configured: self.follower_configured.load(Ordering::Acquire),
                 job_start_mm: Some((ir.start_mm[0], ir.start_mm[1])),
                 start_position_tol_mm: START_POSITION_TOL_MM,
-                capabilities: &self.capabilities,
+                capabilities: &live_caps,
                 telemetry: &tel,
                 aux_bus: bus_opt,
                 aux_health: &aux_health,
@@ -738,6 +742,16 @@ impl MachineHost {
             }
         };
 
+        let live_caps = session.capabilities();
+        let follower_configured = live_caps.supports_height_follower
+            && profile
+                .driver_params
+                .get("follower_enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+        self.follower_configured
+            .store(follower_configured, Ordering::Release);
+        self.live_capabilities.store(Arc::new(live_caps));
         *self.profile.lock() = profile;
         self.is_sim.store(is_sim, Ordering::Release);
         self.supervisor.fsm().set_simulator(is_sim);
@@ -789,23 +803,30 @@ impl MachineApi for MachineHost {
 
     fn connect(&self, host: Option<&str>, port: Option<u16>) -> bool {
         let mut profile = self.profile();
-        if let (Some(h), Some(p)) = (host, port) {
+        if let (Some(h), Some(p)) = (host, port)
+            && !h.trim().is_empty()
+            && p > 0
+        {
             profile.endpoint = match profile.endpoint {
                 EndpointUri::Tcp { .. } => EndpointUri::Tcp {
                     host: h.to_string(),
                     port: p,
                 },
-                _ => EndpointUri::Udp {
+                EndpointUri::Udp { local_port, .. } => EndpointUri::Udp {
                     host: h.to_string(),
                     port: p,
-                    local_port: None,
+                    local_port,
                 },
+                other => other,
             };
         }
         self.connect_inner(profile)
     }
 
     fn connect_profile(&self, profile: &MachineProfile) -> bool {
+        let mut offline_caps = self.driver.static_capabilities();
+        profile.apply_capability_overrides(&mut offline_caps);
+        self.live_capabilities.store(Arc::new(offline_caps));
         self.connect_inner(profile.clone())
     }
 
@@ -815,6 +836,9 @@ impl MachineApi for MachineHost {
             active.session.close();
             active.transport.close();
         }
+        let mut offline_caps = self.driver.static_capabilities();
+        self.profile().apply_capability_overrides(&mut offline_caps);
+        self.live_capabilities.store(Arc::new(offline_caps));
         self.aux_bus.lock().disconnect_all();
         self.supervisor.fsm().offline("disconnected");
         self.refresh_state_cache();
@@ -854,7 +878,12 @@ impl MachineApi for MachineHost {
     }
 
     fn capabilities(&self) -> Option<MachineCapabilities> {
-        Some(self.capabilities.clone())
+        if let Some(guard) = self.session.try_lock()
+            && let Some(active) = guard.as_ref()
+        {
+            return Some(active.session.capabilities());
+        }
+        Some((**self.live_capabilities.load()).clone())
     }
 
     fn safety(&self) -> SafetyStatus {
@@ -1107,6 +1136,7 @@ impl MachineApi for MachineHost {
         };
         let aux_health = self.aux_health.lock().clone();
         let safety_state = self.supervisor.fsm().state();
+        let live_caps = self.live_capabilities.load();
         let token = {
             let bus = self.aux_bus.lock();
             let bus_opt = if bus.is_empty() { None } else { Some(&*bus) };
@@ -1129,7 +1159,7 @@ impl MachineApi for MachineHost {
                 follower_configured: false,
                 job_start_mm: None,
                 start_position_tol_mm: START_POSITION_TOL_MM,
-                capabilities: &self.capabilities,
+                capabilities: &live_caps,
                 telemetry: &tel,
                 aux_bus: bus_opt,
                 aux_health: &aux_health,

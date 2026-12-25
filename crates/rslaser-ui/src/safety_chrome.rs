@@ -53,6 +53,8 @@ pub struct StateBanner {
     pub headline: String,
     pub detail: String,
     pub accessible_label: String,
+    pub machine_label: String,
+    pub has_chiller_and_gas: bool,
 }
 
 impl StateBanner {
@@ -63,6 +65,8 @@ impl StateBanner {
                 headline: "OFFLINE".to_string(),
                 detail: "Controller not connected. Connect or switch to Simulator mode.".to_string(),
                 accessible_label: "Machine state: Offline, controller not connected".to_string(),
+                machine_label: String::new(),
+                has_chiller_and_gas: true,
             },
             SafetyState::Offline {
                 latched_fault: Some(rec),
@@ -71,12 +75,16 @@ impl StateBanner {
                 headline: format!("OFFLINE — FAULT: {}", rec.reason),
                 detail: "Previous fault remained latched while offline. Inspect alarms before reconnecting.".to_string(),
                 accessible_label: format!("Machine state: Offline with latched fault {}", rec.reason),
+                machine_label: String::new(),
+                has_chiller_and_gas: true,
             },
             SafetyState::Disarmed => Self {
                 tone: BannerTone::SafeDisarmed,
                 headline: "DISARMED".to_string(),
                 detail: "Laser output locked safe. Motion and Dry Run are available.".to_string(),
                 accessible_label: "Machine state: Disarmed, laser output locked safe".to_string(),
+                machine_label: String::new(),
+                has_chiller_and_gas: true,
             },
             SafetyState::Armed {
                 keep_after_next_job,
@@ -91,6 +99,8 @@ impl StateBanner {
                     headline: "ARMED".to_string(),
                     detail: detail.to_string(),
                     accessible_label: format!("Hazard warning: Laser Armed. {detail}"),
+                    machine_label: String::new(),
+                    has_chiller_and_gas: true,
                 }
             }
             SafetyState::Running { armed: true } => Self {
@@ -98,12 +108,16 @@ impl StateBanner {
                 headline: "RUNNING — ARMED".to_string(),
                 detail: "Active cutting job with laser enabled. Space = Hold, Esc / F12 = STOP.".to_string(),
                 accessible_label: "Machine state: Running cutting job with laser armed".to_string(),
+                machine_label: String::new(),
+                has_chiller_and_gas: true,
             },
             SafetyState::Running { armed: false } => Self {
                 tone: BannerTone::Running,
                 headline: "DRY RUN".to_string(),
                 detail: "Active dry run with laser output locked off. Space = Hold, Esc / F12 = STOP.".to_string(),
                 accessible_label: "Machine state: Dry run active, laser disabled".to_string(),
+                machine_label: String::new(),
+                has_chiller_and_gas: true,
             },
             SafetyState::Paused {
                 armed,
@@ -120,6 +134,8 @@ impl StateBanner {
                     headline: format!("HOLD{extra}"),
                     detail: format!("Motion paused ({arm_note}). Press Start to resume or Stop to cancel."),
                     accessible_label: format!("Machine state: Hold{extra}, {arm_note}"),
+                    machine_label: String::new(),
+                    has_chiller_and_gas: true,
                 }
             }
             SafetyState::Fault(rec) => {
@@ -132,9 +148,21 @@ impl StateBanner {
                         rec.reason
                     ),
                     accessible_label: format!("Critical fault alarm: {}. Remedy required.", rec.reason),
+                    machine_label: String::new(),
+                    has_chiller_and_gas: true,
                 }
             }
         }
+    }
+
+    pub fn with_machine_context(
+        mut self,
+        label: impl Into<String>,
+        has_chiller_and_gas: bool,
+    ) -> Self {
+        self.machine_label = label.into();
+        self.has_chiller_and_gas = has_chiller_and_gas;
+        self
     }
 
     pub fn palette(&self) -> (Color32, Color32, &'static str) {
@@ -251,6 +279,26 @@ impl StateBanner {
                                 );
                             }
 
+                            if !self.machine_label.trim().is_empty() {
+                                let mach_txt = self.machine_label.trim();
+                                egui::Frame::new()
+                                    .stroke(Stroke::new(1.0, fg))
+                                    .corner_radius(CornerRadius::same(4))
+                                    .inner_margin(Margin::symmetric(6, 2))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            icons::show_icon(ui, "cpu", 13.0, fg);
+                                            ui.label(
+                                                RichText::new(mach_txt)
+                                                    .small()
+                                                    .strong()
+                                                    .color(fg),
+                                            );
+                                        });
+                                    });
+                            }
+
                             let show_actions = !compact_for_run_ws;
                             let reserve_right_w = if show_actions { 200.0 } else { 8.0 };
 
@@ -337,6 +385,11 @@ impl StateBanner {
 
                 // Expanded Alarm Block for critical faults
                 if self.tone == BannerTone::FaultCritical && !compact_for_run_ws {
+                    let remedy_text = if self.has_chiller_and_gas {
+                        "Remedy: Verify E-stop loop, doors, chiller, and gas pressure before resetting."
+                    } else {
+                        "Remedy: Verify E-stop / reset switch, enclosure door interlock, and travel limits before resetting."
+                    };
                     ui.add_space(4.0);
                     egui::Frame::new()
                         .fill(STOP_RED_FILL)
@@ -346,7 +399,7 @@ impl StateBanner {
                             ui.horizontal_wrapped(|ui| {
                                 icons::show_icon(ui, "alert-triangle", 16.0, Color32::WHITE);
                                 ui.label(
-                                    RichText::new("Remedy: Verify E-stop loop, doors, chiller, and gas pressure before resetting.")
+                                    RichText::new(remedy_text)
                                         .color(Color32::WHITE)
                                         .strong(),
                                 );
@@ -872,6 +925,7 @@ pub struct JogPad {
     pub imperial: bool,
     pub active_touch_id: Option<u64>,
     pub origin_clicked: bool,
+    pub show_z: bool,
 }
 
 impl Default for JogPad {
@@ -885,11 +939,15 @@ impl Default for JogPad {
             imperial: false,
             active_touch_id: None,
             origin_clicked: false,
+            show_z: true,
         }
     }
 }
 
 impl JogPad {
+    pub fn new() -> Self {
+        Self::default()
+    }
     pub fn press(&mut self, dir: JogDirection, now_ms: u64) -> SafetyChromeEvent {
         self.active_dir = Some(dir);
         self.last_keepalive_ms = now_ms;
@@ -952,8 +1010,13 @@ impl JogPad {
 
         // Machine axes NEVER mirror in RTL languages (X+ stays right, Y+ up).
         ui.with_layout(Layout::top_down(Align::Center), |ui| {
+            let pad_w = if self.show_z {
+                cell.x * 4.0 + z_gap + 16.0
+            } else {
+                cell.x * 3.0 + 12.0
+            };
             ui.allocate_ui_with_layout(
-                vec2(cell.x * 4.0 + z_gap + 16.0, cell.y * 3.0 + 12.0),
+                vec2(pad_w, cell.y * 3.0 + 12.0),
                 Layout::left_to_right(Align::Min),
                 |ui| {
                     // 3x3 cross grid for Y+, X-, Origin, X+, Y-
@@ -1029,35 +1092,37 @@ impl JogPad {
                             ui.end_row();
                         });
 
-                    ui.add_space(z_gap);
+                    if self.show_z {
+                        ui.add_space(z_gap);
 
-                    // Z column
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-                        if let Some((r, held, evt)) =
-                            self.draw_cell(ui, cell, JogDirection::PosZ, now_ms)
-                        {
-                            cell_rects.push((JogDirection::PosZ, r));
-                            if held {
-                                any_held_now = true;
+                        // Z column
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                            if let Some((r, held, evt)) =
+                                self.draw_cell(ui, cell, JogDirection::PosZ, now_ms)
+                            {
+                                cell_rects.push((JogDirection::PosZ, r));
+                                if held {
+                                    any_held_now = true;
+                                }
+                                if evt.is_some() {
+                                    emitted = evt;
+                                }
                             }
-                            if evt.is_some() {
-                                emitted = evt;
+                            ui.allocate_space(cell);
+                            if let Some((r, held, evt)) =
+                                self.draw_cell(ui, cell, JogDirection::NegZ, now_ms)
+                            {
+                                cell_rects.push((JogDirection::NegZ, r));
+                                if held {
+                                    any_held_now = true;
+                                }
+                                if evt.is_some() {
+                                    emitted = evt;
+                                }
                             }
-                        }
-                        ui.allocate_space(cell);
-                        if let Some((r, held, evt)) =
-                            self.draw_cell(ui, cell, JogDirection::NegZ, now_ms)
-                        {
-                            cell_rects.push((JogDirection::NegZ, r));
-                            if held {
-                                any_held_now = true;
-                            }
-                            if evt.is_some() {
-                                emitted = evt;
-                            }
-                        }
-                    });
+                        });
+                    }
                 },
             );
 

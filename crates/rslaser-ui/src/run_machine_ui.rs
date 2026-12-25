@@ -22,11 +22,16 @@ use rslaser_cam_nc::cam::leads::{lead_in as cam_lead_in, lead_out as cam_lead_ou
 use rslaser_diag_report::registers::{AXIS_NAMES, RO_EN, RO_KEYS};
 use rslaser_formats_cad::params::{ParamDef, ParamRegistry, XmlParamFile};
 use rslaser_geom::{contour_bbox, contour_contains_contour, is_ccw, rotate_start, seg_tangent};
-use rslaser_hal::{AlarmEntry, BufferBoundModel};
+use rslaser_hal::{
+    AlarmEntry, BufferBoundModel, EndpointUri, KinematicModel, LaserSourceKind, MachineProfile,
+};
 use rslaser_machine::SafetyState;
 use rslaser_model::{Craft, Document, Segment};
 use rslaser_services::alarm_history::{AlarmHistory, AlarmHistoryEntry};
-use rslaser_services::config::{MachineConfig, UnitsConfig};
+use rslaser_services::config::{
+    DriverParamSpec, MachineConfig, UnitsConfig, driver_parameter_specs, read_profile_driver_param,
+    write_profile_driver_param,
+};
 use rslaser_services::intake::{IntakeStatus, IntakeStore};
 use rslaser_services::material_check::LoadSheetCardData;
 use rslaser_services::plugin_manager::{ActiveSlotContribution, PluginManager};
@@ -179,6 +184,14 @@ pub enum RunMachineAction {
         plugin_id: String,
         workspace_id: String,
     },
+    SaveMachineProfile(MachineProfile),
+    CreateMachineProfile {
+        driver_kind: String,
+    },
+    DuplicateMachineProfile(String),
+    DeleteMachineProfile(String),
+    ExportDriverParams,
+    ImportDriverParams,
 }
 
 /// Flattened contour polyline in world millimetres used by `RunCanvas` and `ScrubberState`.
@@ -886,6 +899,11 @@ pub struct RunCockpitState {
     pub canvas_zoom: f32,
     pub canvas_pan: egui::Vec2,
     pub pending_extra_action: Option<RunMachineExtraAction>,
+    pub active_machine_name: String,
+    pub active_machine_badge: String,
+    pub machine_work_area_mm: [f64; 3],
+    pub has_z_axis: bool,
+    pub has_assist_gas: bool,
     cached_geom_key: u64,
     cached_contours: Vec<RunContourGeom>,
     cached_cum_lens: Vec<f64>,
@@ -914,6 +932,11 @@ impl Default for RunCockpitState {
             canvas_zoom: 1.0,
             canvas_pan: egui::Vec2::ZERO,
             pending_extra_action: None,
+            active_machine_name: "Fiber Laser (FSCUT)".to_string(),
+            active_machine_badge: "FSCUT".to_string(),
+            machine_work_area_mm: [3000.0, 1500.0, 120.0],
+            has_z_axis: true,
+            has_assist_gas: true,
             cached_geom_key: 0,
             cached_contours: Vec::new(),
             cached_cum_lens: Vec::new(),
@@ -927,6 +950,14 @@ impl Default for RunCockpitState {
 }
 
 impl RunCockpitState {
+    pub fn sync_from_profile(&mut self, profile: &MachineProfile) {
+        self.active_machine_name = profile.name.clone();
+        self.active_machine_badge = profile.driver_badge().to_string();
+        self.machine_work_area_mm = profile.work_area_mm;
+        self.has_z_axis = profile.has_z_axis();
+        self.has_assist_gas = profile.has_assist_gas();
+    }
+
     pub fn take_pending_extra_action(&mut self) -> Option<RunMachineExtraAction> {
         self.pending_extra_action.take()
     }
@@ -1071,184 +1102,268 @@ pub fn show_run_cockpit(
     }
 
     let total_w = ui.available_width();
-    let sep_gap = (ui.spacing().item_spacing.x * 2.0 + 14.0).max(28.0);
-    let wide = total_w >= 860.0;
+    let sep_gap = (ui.spacing().item_spacing.x * 2.0 + 14.0).max(24.0);
+    let wide = total_w >= 740.0;
     let right_w = if wide {
-        360.0_f32.min((total_w * 0.42).max(310.0))
+        (total_w * 0.38).clamp(284.0, 360.0)
     } else {
         total_w
     };
     let left_w = if wide {
-        (total_w - right_w - sep_gap).max(320.0)
+        (total_w - right_w - sep_gap).max(300.0)
     } else {
         total_w
     };
 
-    let mut render_left =
-        |ui: &mut egui::Ui, state: &mut RunCockpitState, action: &mut Option<RunMachineAction>| {
-            // Header with actual document parts / contour count summary
-            ui.horizontal_wrapped(|ui| {
-                ui.heading("Run Cockpit");
-                let first_part = doc
-                    .parts
-                    .first()
-                    .map(|p| p.name.as_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("Untitled");
-                let summary = if doc.parts.is_empty() {
-                    "No document loaded · 0 contours".to_string()
-                } else if len_is_in {
-                    format!(
-                        "{first_part} · {} part(s) · {} contours · {:.1} in path",
-                        doc.parts.len(),
-                        contours.len(),
-                        total_len_mm * len_mul
-                    )
-                } else {
-                    format!(
-                        "{first_part} · {} part(s) · {} contours · {:.1} m path",
-                        doc.parts.len(),
-                        contours.len(),
-                        total_len_mm / 1000.0
-                    )
-                };
-                ui.label(RichText::new(summary).small().monospace());
-            });
-
-            // Interactive RunCanvas rendering cached Document contours, rapid moves,
-            // active contour split at head, scroll-zoom, pan & Fit button.
-            let (sel_opt, empty_cta) = show_real_run_canvas(
-                ui,
-                doc,
-                &contours,
-                world_bbox,
-                sheet_size,
-                &mut state.canvas_zoom,
-                &mut state.canvas_pan,
-                head_xyz,
-                state.scrubber.preview_head_mm,
-                canvas_progress,
-                state.scrubber.selected_contour,
-                state.laser_firing,
-                is_live_running,
-            );
-            if let Some(sel) = sel_opt {
-                state.scrubber.selected_contour = Some(sel);
-            }
-            if let Some(cta) = empty_cta {
-                *action = Some(cta);
-            }
-
-            // Contour recut / resume controls
-            ui.horizontal_wrapped(|ui| {
-                let (sel_pi, sel_ci) = state.scrubber.selected_contour.unwrap_or((0, 0));
-                let has_sel = !contours.is_empty();
-                let contour_enabled = has_sel && !is_offline && !is_fault && !is_running;
-                let contour_disabled_reason = if !has_sel {
-                    "Load a drawing with contours first"
-                } else if is_offline {
-                    "Connect controller first"
-                } else if is_fault {
-                    "Reset active fault first"
-                } else {
-                    "Stop active job first"
-                };
-                if ui
-                    .add_enabled(contour_enabled, egui::Button::new("Cut this contour again"))
-                    .on_disabled_hover_text(contour_disabled_reason)
-                    .clicked()
-                {
-                    state.active_resume_mode = ResumeMode::RecutSingle;
-                    *action = Some(RunMachineAction::RecutContour {
-                        part_index: sel_pi,
-                        contour_index: sel_ci,
-                    });
-                }
-                if ui
-                    .add_enabled(contour_enabled, egui::Button::new("Resume here"))
-                    .on_disabled_hover_text(contour_disabled_reason)
-                    .clicked()
-                {
-                    state.active_resume_mode = ResumeMode::ResumeHere;
-                    *action = Some(RunMachineAction::ResumeHere {
-                        part_index: sel_pi,
-                        contour_index: sel_ci,
-                        mode: ResumeMode::ResumeHere,
-                    });
-                }
-                if ui
-                    .add_enabled(contour_enabled, egui::Button::new("Contour start"))
-                    .on_disabled_hover_text(contour_disabled_reason)
-                    .clicked()
-                {
-                    state.active_resume_mode = ResumeMode::ContourStart;
-                    *action = Some(RunMachineAction::ResumeHere {
-                        part_index: sel_pi,
-                        contour_index: sel_ci,
-                        mode: ResumeMode::ContourStart,
-                    });
-                }
-                if ui
-                    .add_enabled(contour_enabled, egui::Button::new("Cut remaining"))
-                    .on_disabled_hover_text(contour_disabled_reason)
-                    .clicked()
-                {
-                    state.active_resume_mode = ResumeMode::CutRemaining;
-                    *action = Some(RunMachineAction::ResumeHere {
-                        part_index: sel_pi,
-                        contour_index: sel_ci,
-                        mode: ResumeMode::CutRemaining,
-                    });
-                }
-            });
-
-            ui.add_space(4.0);
-            // Preview Scrubber (1×, 2×, 5×, 10× [default], 20×, 50×; never steals Space!)
-            state.scrubber.show(ui, &contours);
-
-            ui.add_space(4.0);
-            // Compact jog & origin strip
-            egui::CollapsingHeader::new("Quick Jog & Origin")
-                .default_open(false)
+    let mut render_left = |ui: &mut egui::Ui,
+                           state: &mut RunCockpitState,
+                           action: &mut Option<RunMachineAction>| {
+        let any_leads = contours.iter().any(RunContourGeom::has_leads);
+        // Header with actual document parts / contour count summary + active target machine pill + Legend & Fit controls
+        ui.horizontal_wrapped(|ui| {
+            ui.heading("Run Cockpit");
+            egui::Frame::new()
+                .fill(tokens.alt_base)
+                .stroke(Stroke::new(1.0, tokens.control_border))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(egui::Margin::symmetric(6, 2))
                 .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        if let Some(evt) = jog_pad.show(ui, now_ms) {
-                            *action = Some(RunMachineAction::Safety(evt));
-                        }
-                        ui.separator();
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new("Quick Step").small().strong());
-                            ui.horizontal_wrapped(|ui| {
-                                for step in [0.1, 1.0, 10.0, 50.0] {
-                                    let lbl = if len_is_in {
-                                        format!("{:.3} in", step * len_mul)
-                                    } else {
-                                        format!("{step} mm")
-                                    };
-                                    if ui
-                                        .selectable_label(
-                                            (state.quick_step_mm - step).abs() < 1e-6,
-                                            lbl,
-                                        )
-                                        .clicked()
-                                    {
-                                        state.quick_step_mm = step;
-                                        jog_pad.step_mm = step;
-                                    }
+                    let machine_lbl = if state.active_machine_badge.is_empty() {
+                        format!("Machine: {}", state.active_machine_name)
+                    } else {
+                        format!(
+                            "Machine: {} [{}]",
+                            state.active_machine_name, state.active_machine_badge
+                        )
+                    };
+                    ui.label(RichText::new(machine_lbl).small().strong());
+                });
+            let first_part = doc
+                .parts
+                .first()
+                .map(|p| p.name.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Untitled");
+            let summary = if doc.parts.is_empty() {
+                "No document loaded · 0 contours".to_string()
+            } else if len_is_in {
+                format!(
+                    "{first_part} · {} part(s) · {} contours · {:.1} in path",
+                    doc.parts.len(),
+                    contours.len(),
+                    total_len_mm * len_mul
+                )
+            } else {
+                format!(
+                    "{first_part} · {} part(s) · {} contours · {:.1} m path",
+                    doc.parts.len(),
+                    contours.len(),
+                    total_len_mm / 1000.0
+                )
+            };
+            ui.label(RichText::new(summary).small().monospace());
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let fit_resp = ui
+                    .small_button("Fit")
+                    .on_hover_text("Reset zoom and pan to fit path view");
+                fit_resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Fit run view"));
+                if fit_resp.clicked() {
+                    state.canvas_zoom = 1.0;
+                    state.canvas_pan = egui::Vec2::ZERO;
+                }
+                if any_leads {
+                    ui.separator();
+                    ui.label(
+                        RichText::new("Lead-out")
+                            .small()
+                            .color(Color32::from_rgb(0x38, 0xBD, 0xF8)),
+                    );
+                    ui.label(
+                        RichText::new("Cut")
+                            .small()
+                            .color(Color32::from_rgb(0xD0, 0xD6, 0xDE)),
+                    );
+                    ui.label(
+                        RichText::new("Lead-in")
+                            .small()
+                            .color(Color32::from_rgb(0xFF, 0x4F, 0xA0)),
+                    );
+                }
+            });
+        });
+
+        let bed_exceeded = !contours.is_empty()
+            && (world_bbox[2] > state.machine_work_area_mm[0] + 1e-3
+                || world_bbox[3] > state.machine_work_area_mm[1] + 1e-3
+                || world_bbox[0] < -1e-3
+                || world_bbox[1] < -1e-3);
+        if bed_exceeded {
+            let draw_w = (world_bbox[2] - world_bbox[0].min(0.0)).max(world_bbox[2]) * len_mul;
+            let draw_h = (world_bbox[3] - world_bbox[1].min(0.0)).max(world_bbox[3]) * len_mul;
+            let bed_w = state.machine_work_area_mm[0] * len_mul;
+            let bed_h = state.machine_work_area_mm[1] * len_mul;
+            let warn_txt = if len_is_in {
+                format!(
+                    "Warning: Drawing bounds ({draw_w:.1}×{draw_h:.1} {len_unit}) exceed {} work area ({bed_w:.1}×{bed_h:.1} {len_unit})",
+                    state.active_machine_name
+                )
+            } else {
+                format!(
+                    "Warning: Drawing bounds ({draw_w:.0}×{draw_h:.0} {len_unit}) exceed {} work area ({bed_w:.0}×{bed_h:.0} {len_unit})",
+                    state.active_machine_name
+                )
+            };
+            egui::Frame::new()
+                .fill(tokens.warning_fill)
+                .stroke(Stroke::new(1.0, tokens.warning))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(egui::Margin::symmetric(8, 3))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(warn_txt)
+                            .small()
+                            .strong()
+                            .color(tokens.on_warning),
+                    );
+                });
+        }
+
+        // Interactive RunCanvas rendering cached Document contours, rapid moves,
+        // active contour split at head, scroll-zoom, pan & Fit button.
+        let (sel_opt, empty_cta) = show_real_run_canvas(
+            ui,
+            doc,
+            &contours,
+            world_bbox,
+            sheet_size,
+            &mut state.canvas_zoom,
+            &mut state.canvas_pan,
+            head_xyz,
+            state.scrubber.preview_head_mm,
+            canvas_progress,
+            state.scrubber.selected_contour,
+            state.laser_firing,
+            is_live_running,
+            bed_exceeded,
+        );
+        if let Some(sel) = sel_opt {
+            state.scrubber.selected_contour = Some(sel);
+        }
+        if let Some(cta) = empty_cta {
+            *action = Some(cta);
+        }
+
+        // Contour recut / resume controls
+        ui.horizontal_wrapped(|ui| {
+            let (sel_pi, sel_ci) = state.scrubber.selected_contour.unwrap_or((0, 0));
+            let has_sel = !contours.is_empty();
+            let contour_enabled = has_sel && !is_offline && !is_fault && !is_running;
+            let contour_disabled_reason = if !has_sel {
+                "Load a drawing with contours first"
+            } else if is_offline {
+                "Connect controller first"
+            } else if is_fault {
+                "Reset active fault first"
+            } else {
+                "Stop active job first"
+            };
+            if ui
+                .add_enabled(contour_enabled, egui::Button::new("Cut this contour again"))
+                .on_disabled_hover_text(contour_disabled_reason)
+                .clicked()
+            {
+                state.active_resume_mode = ResumeMode::RecutSingle;
+                *action = Some(RunMachineAction::RecutContour {
+                    part_index: sel_pi,
+                    contour_index: sel_ci,
+                });
+            }
+            if ui
+                .add_enabled(contour_enabled, egui::Button::new("Resume here"))
+                .on_disabled_hover_text(contour_disabled_reason)
+                .clicked()
+            {
+                state.active_resume_mode = ResumeMode::ResumeHere;
+                *action = Some(RunMachineAction::ResumeHere {
+                    part_index: sel_pi,
+                    contour_index: sel_ci,
+                    mode: ResumeMode::ResumeHere,
+                });
+            }
+            if ui
+                .add_enabled(contour_enabled, egui::Button::new("Contour start"))
+                .on_disabled_hover_text(contour_disabled_reason)
+                .clicked()
+            {
+                state.active_resume_mode = ResumeMode::ContourStart;
+                *action = Some(RunMachineAction::ResumeHere {
+                    part_index: sel_pi,
+                    contour_index: sel_ci,
+                    mode: ResumeMode::ContourStart,
+                });
+            }
+            if ui
+                .add_enabled(contour_enabled, egui::Button::new("Cut remaining"))
+                .on_disabled_hover_text(contour_disabled_reason)
+                .clicked()
+            {
+                state.active_resume_mode = ResumeMode::CutRemaining;
+                *action = Some(RunMachineAction::ResumeHere {
+                    part_index: sel_pi,
+                    contour_index: sel_ci,
+                    mode: ResumeMode::CutRemaining,
+                });
+            }
+        });
+
+        ui.add_space(4.0);
+        // Preview Scrubber (1×, 2×, 5×, 10× [default], 20×, 50×; never steals Space!)
+        state.scrubber.show(ui, &contours);
+
+        ui.add_space(4.0);
+        // Compact jog & origin strip
+        egui::CollapsingHeader::new("Quick Jog & Origin")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(evt) = jog_pad.show(ui, now_ms) {
+                        *action = Some(RunMachineAction::Safety(evt));
+                    }
+                    ui.separator();
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("Quick Step").small().strong());
+                        ui.horizontal_wrapped(|ui| {
+                            for step in [0.1, 1.0, 10.0, 50.0] {
+                                let lbl = if len_is_in {
+                                    format!("{:.3} in", step * len_mul)
+                                } else {
+                                    format!("{step} mm")
+                                };
+                                if ui
+                                    .selectable_label(
+                                        (state.quick_step_mm - step).abs() < 1e-6,
+                                        lbl,
+                                    )
+                                    .clicked()
+                                {
+                                    state.quick_step_mm = step;
+                                    jog_pad.step_mm = step;
                                 }
-                            });
-                            ui.horizontal_wrapped(|ui| {
-                                if ui.button("Set Origin").clicked() {
-                                    *action = Some(RunMachineAction::SetOrigin);
-                                }
-                                if ui.button("Return Origin").clicked() {
-                                    *action = Some(RunMachineAction::GoOrigin);
-                                }
-                            });
+                            }
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("Set Origin").clicked() {
+                                *action = Some(RunMachineAction::SetOrigin);
+                            }
+                            if ui.button("Return Origin").clicked() {
+                                *action = Some(RunMachineAction::GoOrigin);
+                            }
                         });
                     });
                 });
-        };
+            });
+    };
 
     let render_right = |ui: &mut egui::Ui,
                         state: &mut RunCockpitState,
@@ -1303,12 +1418,14 @@ pub fn show_run_cockpit(
                     .size(18.0)
                     .color(coord_color),
             );
-            ui.label(
-                RichText::new(format_machine_coord_ltr("Z", head_xyz[2], rtl))
-                    .monospace()
-                    .size(18.0)
-                    .color(coord_color),
-            );
+            if state.has_z_axis {
+                ui.label(
+                    RichText::new(format_machine_coord_ltr("Z", head_xyz[2], rtl))
+                        .monospace()
+                        .size(18.0)
+                        .color(coord_color),
+                );
+            }
         });
 
         ui.add_space(6.0);
@@ -2039,10 +2156,12 @@ fn show_real_run_canvas(
     selected: Option<(usize, usize)>,
     laser_firing: bool,
     live_running: bool,
+    has_top_warning: bool,
 ) -> (Option<(usize, usize)>, Option<RunMachineAction>) {
+    let min_canvas_h = if has_top_warning { 166.0 } else { 190.0 };
     let size = vec2(
         ui.available_width().max(260.0),
-        (ui.available_height() - 140.0).clamp(220.0, 500.0),
+        (ui.available_height() - 172.0).clamp(min_canvas_h, 520.0),
     );
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
     let first_part = doc
@@ -2076,21 +2195,22 @@ fn show_real_run_canvas(
         *pan += resp.drag_delta();
     }
 
-    let p = ui.painter_at(rect);
-
-    p.rect_filled(
+    let frame_painter = ui.painter_at(rect);
+    frame_painter.rect_filled(
         rect,
         CornerRadius::same(6),
         Color32::from_rgb(0x0A, 0x0D, 0x10),
     );
-    p.rect_stroke(
+    frame_painter.rect_stroke(
         rect,
         CornerRadius::same(6),
         Stroke::new(1.5, Color32::from_gray(72)),
         StrokeKind::Inside,
     );
+    // Clip all interior toolpath, rapid, and crosshair primitives strictly inside the border.
+    let p = ui.painter_at(rect.shrink(2.0));
 
-    let inner = rect.shrink(22.0);
+    let inner = rect.shrink(20.0);
     let [min_x, min_y, max_x, max_y] = world_bbox;
     let world_w = (max_x - min_x).max(1.0);
     let world_h = (max_y - min_y).max(1.0);
@@ -2162,7 +2282,6 @@ fn show_real_run_canvas(
         None
     };
     let mut best_click_dist = 14.0_f32;
-    let any_leads = contours.iter().any(RunContourGeom::has_leads);
     let show_pierce_rings = contours.len() <= 200;
     let show_chevrons = contours.len() <= 150;
 
@@ -2180,16 +2299,21 @@ fn show_real_run_canvas(
             pos2(rect.center().x, rect.center().y + 26.0),
             vec2(rect.width().clamp(180.0, 260.0), 34.0),
         );
-        ui.scope_builder(egui::UiBuilder::new().max_rect(cta_rect), |ui| {
-            ui.horizontal_centered(|ui| {
-                ui.add_space(((cta_rect.width() - 210.0) * 0.5).max(0.0));
-                if ui.button("Go to Design").clicked() {
-                    empty_cta = Some(RunMachineAction::Command("workspace.design".to_string()));
-                }
-                if ui.button("Import CAD").clicked() {
-                    empty_cta = Some(RunMachineAction::Command("file.import".to_string()));
-                }
-            });
+        // IMPORTANT: Use `new_child` rather than `scope_builder` so rendering empty-state CTAs
+        // inside `rect` NEVER rewinds the parent `Ui` cursor into the middle of the path view!
+        let mut cta_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(cta_rect)
+                .layout(Layout::top_down(Align::Center)),
+        );
+        cta_ui.horizontal(|ui| {
+            ui.add_space(((cta_rect.width() - 210.0) * 0.5).max(0.0));
+            if ui.button("Go to Design").clicked() {
+                empty_cta = Some(RunMachineAction::Command("workspace.design".to_string()));
+            }
+            if ui.button("Import CAD").clicked() {
+                empty_cta = Some(RunMachineAction::Command("file.import".to_string()));
+            }
         });
     } else {
         for c in contours {
@@ -2402,109 +2526,6 @@ fn show_real_run_canvas(
         [pos2(hx.x, hx.y - 12.0), pos2(hx.x, hx.y + 12.0)],
         Stroke::new(1.5, cross_col),
     );
-
-    // Compact legend overlay in top-left when leads exist
-    if any_leads && rect.width() >= 320.0 {
-        let leg_rect =
-            Rect::from_min_size(pos2(rect.min.x + 8.0, rect.min.y + 6.0), vec2(266.0, 20.0));
-        p.rect_filled(
-            leg_rect,
-            CornerRadius::same(3),
-            Color32::from_rgba_unmultiplied(0x14, 0x18, 0x1F, 210),
-        );
-        p.rect_stroke(
-            leg_rect,
-            CornerRadius::same(3),
-            Stroke::new(1.0, Color32::from_gray(58)),
-            StrokeKind::Inside,
-        );
-        let font = FontId::proportional(10.5);
-        let cy = leg_rect.center().y;
-        let mut x = leg_rect.min.x + 8.0;
-        p.circle_stroke(pos2(x + 3.0, cy), 3.0, Stroke::new(1.4, lead_in_col));
-        x += 10.0;
-        p.text(
-            pos2(x, cy),
-            Align2::LEFT_CENTER,
-            "Pierce",
-            font.clone(),
-            Color32::from_gray(215),
-        );
-        x += 42.0;
-        p.line_segment(
-            [pos2(x, cy), pos2(x + 12.0, cy)],
-            Stroke::new(2.0, lead_in_col),
-        );
-        x += 15.0;
-        p.text(
-            pos2(x, cy),
-            Align2::LEFT_CENTER,
-            "Lead-in",
-            font.clone(),
-            Color32::from_gray(215),
-        );
-        x += 48.0;
-        p.line_segment(
-            [pos2(x, cy), pos2(x + 12.0, cy)],
-            Stroke::new(2.0, idle_col),
-        );
-        x += 15.0;
-        p.text(
-            pos2(x, cy),
-            Align2::LEFT_CENTER,
-            "Cut",
-            font.clone(),
-            Color32::from_gray(215),
-        );
-        x += 28.0;
-        p.line_segment(
-            [pos2(x, cy), pos2(x + 12.0, cy)],
-            Stroke::new(2.0, lead_out_col),
-        );
-        x += 15.0;
-        p.text(
-            pos2(x, cy),
-            Align2::LEFT_CENTER,
-            "Lead-out",
-            font,
-            Color32::from_gray(215),
-        );
-    }
-
-    // Compact "Fit" reset overlay button in top-right corner
-    let fit_rect = Rect::from_min_size(pos2(rect.max.x - 46.0, rect.min.y + 6.0), vec2(40.0, 20.0));
-    let fit_resp = ui.interact(
-        fit_rect,
-        ui.scope_id().with("run_canvas_fit_btn"),
-        Sense::click(),
-    );
-    fit_resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Fit run view"));
-    p.rect_filled(
-        fit_rect,
-        CornerRadius::same(3),
-        if fit_resp.hovered() {
-            Color32::from_gray(64)
-        } else {
-            Color32::from_rgba_unmultiplied(0x1E, 0x22, 0x2A, 220)
-        },
-    );
-    p.rect_stroke(
-        fit_rect,
-        CornerRadius::same(3),
-        Stroke::new(1.0, Color32::from_gray(96)),
-        StrokeKind::Inside,
-    );
-    p.text(
-        fit_rect.center(),
-        Align2::CENTER_CENTER,
-        "Fit",
-        FontId::proportional(11.0),
-        Color32::from_gray(230),
-    );
-    if fit_resp.clicked() {
-        *zoom = 1.0;
-        *pan = egui::Vec2::ZERO;
-    }
 
     (clicked_contour, empty_cta)
 }
@@ -2996,6 +3017,304 @@ fn format_thousands(n: usize) -> String {
 }
 
 // =============================================================================
+// Driver-Specific Parameter Editor (non-FSCUT machines on Tab 4)
+// =============================================================================
+
+#[derive(Debug, Clone, Default)]
+pub struct DriverParamEditorState {
+    pub search: String,
+    pub selected_category: usize,
+    pub draft_values: IndexMap<String, String>,
+    pub show_diff_modal: bool,
+    pub last_status: String,
+}
+
+impl DriverParamEditorState {
+    pub fn discard_pending(&mut self) {
+        self.draft_values.clear();
+        self.show_diff_modal = false;
+        self.last_status = "Discarded pending parameter changes.".to_string();
+    }
+
+    pub fn pending_diffs(
+        &self,
+        profile: &MachineProfile,
+        specs: &[DriverParamSpec],
+    ) -> Vec<(DriverParamSpec, String, String)> {
+        let mut diffs = Vec::new();
+        for spec in specs {
+            if let Some(new_val) = self.draft_values.get(&spec.key) {
+                let old_val = read_profile_driver_param(profile, spec);
+                if new_val.trim() != old_val.trim() {
+                    diffs.push((spec.clone(), old_val, new_val.trim().to_string()));
+                }
+            }
+        }
+        diffs
+    }
+
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        profile: &mut MachineProfile,
+        mode: UserMode,
+    ) -> Option<RunMachineAction> {
+        let mut action = None;
+        let editable = mode == UserMode::Service;
+        let tokens = ThemeTokens::for_theme(current_theme_from_ctx(ui.ctx()));
+        let specs = driver_parameter_specs(profile);
+
+        let mut categories = vec!["All".to_string()];
+        for s in &specs {
+            if !s.category.is_empty() && !categories.iter().any(|c| c == &s.category) {
+                categories.push(s.category.clone());
+            }
+        }
+        if self.selected_category >= categories.len() {
+            self.selected_category = 0;
+        }
+        let active_cat = categories[self.selected_category].as_str();
+        let q = self.search.trim().to_ascii_lowercase();
+        let filtered: Vec<&DriverParamSpec> = specs
+            .iter()
+            .filter(|s| active_cat == "All" || s.category == active_cat)
+            .filter(|s| {
+                q.is_empty()
+                    || s.code.to_ascii_lowercase().contains(&q)
+                    || s.key.to_ascii_lowercase().contains(&q)
+                    || s.label.to_ascii_lowercase().contains(&q)
+                    || s.category.to_ascii_lowercase().contains(&q)
+                    || s.description.to_ascii_lowercase().contains(&q)
+            })
+            .collect();
+
+        ui.horizontal_wrapped(|ui| {
+            ui.heading(format!(
+                "{} Parameters ({} total)",
+                profile.driver_badge(),
+                specs.len()
+            ));
+            if !editable {
+                egui::Frame::new()
+                    .fill(tokens.warning_fill)
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(egui::Margin::symmetric(8, 3))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(
+                                "Read-only in Engineer mode (unlock Service mode to edit)",
+                            )
+                            .small()
+                            .strong()
+                            .color(tokens.on_warning),
+                        );
+                    });
+            }
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            let search_edit = ui.add(
+                egui::TextEdit::singleline(&mut self.search)
+                    .hint_text(format!(
+                        "Search {} parameters by code, label, or category…",
+                        specs.len()
+                    ))
+                    .desired_width((ui.available_width() - 280.0).max(160.0)),
+            );
+            search_edit.widget_info(|| {
+                WidgetInfo::labeled(Role::TextInput, true, "Search machine parameters")
+            });
+            ui.label(
+                RichText::new(format!(
+                    "Showing {} of {} parameters",
+                    filtered.len(),
+                    specs.len()
+                ))
+                .small()
+                .monospace(),
+            );
+            if profile.driver_kind.eq_ignore_ascii_case("grblhal") {
+                let exp_r = ui.button("Export $$");
+                exp_r.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Export $$"));
+                if exp_r.clicked() {
+                    action = Some(RunMachineAction::ExportDriverParams);
+                }
+                let imp_r = ui
+                    .add_enabled(editable, egui::Button::new("Import $$"))
+                    .on_disabled_hover_text("Unlock Service mode to import GRBL $$ settings");
+                imp_r.widget_info(|| WidgetInfo::labeled(Role::Button, editable, "Import $$"));
+                if imp_r.clicked() {
+                    action = Some(RunMachineAction::ImportDriverParams);
+                }
+            }
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            for (idx, cat) in categories.iter().enumerate() {
+                if ui
+                    .selectable_label(self.selected_category == idx, cat)
+                    .clicked()
+                {
+                    self.selected_category = idx;
+                }
+            }
+        });
+        ui.separator();
+
+        let diffs = self.pending_diffs(profile, &specs);
+        if editable && !diffs.is_empty() {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("{} pending edit(s)", diffs.len()))
+                        .strong()
+                        .color(tokens.warning),
+                );
+                if ui.button("Write / Apply Changes").clicked() {
+                    self.show_diff_modal = true;
+                }
+                if ui.button("Discard").clicked() {
+                    self.discard_pending();
+                }
+            });
+            ui.separator();
+        }
+        if !self.last_status.is_empty() {
+            ui.label(RichText::new(&self.last_status).small().weak());
+        }
+
+        egui::ScrollArea::vertical()
+            .id_salt("driver_param_editor_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for spec in filtered {
+                    let committed = read_profile_driver_param(profile, spec);
+                    let mut val_buf = self
+                        .draft_values
+                        .get(&spec.key)
+                        .cloned()
+                        .unwrap_or_else(|| committed.clone());
+                    let dirty = self
+                        .draft_values
+                        .get(&spec.key)
+                        .is_some_and(|d| d.trim() != committed.trim());
+
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            vec2(78.0, 22.0),
+                            egui::Label::new(RichText::new(&spec.code).monospace().strong().color(
+                                if dirty {
+                                    tokens.warning
+                                } else {
+                                    ui.visuals().strong_text_color()
+                                },
+                            ))
+                            .truncate(),
+                        );
+                        ui.add_sized(
+                            vec2(150.0, 22.0),
+                            egui::Label::new(RichText::new(&spec.label).small()).truncate(),
+                        );
+                        let resp = ui
+                            .add_enabled(
+                                editable,
+                                egui::TextEdit::singleline(&mut val_buf)
+                                    .id(egui::Id::unique(("drv_param_val", &profile.id, &spec.key)))
+                                    .desired_width(104.0),
+                            )
+                            .on_disabled_hover_text("Unlock Service mode to edit parameters");
+                        let p_lbl = format!("Parameter {} value", spec.code);
+                        resp.widget_info(move || {
+                            WidgetInfo::labeled(Role::TextInput, editable, p_lbl.clone())
+                        });
+                        if resp.changed() {
+                            self.draft_values.insert(spec.key.clone(), val_buf);
+                        }
+                        if !spec.unit.is_empty() {
+                            ui.add_sized(
+                                vec2(62.0, 22.0),
+                                egui::Label::new(RichText::new(&spec.unit).small().weak())
+                                    .truncate(),
+                            );
+                        }
+                        if !spec.description.is_empty() {
+                            ui.label(RichText::new(&spec.description).small().weak());
+                        }
+                    });
+                }
+            });
+
+        if self.show_diff_modal {
+            let mut do_confirm = false;
+            let mut do_cancel = false;
+            egui::Window::new("Confirm Driver Parameter Write (Safety Diff)")
+                .collapsible(false)
+                .resizable(true)
+                .default_size(vec2(560.0, 340.0))
+                .show(ui.ctx(), |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Review {} parameter change(s) for {} before saving:",
+                            diffs.len(),
+                            profile.name
+                        ))
+                        .strong(),
+                    );
+                    ui.separator();
+                    egui::ScrollArea::vertical()
+                        .max_height(210.0)
+                        .show(ui, |ui| {
+                            egui::Grid::new("driver_param_diff_grid")
+                                .num_columns(4)
+                                .striped(true)
+                                .show(ui, |ui| {
+                                    ui.strong("Code");
+                                    ui.strong("Parameter");
+                                    ui.strong("Old");
+                                    ui.strong("New");
+                                    ui.end_row();
+                                    for (spec, old_v, new_v) in &diffs {
+                                        ui.label(RichText::new(&spec.code).monospace().small());
+                                        ui.label(RichText::new(&spec.label).small());
+                                        ui.label(RichText::new(old_v).monospace().small());
+                                        ui.label(
+                                            RichText::new(new_v)
+                                                .monospace()
+                                                .small()
+                                                .color(tokens.warning),
+                                        );
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                    ui.separator();
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Confirm Write").clicked() {
+                            do_confirm = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            do_cancel = true;
+                        }
+                    });
+                });
+            if do_confirm {
+                let count = diffs.len();
+                for (k, v) in self.draft_values.drain(..) {
+                    write_profile_driver_param(profile, &k, &v);
+                }
+                self.show_diff_modal = false;
+                self.last_status =
+                    format!("Applied {count} parameter change(s) to {}.", profile.name);
+                action = Some(RunMachineAction::SaveMachineProfile(profile.clone()));
+            } else if do_cancel {
+                self.show_diff_modal = false;
+            }
+        }
+
+        action
+    }
+}
+
+// =============================================================================
 // Machine Workspace Tabs 0–5 State & Renderer
 // =============================================================================
 
@@ -3008,6 +3327,13 @@ pub struct MachineTabsState {
     pub monitor_tab: MonitorTab,
     pub edge_seek_mode: usize,
     pub params: ParamEditorState,
+    pub profile_draft: MachineProfile,
+    pub driver_params_ui: DriverParamEditorState,
+    pub transport_scheme_draft: String,
+    pub serial_port_draft: String,
+    pub serial_baud_draft: u32,
+    pub net_host_draft: String,
+    pub net_port_draft: u16,
     pub fw_confirm_text: String,
     pub fw_status_msg: String,
     pub units: UnitsConfig,
@@ -3023,14 +3349,24 @@ impl Default for MachineTabsState {
         for &(id, _, _) in &COORD_SYSTEMS {
             coord_offsets.insert(id.to_string(), [0.0, 0.0]);
         }
+        let profile_draft =
+            MachineProfile::fscut_default("fscut-main", "Fiber Laser (FSCUT)", "10.1.1.168", 502);
+        let endpoint_draft = profile_draft.endpoint.display_uri();
         Self {
             active_coord_system: "floating".to_string(),
             coord_offsets,
-            endpoint_draft: "udp://10.1.1.168:502".to_string(),
+            endpoint_draft,
             ping_readout: "No probe run yet.".to_string(),
             monitor_tab: MonitorTab::Controller,
             edge_seek_mode: 2,
             params: ParamEditorState::new(),
+            profile_draft,
+            driver_params_ui: DriverParamEditorState::default(),
+            transport_scheme_draft: "udp".to_string(),
+            serial_port_draft: "/dev/ttyUSB0".to_string(),
+            serial_baud_draft: 115_200,
+            net_host_draft: "10.1.1.168".to_string(),
+            net_port_draft: 502,
             fw_confirm_text: String::new(),
             fw_status_msg: String::new(),
             units: UnitsConfig::default(),
@@ -3043,6 +3379,86 @@ impl Default for MachineTabsState {
 }
 
 impl MachineTabsState {
+    pub fn sync_transport_drafts_from_endpoint(&mut self, endpoint: &EndpointUri) {
+        self.transport_scheme_draft = endpoint.scheme().to_string();
+        match endpoint {
+            EndpointUri::Udp { host, port, .. } | EndpointUri::Tcp { host, port } => {
+                self.net_host_draft = host.clone();
+                self.net_port_draft = *port;
+            }
+            EndpointUri::Serial { path, baud, .. } => {
+                self.serial_port_draft = path.clone();
+                self.serial_baud_draft = *baud;
+            }
+            _ => {}
+        }
+    }
+
+    pub fn sync_from_profile(&mut self, profile: &MachineProfile) {
+        self.profile_draft = profile.clone();
+        self.endpoint_draft = profile.endpoint.display_uri();
+        self.sync_transport_drafts_from_endpoint(&profile.endpoint);
+        self.driver_params_ui.draft_values.clear();
+        self.driver_params_ui.show_diff_modal = false;
+    }
+
+    fn rebuild_endpoint_from_transport_drafts(&mut self) {
+        let local_port = match &self.profile_draft.endpoint {
+            EndpointUri::Udp { local_port, .. } => *local_port,
+            _ if self.profile_draft.driver_kind.eq_ignore_ascii_case("ruida") => Some(40200),
+            _ => None,
+        };
+        let new_ep = match self.transport_scheme_draft.as_str() {
+            "serial" => {
+                let path = if self.serial_port_draft.trim().is_empty() {
+                    "/dev/ttyUSB0".to_string()
+                } else {
+                    self.serial_port_draft.trim().to_string()
+                };
+                EndpointUri::serial_8n1(path, self.serial_baud_draft.max(1200))
+            }
+            "tcp" => {
+                let host = if self.net_host_draft.trim().is_empty() {
+                    "127.0.0.1".to_string()
+                } else {
+                    self.net_host_draft.trim().to_string()
+                };
+                EndpointUri::Tcp {
+                    host,
+                    port: self.net_port_draft.max(1),
+                }
+            }
+            "usb_bulk" => match &self.profile_draft.endpoint {
+                EndpointUri::UsbBulk { .. } => self.profile_draft.endpoint.clone(),
+                _ => EndpointUri::UsbBulk {
+                    vid: 0x9588,
+                    pid: 0x9899,
+                    serial: None,
+                    interface: 0,
+                    ep_out: None,
+                    ep_in: None,
+                },
+            },
+            "sim" => EndpointUri::Sim {
+                instance_id: self.profile_draft.id.clone(),
+            },
+            _ => {
+                let host = if self.net_host_draft.trim().is_empty() {
+                    "10.1.1.168".to_string()
+                } else {
+                    self.net_host_draft.trim().to_string()
+                };
+                EndpointUri::Udp {
+                    host,
+                    port: self.net_port_draft.max(1),
+                    local_port,
+                }
+            }
+        };
+        self.profile_draft.endpoint = new_ep;
+        self.endpoint_draft = self.profile_draft.endpoint.display_uri();
+    }
+
     pub fn take_pending_extra_action(&mut self) -> Option<RunMachineExtraAction> {
         self.pending_extra_action.take()
     }
@@ -3071,6 +3487,53 @@ impl MachineTabsState {
     }
 }
 
+fn synthesize_fallback_profile(conn: &MachineConnectionView) -> MachineProfile {
+    let parsed_ep = EndpointUri::parse_uri(&conn.endpoint_display).ok();
+    let mut prof = match conn.driver_kind.trim().to_ascii_lowercase().as_str() {
+        "grblhal" => MachineProfile::grblhal_default(
+            &conn.active_profile_id,
+            &conn.active_profile_name,
+            parsed_ep.unwrap_or_else(|| EndpointUri::serial_8n1("/dev/ttyUSB0", 115_200)),
+        ),
+        "ruida" => {
+            let mut p = MachineProfile::ruida_default(
+                &conn.active_profile_id,
+                &conn.active_profile_name,
+                "192.168.1.88",
+                50200,
+            );
+            if let Some(ep) = parsed_ep {
+                p.endpoint = ep;
+            }
+            p
+        }
+        "galvo" => MachineProfile::galvo_default(
+            &conn.active_profile_id,
+            &conn.active_profile_name,
+            parsed_ep.unwrap_or_else(|| EndpointUri::Sim {
+                instance_id: conn.active_profile_id.clone(),
+            }),
+        ),
+        _ => {
+            let mut p = MachineProfile::fscut_default(
+                &conn.active_profile_id,
+                &conn.active_profile_name,
+                "10.1.1.168",
+                502,
+            );
+            p.driver_kind = conn.driver_kind.clone();
+            if let Some(ep) = parsed_ep {
+                p.endpoint = ep;
+            }
+            p
+        }
+    };
+    prof.set_has_height_follower(conn.supports_height_follower);
+    prof.set_has_autofocus(conn.supports_autofocus);
+    prof.set_has_edge_seek(conn.supports_edge_seek);
+    prof
+}
+
 /// Actionable remedy lookup for controller/ledger alarms.
 pub fn alarm_remedy(code: u32, kind: &str, message: &str) -> &'static str {
     let k = kind.to_ascii_lowercase();
@@ -3087,6 +3550,14 @@ pub fn alarm_remedy(code: u32, kind: &str, message: &str) -> &'static str {
         "Release physical E-stop mushroom button, clear the hazard, and press Reset Fault."
     } else if k.contains("follow") || m.contains("capacit") {
         "Inspect cutting nozzle tightness, ceramic ring cleanliness, and RF coaxial cable."
+    } else if m.contains("hard limit") || k.contains("hard_limit") {
+        "Hard limit switch triggered (ALARM:1): jog clear of limit switches, inspect wiring, and re-home ($H)."
+    } else if m.contains("soft limit") || k.contains("soft_limit") {
+        "Soft limit exceeded work envelope (ALARM:2): verify job origin and $130-$132 max travel settings."
+    } else if m.contains("homing fail") || k.contains("homing") {
+        "Homing cycle failed (ALARM:8/9): verify limit switch actuation, pull-off distance ($27), and stepper power."
+    } else if m.contains("probe fail") || k.contains("probe") {
+        "Probe cycle failed (ALARM:4/5): inspect touch probe wiring, pull-up state, and starting clearance."
     } else {
         "Check controller status registers and verify physical interlocks before clearing."
     }
@@ -3164,7 +3635,108 @@ pub fn show_machine_workspace_full(
         )
     });
 
-    // Tab definitions: Tab 4 (1,129-Param Editor) is viewable READ-ONLY in Engineer mode and editable in Service mode!
+    if tabs_state.profile_draft.id != conn.active_profile_id {
+        let fallback = synthesize_fallback_profile(conn);
+        tabs_state.sync_from_profile(&fallback);
+    }
+
+    let len_is_in = tabs_state.units.length.eq_ignore_ascii_case("in");
+    let len_mul = if len_is_in { 1.0 / 25.4 } else { 1.0 };
+    let len_unit = if len_is_in { "in" } else { "mm" };
+
+    // Persistent Active Machine Header Strip ABOVE the Tab 0..5 selector bar
+    egui::Frame::new()
+        .fill(tokens.alt_base)
+        .stroke(Stroke::new(1.0, tokens.border))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(egui::Margin::symmetric(8, 4))
+        .show(ui, |ui| {
+            ui.set_min_width((ui.available_width() - 4.0).max(200.0));
+            ui.horizontal_wrapped(|ui| {
+                let wa = tabs_state.profile_draft.work_area_mm;
+                let bed_summary = if len_is_in {
+                    format!(
+                        "{:.1}×{:.1}×{:.1} {len_unit}",
+                        wa[0] * len_mul,
+                        wa[1] * len_mul,
+                        wa[2] * len_mul
+                    )
+                } else {
+                    format!("{:.0}×{:.0}×{:.0} {len_unit}", wa[0], wa[1], wa[2])
+                };
+                ui.label(
+                    RichText::new(format!("Active Machine: {}", conn.active_profile_name)).strong(),
+                );
+                ui.label(RichText::new("·").weak());
+                ui.label(
+                    RichText::new(tabs_state.profile_draft.driver_badge())
+                        .monospace()
+                        .small(),
+                );
+                ui.label(RichText::new("·").weak());
+                ui.label(
+                    RichText::new(format!(
+                        "{} {:.0} W",
+                        tabs_state.profile_draft.laser_source().label(),
+                        tabs_state.profile_draft.rated_power_w()
+                    ))
+                    .small(),
+                );
+                ui.label(RichText::new("·").weak());
+                ui.label(RichText::new(bed_summary).monospace().small());
+                ui.label(RichText::new("·").weak());
+                if connected {
+                    ui.label(
+                        RichText::new("Connected")
+                            .small()
+                            .strong()
+                            .color(tokens.success),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new("Offline")
+                            .small()
+                            .strong()
+                            .color(tokens.warning),
+                    );
+                }
+
+                let can_add_machine = !profile_switch_locked && mode != UserMode::Operator;
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_enabled_ui(can_add_machine, |ui| {
+                        let mb = ui.menu_button("+ Add Machine v", |ui| {
+                            for (label, dk) in [
+                                ("FSCUT Fiber Cutter", "fscut"),
+                                ("grblHAL G-Code Laser", "grblhal"),
+                                ("Ruida CO2 Laser", "ruida"),
+                                ("Galvo Marker", "galvo"),
+                            ] {
+                                if ui.button(label).clicked() {
+                                    action = Some(RunMachineAction::CreateMachineProfile {
+                                        driver_kind: dk.to_string(),
+                                    });
+                                    ui.close();
+                                }
+                            }
+                        });
+                        mb.response.widget_info(|| {
+                            WidgetInfo::labeled(Role::Button, can_add_machine, "+ Add Machine v")
+                        });
+                    });
+                });
+            });
+        });
+    ui.add_space(4.0);
+
+    let tab4_label = if conn.driver_kind.eq_ignore_ascii_case("fscut") {
+        "Parameters (1,129)".to_string()
+    } else if conn.driver_kind.eq_ignore_ascii_case("grblhal") {
+        "Parameters (GRBL $$)".to_string()
+    } else {
+        format!("Parameters ({})", tabs_state.profile_draft.driver_badge())
+    };
+
+    // Tab definitions: Tab 4 is viewable READ-ONLY in Engineer mode and editable in Service mode!
     let tabs: Vec<(&str, UserMode, bool)> = vec![
         ("Connection", UserMode::Operator, true),
         (
@@ -3174,7 +3746,7 @@ pub fn show_machine_workspace_full(
         ),
         ("Guided setup", UserMode::Operator, true),
         ("Monitors", UserMode::Engineer, true),
-        ("Parameters (1,129)", UserMode::Engineer, true),
+        (tab4_label.as_str(), UserMode::Engineer, true),
         ("Alarms & firmware", UserMode::Operator, true),
     ];
 
@@ -3317,10 +3889,418 @@ pub fn show_machine_workspace_full(
 
                     ui.add_space(8.0);
 
-                    // Endpoint & Network Card
+                    // Transport & Endpoint Card
+                    let transport_editable = !profile_switch_locked;
                     egui::Frame::group(ui.style()).show(ui, |ui| {
                         ui.set_min_width(card_w);
-                        ui.strong("Endpoint & Network");
+                        ui.strong("Transport & Endpoint");
+                        ui.add_space(4.0);
+
+                        let dk = conn.driver_kind.trim().to_ascii_lowercase();
+                        ui.add_enabled_ui(transport_editable, |ui| {
+                            if dk == "grblhal" {
+                                let mut transport_dirty = false;
+                                egui::Grid::new("tab0_grbl_transport_grid")
+                                    .num_columns(2)
+                                    .spacing(vec2(12.0, 6.0))
+                                    .show(ui, |ui| {
+                                        ui.label("Transport:");
+                                        let cur_scheme_lbl = match tabs_state.transport_scheme_draft.as_str() {
+                                            "tcp" => "TCP Socket",
+                                            "sim" => "Simulator",
+                                            _ => "Serial USB",
+                                        };
+                                        let sc_cb = egui::ComboBox::from_id_salt("tab0_grbl_scheme_cb")
+                                            .selected_text(cur_scheme_lbl)
+                                            .show_ui(ui, |ui| {
+                                                for (val, lbl) in [
+                                                    ("serial", "Serial USB"),
+                                                    ("tcp", "TCP Socket"),
+                                                    ("sim", "Simulator"),
+                                                ] {
+                                                    if ui
+                                                        .selectable_value(
+                                                            &mut tabs_state.transport_scheme_draft,
+                                                            val.to_string(),
+                                                            lbl,
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        transport_dirty = true;
+                                                    }
+                                                }
+                                            });
+                                        sc_cb.response.widget_info(|| {
+                                            WidgetInfo::labeled(
+                                                Role::ComboBox,
+                                                transport_editable,
+                                                "Transport scheme",
+                                            )
+                                        });
+                                        ui.end_row();
+
+                                        if tabs_state.transport_scheme_draft == "tcp" {
+                                            ui.label("Controller Host:");
+                                            let hr = ui.add(
+                                                egui::TextEdit::singleline(
+                                                    &mut tabs_state.net_host_draft,
+                                                )
+                                                .desired_width(180.0),
+                                            );
+                                            hr.widget_info(|| {
+                                                WidgetInfo::labeled(
+                                                    Role::TextInput,
+                                                    transport_editable,
+                                                    "Controller IP or host",
+                                                )
+                                            });
+                                            if hr.changed() {
+                                                transport_dirty = true;
+                                            }
+                                            ui.end_row();
+
+                                            ui.label("TCP Port:");
+                                            let pr = ui.add(
+                                                egui::DragValue::new(
+                                                    &mut tabs_state.net_port_draft,
+                                                )
+                                                .range(1..=65535),
+                                            );
+                                            pr.widget_info(|| {
+                                                WidgetInfo::labeled(
+                                                    Role::SpinButton,
+                                                    transport_editable,
+                                                    "Controller port",
+                                                )
+                                            });
+                                            if pr.changed() {
+                                                transport_dirty = true;
+                                            }
+                                            ui.end_row();
+                                        } else if tabs_state.transport_scheme_draft != "sim" {
+                                            ui.label("Serial Port:");
+                                            let sr = ui.add(
+                                                egui::TextEdit::singleline(
+                                                    &mut tabs_state.serial_port_draft,
+                                                )
+                                                .hint_text("/dev/ttyUSB0 or COM3")
+                                                .desired_width(180.0),
+                                            );
+                                            sr.widget_info(|| {
+                                                WidgetInfo::labeled(
+                                                    Role::TextInput,
+                                                    transport_editable,
+                                                    "Serial port",
+                                                )
+                                            });
+                                            if sr.changed() {
+                                                transport_dirty = true;
+                                            }
+                                            ui.end_row();
+
+                                            ui.label("Baud Rate:");
+                                            let bd_cb = egui::ComboBox::from_id_salt("tab0_grbl_baud_cb")
+                                                .selected_text(format!(
+                                                    "{}",
+                                                    tabs_state.serial_baud_draft
+                                                ))
+                                                .show_ui(ui, |ui| {
+                                                    for baud in [
+                                                        9600_u32, 57_600, 115_200, 230_400,
+                                                        460_800, 921_600,
+                                                    ] {
+                                                        if ui
+                                                            .selectable_value(
+                                                                &mut tabs_state.serial_baud_draft,
+                                                                baud,
+                                                                format!("{baud}"),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            transport_dirty = true;
+                                                        }
+                                                    }
+                                                });
+                                            bd_cb.response.widget_info(|| {
+                                                WidgetInfo::labeled(
+                                                    Role::ComboBox,
+                                                    transport_editable,
+                                                    "Serial baud rate",
+                                                )
+                                            });
+                                            ui.end_row();
+                                        }
+                                    });
+                                if transport_dirty {
+                                    tabs_state.rebuild_endpoint_from_transport_drafts();
+                                }
+
+                                ui.horizontal_wrapped(|ui| {
+                                    let specs = driver_parameter_specs(&tabs_state.profile_draft);
+                                    let mut s32_on = specs
+                                        .iter()
+                                        .find(|s| s.key == "$32")
+                                        .map(|s| {
+                                            read_profile_driver_param(&tabs_state.profile_draft, s)
+                                                != "0"
+                                        })
+                                        .unwrap_or(true);
+                                    if ui.checkbox(&mut s32_on, "$32 Laser Mode").changed() {
+                                        write_profile_driver_param(
+                                            &mut tabs_state.profile_draft,
+                                            "$32",
+                                            if s32_on { "1" } else { "0" },
+                                        );
+                                    }
+                                    ui.separator();
+                                    ui.label("Max Laser S ($30):");
+                                    let mut s30_val = specs
+                                        .iter()
+                                        .find(|s| s.key == "$30")
+                                        .and_then(|s| {
+                                            read_profile_driver_param(&tabs_state.profile_draft, s)
+                                                .parse::<f64>()
+                                                .ok()
+                                        })
+                                        .unwrap_or(1000.0);
+                                    let s30_r = ui.add(
+                                        egui::DragValue::new(&mut s30_val)
+                                            .range(1.0..=65535.0)
+                                            .speed(10.0),
+                                    );
+                                    s30_r.widget_info(|| {
+                                        WidgetInfo::labeled(
+                                            Role::SpinButton,
+                                            transport_editable,
+                                            "Max Laser S ($30)",
+                                        )
+                                    });
+                                    if s30_r.changed() {
+                                        write_profile_driver_param(
+                                            &mut tabs_state.profile_draft,
+                                            "$30",
+                                            &format!("{s30_val:.0}"),
+                                        );
+                                    }
+                                });
+                            } else if dk == "galvo" {
+                                let mut transport_dirty = false;
+                                egui::Grid::new("tab0_galvo_transport_grid")
+                                    .num_columns(2)
+                                    .spacing(vec2(12.0, 6.0))
+                                    .show(ui, |ui| {
+                                        ui.label("Transport:");
+                                        let cur_lbl = if tabs_state.transport_scheme_draft == "sim" {
+                                            "Simulator"
+                                        } else {
+                                            "USB Bulk"
+                                        };
+                                        let sc_cb =
+                                            egui::ComboBox::from_id_salt("tab0_galvo_scheme_cb")
+                                                .selected_text(cur_lbl)
+                                                .show_ui(ui, |ui| {
+                                                    for (val, lbl) in [
+                                                        ("usb_bulk", "USB Bulk"),
+                                                        ("sim", "Simulator"),
+                                                    ] {
+                                                        if ui
+                                                            .selectable_value(
+                                                                &mut tabs_state
+                                                                    .transport_scheme_draft,
+                                                                val.to_string(),
+                                                                lbl,
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            transport_dirty = true;
+                                                        }
+                                                    }
+                                                });
+                                        sc_cb.response.widget_info(|| {
+                                            WidgetInfo::labeled(
+                                                Role::ComboBox,
+                                                transport_editable,
+                                                "Transport scheme",
+                                            )
+                                        });
+                                        ui.end_row();
+
+                                        ui.label("Q-Switch Freq (kHz):");
+                                        let specs =
+                                            driver_parameter_specs(&tabs_state.profile_draft);
+                                        let mut qsw = specs
+                                            .iter()
+                                            .find(|s| s.key == "q_switch_khz")
+                                            .and_then(|s| {
+                                                read_profile_driver_param(
+                                                    &tabs_state.profile_draft,
+                                                    s,
+                                                )
+                                                .parse::<f64>()
+                                                .ok()
+                                            })
+                                            .unwrap_or(30.0);
+                                        let qr = ui.add(
+                                            egui::DragValue::new(&mut qsw)
+                                                .range(1.0..=1000.0)
+                                                .speed(1.0)
+                                                .suffix(" kHz"),
+                                        );
+                                        qr.widget_info(|| {
+                                            WidgetInfo::labeled(
+                                                Role::SpinButton,
+                                                transport_editable,
+                                                "Q-Switch frequency (kHz)",
+                                            )
+                                        });
+                                        if qr.changed() {
+                                            write_profile_driver_param(
+                                                &mut tabs_state.profile_draft,
+                                                "q_switch_khz",
+                                                &format!("{qsw:.1}"),
+                                            );
+                                        }
+                                        ui.end_row();
+
+                                        ui.label("DAC Resolution:");
+                                        let mut dac_bits = specs
+                                            .iter()
+                                            .find(|s| s.key == "dac_bits")
+                                            .and_then(|s| {
+                                                read_profile_driver_param(
+                                                    &tabs_state.profile_draft,
+                                                    s,
+                                                )
+                                                .parse::<i64>()
+                                                .ok()
+                                            })
+                                            .unwrap_or(16);
+                                        let dac_cb =
+                                            egui::ComboBox::from_id_salt("tab0_galvo_dac_cb")
+                                                .selected_text(format!("{dac_bits}-bit"))
+                                                .show_ui(ui, |ui| {
+                                                    for (bits, lbl) in [
+                                                        (16_i64, "16-bit (XY2-100)"),
+                                                        (20_i64, "20-bit (SL2-100)"),
+                                                    ] {
+                                                        if ui
+                                                            .selectable_value(
+                                                                &mut dac_bits,
+                                                                bits,
+                                                                lbl,
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            write_profile_driver_param(
+                                                                &mut tabs_state.profile_draft,
+                                                                "dac_bits",
+                                                                &format!("{dac_bits}"),
+                                                            );
+                                                        }
+                                                    }
+                                                });
+                                        dac_cb.response.widget_info(|| {
+                                            WidgetInfo::labeled(
+                                                Role::ComboBox,
+                                                transport_editable,
+                                                "DAC resolution (bits)",
+                                            )
+                                        });
+                                        ui.end_row();
+                                    });
+                                if transport_dirty {
+                                    tabs_state.rebuild_endpoint_from_transport_drafts();
+                                }
+                            } else {
+                                let mut transport_dirty = false;
+                                egui::Grid::new("tab0_net_transport_grid")
+                                    .num_columns(2)
+                                    .spacing(vec2(12.0, 6.0))
+                                    .show(ui, |ui| {
+                                        ui.label("Transport:");
+                                        let cur_lbl =
+                                            match tabs_state.transport_scheme_draft.as_str() {
+                                                "tcp" => "TCP",
+                                                "sim" => "Simulator",
+                                                _ => "UDP",
+                                            };
+                                        let sc_cb =
+                                            egui::ComboBox::from_id_salt("tab0_net_scheme_cb")
+                                                .selected_text(cur_lbl)
+                                                .show_ui(ui, |ui| {
+                                                    for (val, lbl) in [
+                                                        ("udp", "UDP"),
+                                                        ("tcp", "TCP"),
+                                                        ("sim", "Simulator"),
+                                                    ] {
+                                                        if ui
+                                                            .selectable_value(
+                                                                &mut tabs_state
+                                                                    .transport_scheme_draft,
+                                                                val.to_string(),
+                                                                lbl,
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            transport_dirty = true;
+                                                        }
+                                                    }
+                                                });
+                                        sc_cb.response.widget_info(|| {
+                                            WidgetInfo::labeled(
+                                                Role::ComboBox,
+                                                transport_editable,
+                                                "Transport scheme",
+                                            )
+                                        });
+                                        ui.end_row();
+
+                                        if tabs_state.transport_scheme_draft != "sim" {
+                                            ui.label("Controller IP / Host:");
+                                            let hr = ui.add(
+                                                egui::TextEdit::singleline(
+                                                    &mut tabs_state.net_host_draft,
+                                                )
+                                                .desired_width(180.0),
+                                            );
+                                            hr.widget_info(|| {
+                                                WidgetInfo::labeled(
+                                                    Role::TextInput,
+                                                    transport_editable,
+                                                    "Controller IP or host",
+                                                )
+                                            });
+                                            if hr.changed() {
+                                                transport_dirty = true;
+                                            }
+                                            ui.end_row();
+
+                                            ui.label("Port:");
+                                            let pr = ui.add(
+                                                egui::DragValue::new(
+                                                    &mut tabs_state.net_port_draft,
+                                                )
+                                                .range(1..=65535),
+                                            );
+                                            pr.widget_info(|| {
+                                                WidgetInfo::labeled(
+                                                    Role::SpinButton,
+                                                    transport_editable,
+                                                    "Controller port",
+                                                )
+                                            });
+                                            if pr.changed() {
+                                                transport_dirty = true;
+                                            }
+                                            ui.end_row();
+                                        }
+                                    });
+                                if transport_dirty {
+                                    tabs_state.rebuild_endpoint_from_transport_drafts();
+                                }
+                            }
+                        });
+
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
                             ui.label("Endpoint URI:");
@@ -3331,6 +4311,12 @@ pub fn show_machine_workspace_full(
                             ep_r.widget_info(|| {
                                 WidgetInfo::labeled(Role::TextInput, true, "Endpoint URI")
                             });
+                            if ep_r.changed()
+                                && let Ok(parsed) = EndpointUri::parse_uri(&tabs_state.endpoint_draft)
+                            {
+                                tabs_state.profile_draft.endpoint = parsed.clone();
+                                tabs_state.sync_transport_drafts_from_endpoint(&parsed);
+                            }
                             if ui
                                 .button(if connected { "Reconnect" } else { "Connect" })
                                 .clicked()
@@ -3346,7 +4332,14 @@ pub fn show_machine_workspace_full(
                             {
                                 action = Some(RunMachineAction::Disconnect);
                             }
-                            if ui.button("Test Network / Ping").clicked() {
+                            let is_serial = tabs_state.profile_draft.endpoint.scheme() == "serial"
+                                || tabs_state.endpoint_draft.trim().starts_with("serial://");
+                            let ping_lbl = if is_serial {
+                                "Probe Serial / Handshake"
+                            } else {
+                                "Test Network / Ping"
+                            };
+                            if ui.button(ping_lbl).clicked() {
                                 action = Some(RunMachineAction::PingNetcheck);
                             }
                         });
@@ -3356,6 +4349,321 @@ pub fn show_machine_workspace_full(
                                 .small()
                                 .monospace(),
                         );
+                    });
+
+                    ui.add_space(8.0);
+
+                    // Machine Specifications & Hardware Capabilities Card
+                    let specs_editable = mode != UserMode::Operator && !profile_switch_locked;
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.set_min_width(card_w);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.strong("Machine Specifications & Hardware Capabilities");
+                            if mode == UserMode::Operator {
+                                ui.label(
+                                    RichText::new(
+                                        "Read-only in Operator mode (unlock Engineer or Service mode to edit)",
+                                    )
+                                    .small()
+                                    .weak(),
+                                );
+                            }
+                        });
+                        ui.add_space(4.0);
+
+                        ui.add_enabled_ui(specs_editable, |ui| {
+                            egui::Grid::new("tab0_machine_specs_grid")
+                                .num_columns(2)
+                                .spacing(vec2(12.0, 6.0))
+                                .show(ui, |ui| {
+                                    ui.label("Machine name:");
+                                    let nr = ui.add(
+                                        egui::TextEdit::singleline(
+                                            &mut tabs_state.profile_draft.name,
+                                        )
+                                        .desired_width(220.0),
+                                    );
+                                    nr.widget_info(|| {
+                                        WidgetInfo::labeled(
+                                            Role::TextInput,
+                                            specs_editable,
+                                            "Machine name",
+                                        )
+                                    });
+                                    ui.end_row();
+
+                                    ui.label("Laser source:");
+                                    let mut cur_src = tabs_state.profile_draft.laser_source();
+                                    let src_cb =
+                                        egui::ComboBox::from_id_salt("tab0_laser_source_cb")
+                                            .selected_text(cur_src.label())
+                                            .show_ui(ui, |ui| {
+                                                for src in LaserSourceKind::ALL {
+                                                    if ui
+                                                        .selectable_value(
+                                                            &mut cur_src,
+                                                            src,
+                                                            src.label(),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        tabs_state
+                                                            .profile_draft
+                                                            .set_laser_source(cur_src);
+                                                    }
+                                                }
+                                            });
+                                    src_cb.response.widget_info(|| {
+                                        WidgetInfo::labeled(
+                                            Role::ComboBox,
+                                            specs_editable,
+                                            "Laser source",
+                                        )
+                                    });
+                                    ui.end_row();
+
+                                    ui.label("Rated power (W):");
+                                    let mut pwr_w = tabs_state.profile_draft.rated_power_w();
+                                    let pr = ui.add(
+                                        egui::DragValue::new(&mut pwr_w)
+                                            .range(1.0..=60_000.0)
+                                            .speed(10.0)
+                                            .suffix(" W"),
+                                    );
+                                    pr.widget_info(|| {
+                                        WidgetInfo::labeled(
+                                            Role::SpinButton,
+                                            specs_editable,
+                                            "Rated power (W)",
+                                        )
+                                    });
+                                    if pr.changed() {
+                                        tabs_state.profile_draft.set_rated_power_w(pwr_w);
+                                    }
+                                    ui.end_row();
+
+                                    ui.label(format!("Work area ({len_unit}):"));
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (axis_idx, axis_name, drv_key) in [
+                                            (0_usize, "X", "$130"),
+                                            (1_usize, "Y", "$131"),
+                                            (2_usize, "Z", "$132"),
+                                        ] {
+                                            ui.label(format!("{axis_name}:"));
+                                            let mut disp_v =
+                                                tabs_state.profile_draft.work_area_mm[axis_idx]
+                                                    * len_mul;
+                                            let ar = ui.add(
+                                                egui::DragValue::new(&mut disp_v)
+                                                    .range(0.0..=(20_000.0 * len_mul))
+                                                    .speed(1.0 * len_mul)
+                                                    .suffix(format!(" {len_unit}")),
+                                            );
+                                            let a11y = format!("Work area {axis_name} ({len_unit})");
+                                            ar.widget_info(move || {
+                                                WidgetInfo::labeled(
+                                                    Role::SpinButton,
+                                                    specs_editable,
+                                                    a11y.clone(),
+                                                )
+                                            });
+                                            if ar.changed() {
+                                                let mm_v = (disp_v / len_mul).max(0.0);
+                                                tabs_state.profile_draft.work_area_mm[axis_idx] =
+                                                    mm_v;
+                                                if tabs_state
+                                                    .profile_draft
+                                                    .driver_kind
+                                                    .eq_ignore_ascii_case("grblhal")
+                                                {
+                                                    write_profile_driver_param(
+                                                        &mut tabs_state.profile_draft,
+                                                        drv_key,
+                                                        &format!("{mm_v:.1}"),
+                                                    );
+                                                }
+                                                if let KinematicModel::Galvo2d { field_mm, .. }
+                                                | KinematicModel::Galvo3d { field_mm, .. } =
+                                                    &mut tabs_state.profile_draft.kinematics
+                                                {
+                                                    if axis_idx == 0 {
+                                                        field_mm.0 = mm_v;
+                                                    } else if axis_idx == 1 {
+                                                        field_mm.1 = mm_v;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    });
+                                    ui.end_row();
+
+                                    ui.label("Kinematics:");
+                                    let cur_kin_code = match tabs_state.profile_draft.kinematics {
+                                        KinematicModel::CartesianXy => 0_u8,
+                                        KinematicModel::CartesianXyz => 1,
+                                        KinematicModel::Galvo2d { .. }
+                                        | KinematicModel::Galvo3d { .. } => 3,
+                                        _ => 2,
+                                    };
+                                    let kin_labels =
+                                        ["2-Axis XY", "3-Axis XYZ", "4-Axis XYZW", "Galvo 2D"];
+                                    let mut chosen_kin = cur_kin_code;
+                                    let kin_cb =
+                                        egui::ComboBox::from_id_salt("tab0_kinematics_cb")
+                                            .selected_text(kin_labels[cur_kin_code as usize])
+                                            .show_ui(ui, |ui| {
+                                                for (idx, lbl) in kin_labels.iter().enumerate() {
+                                                    if ui
+                                                        .selectable_value(
+                                                            &mut chosen_kin,
+                                                            idx as u8,
+                                                            *lbl,
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        let wa =
+                                                            tabs_state.profile_draft.work_area_mm;
+                                                        match chosen_kin {
+                                                            0 => {
+                                                                tabs_state
+                                                                    .profile_draft
+                                                                    .kinematics =
+                                                                    KinematicModel::CartesianXy;
+                                                                tabs_state
+                                                                    .profile_draft
+                                                                    .set_has_z_axis(false);
+                                                            }
+                                                            1 => {
+                                                                tabs_state
+                                                                    .profile_draft
+                                                                    .kinematics =
+                                                                    KinematicModel::CartesianXyz;
+                                                                tabs_state
+                                                                    .profile_draft
+                                                                    .set_has_z_axis(true);
+                                                            }
+                                                            2 => {
+                                                                tabs_state
+                                                                    .profile_draft
+                                                                    .kinematics =
+                                                                    KinematicModel::CartesianXyzw;
+                                                                tabs_state
+                                                                    .profile_draft
+                                                                    .set_has_z_axis(true);
+                                                            }
+                                                            _ => {
+                                                                tabs_state
+                                                                    .profile_draft
+                                                                    .kinematics =
+                                                                    KinematicModel::Galvo2d {
+                                                                        field_mm: (wa[0], wa[1]),
+                                                                        focal_length_mm: 163.0,
+                                                                    };
+                                                                tabs_state
+                                                                    .profile_draft
+                                                                    .set_has_z_axis(false);
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            });
+                                    kin_cb.response.widget_info(|| {
+                                        WidgetInfo::labeled(
+                                            Role::ComboBox,
+                                            specs_editable,
+                                            "Kinematics",
+                                        )
+                                    });
+                                    ui.end_row();
+                                });
+
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                let mut zf = tabs_state.profile_draft.has_height_follower();
+                                if ui
+                                    .checkbox(&mut zf, "Capacitive Height Follower (ZF)")
+                                    .changed()
+                                {
+                                    tabs_state.profile_draft.set_has_height_follower(zf);
+                                }
+                                let mut af = tabs_state.profile_draft.has_autofocus();
+                                if ui.checkbox(&mut af, "Motorized Autofocus (AF)").changed() {
+                                    tabs_state.profile_draft.set_has_autofocus(af);
+                                }
+                                let mut es = tabs_state.profile_draft.has_edge_seek();
+                                if ui.checkbox(&mut es, "Capacitive Edge Seek").changed() {
+                                    tabs_state.profile_draft.set_has_edge_seek(es);
+                                }
+                                let mut gas = tabs_state.profile_draft.has_assist_gas();
+                                if ui.checkbox(&mut gas, "Assist Gas / Air Assist").changed() {
+                                    tabs_state.profile_draft.set_has_assist_gas(gas);
+                                }
+                            });
+                        });
+
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            let save_r = ui
+                                .add_enabled(
+                                    specs_editable,
+                                    egui::Button::new(
+                                        RichText::new("Save Machine Profile").strong(),
+                                    ),
+                                )
+                                .on_disabled_hover_text(
+                                    "Unlock Engineer/Service mode and disarm machine to save profile",
+                                );
+                            save_r.widget_info(|| {
+                                WidgetInfo::labeled(
+                                    Role::Button,
+                                    specs_editable,
+                                    "Save Machine Profile",
+                                )
+                            });
+                            if save_r.clicked() {
+                                action = Some(RunMachineAction::SaveMachineProfile(
+                                    tabs_state.profile_draft.clone(),
+                                ));
+                            }
+
+                            let dup_r = ui
+                                .add_enabled(
+                                    specs_editable,
+                                    egui::Button::new("Duplicate Profile"),
+                                )
+                                .on_disabled_hover_text(
+                                    "Unlock Engineer/Service mode and disarm machine to duplicate profile",
+                                );
+                            dup_r.widget_info(|| {
+                                WidgetInfo::labeled(
+                                    Role::Button,
+                                    specs_editable,
+                                    "Duplicate Profile",
+                                )
+                            });
+                            if dup_r.clicked() {
+                                action = Some(RunMachineAction::DuplicateMachineProfile(
+                                    tabs_state.profile_draft.id.clone(),
+                                ));
+                            }
+
+                            let can_del = specs_editable && conn.profiles.len() > 1;
+                            let del_r = ui
+                                .add_enabled(can_del, egui::Button::new("Delete Profile"))
+                                .on_disabled_hover_text(if conn.profiles.len() <= 1 {
+                                    "At least one machine profile must remain configured"
+                                } else {
+                                    "Unlock Engineer/Service mode and disarm machine to delete profile"
+                                });
+                            del_r.widget_info(|| {
+                                WidgetInfo::labeled(Role::Button, can_del, "Delete Profile")
+                            });
+                            if del_r.clicked() {
+                                action = Some(RunMachineAction::DeleteMachineProfile(
+                                    tabs_state.profile_draft.id.clone(),
+                                ));
+                            }
+                        });
                     });
                 });
         }
@@ -3387,27 +4695,50 @@ pub fn show_machine_workspace_full(
                 }
 
                 // Homing row
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("Home All").clicked() {
-                        action = Some(RunMachineAction::HomeAxis("all".to_string()));
-                    }
-                    for ax in ["X", "Y", "Z"] {
-                        if ui.button(format!("Home {ax}")).clicked() {
-                            action = Some(RunMachineAction::HomeAxis(ax.to_string()));
+                if !conn.supports_homing {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("Active machine kinematics do not use homing switches.")
+                                .weak(),
+                        );
+                        if ui.button("Set Origin").clicked() {
+                            action = Some(RunMachineAction::SetOrigin);
                         }
-                    }
-                    if ui.button("Set Origin").clicked() {
-                        action = Some(RunMachineAction::SetOrigin);
-                    }
-                    if ui.button("Return to Origin").clicked() {
-                        action = Some(RunMachineAction::GoOrigin);
-                    }
-                    ui.label(
-                        RichText::new(if homed { "[Homed]" } else { "[Not homed]" })
-                            .small()
-                            .strong(),
-                    );
-                });
+                        if ui.button("Return to Origin").clicked() {
+                            action = Some(RunMachineAction::GoOrigin);
+                        }
+                    });
+                } else {
+                    let homeable_axes: Vec<String> = tabs_state
+                        .profile_draft
+                        .default_capabilities()
+                        .axes
+                        .into_iter()
+                        .filter(|a| a.can_home)
+                        .map(|a| a.name)
+                        .collect();
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Home All").clicked() {
+                            action = Some(RunMachineAction::HomeAxis("all".to_string()));
+                        }
+                        for ax in &homeable_axes {
+                            if ui.button(format!("Home {ax}")).clicked() {
+                                action = Some(RunMachineAction::HomeAxis(ax.clone()));
+                            }
+                        }
+                        if ui.button("Set Origin").clicked() {
+                            action = Some(RunMachineAction::SetOrigin);
+                        }
+                        if ui.button("Return to Origin").clicked() {
+                            action = Some(RunMachineAction::GoOrigin);
+                        }
+                        ui.label(
+                            RichText::new(if homed { "[Homed]" } else { "[Not homed]" })
+                                .small()
+                                .strong(),
+                        );
+                    });
+                }
                 ui.separator();
 
                 ui.horizontal_top(|ui| {
@@ -3481,9 +4812,15 @@ pub fn show_machine_workspace_full(
                     .or_insert([0.0, 0.0]);
                 ui.horizontal(|ui| {
                     ui.label("Offset X:");
-                    ui.add(egui::DragValue::new(&mut entry[0]).speed(0.5).suffix(" mm"));
+                    let ox_r = ui.add(egui::DragValue::new(&mut entry[0]).speed(0.5).suffix(" mm"));
+                    ox_r.widget_info(|| {
+                        WidgetInfo::labeled(Role::SpinButton, true, "Coordinate offset X (mm)")
+                    });
                     ui.label("Offset Y:");
-                    ui.add(egui::DragValue::new(&mut entry[1]).speed(0.5).suffix(" mm"));
+                    let oy_r = ui.add(egui::DragValue::new(&mut entry[1]).speed(0.5).suffix(" mm"));
+                    oy_r.widget_info(|| {
+                        WidgetInfo::labeled(Role::SpinButton, true, "Coordinate offset Y (mm)")
+                    });
                     if ui.button("Apply Offset").clicked() {
                         action = Some(RunMachineAction::SelectCoordSystem {
                             id: cur_id,
@@ -3513,52 +4850,96 @@ pub fn show_machine_workspace_full(
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = gap;
                             for &kind in row {
-                                if ui
-                                    .add(
-                                        egui::Button::new(RichText::new(kind.title()).strong())
-                                            .min_size(vec2(card_w, 56.0)),
+                                let (supported, reason) = match kind {
+                                    WizardKind::FollowerCal => (
+                                        conn.supports_height_follower,
+                                        "Requires Capacitive Height Follower (ZF)",
+                                    ),
+                                    WizardKind::EdgeSeek => (
+                                        conn.supports_edge_seek,
+                                        "Requires Capacitive Sheet Edge-Seek Probe",
+                                    ),
+                                    WizardKind::FocusHome => (
+                                        conn.supports_autofocus,
+                                        "Requires Motorized Autofocus (AF)",
+                                    ),
+                                    WizardKind::Commissioning
+                                    | WizardKind::LaserTest
+                                    | WizardKind::SettingsImport => (true, ""),
+                                };
+                                let btn_lbl = if supported {
+                                    RichText::new(kind.title()).strong()
+                                } else {
+                                    RichText::new(format!("{}\n({reason})", kind.title())).weak()
+                                };
+                                let resp = ui
+                                    .add_enabled(
+                                        supported,
+                                        egui::Button::new(btn_lbl).min_size(vec2(card_w, 56.0)),
                                     )
-                                    .clicked()
-                                {
+                                    .on_disabled_hover_text(reason);
+                                let a11y_title = kind.title().to_string();
+                                resp.widget_info(move || {
+                                    WidgetInfo::labeled(Role::Button, supported, a11y_title.clone())
+                                });
+                                if resp.clicked() {
                                     action = Some(RunMachineAction::OpenWizard(kind));
                                 }
                             }
                         });
                         ui.add_space(8.0);
                     }
-                    ui.separator();
-                    ui.strong("Capacitive Edge-Seek Modes");
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        for (idx, &(_, label)) in EDGE_SEEK_MODES.iter().enumerate() {
-                            if ui
-                                .selectable_label(tabs_state.edge_seek_mode == idx, label)
-                                .clicked()
-                            {
-                                tabs_state.edge_seek_mode = idx;
-                                action = Some(RunMachineAction::OpenWizard(WizardKind::EdgeSeek));
+                    if conn.supports_edge_seek {
+                        ui.separator();
+                        ui.strong("Capacitive Edge-Seek Modes");
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            for (idx, &(_, label)) in EDGE_SEEK_MODES.iter().enumerate() {
+                                if ui
+                                    .selectable_label(tabs_state.edge_seek_mode == idx, label)
+                                    .clicked()
+                                {
+                                    tabs_state.edge_seek_mode = idx;
+                                    action =
+                                        Some(RunMachineAction::OpenWizard(WizardKind::EdgeSeek));
+                                }
                             }
-                        }
-                    });
+                        });
+                    }
                 });
         }
 
         // Tab 3 — Live Hardware Monitors (Controller / ZF / AF / EC / Safety I/O)
         3 => {
             ui.heading("Live Hardware Monitors");
+            let is_fscut_driver = conn.driver_kind.eq_ignore_ascii_case("fscut");
+            let mut visible_monitors: Vec<(MonitorTab, &'static str)> =
+                vec![(MonitorTab::Controller, "Controller")];
+            if conn.supports_height_follower {
+                visible_monitors.push((MonitorTab::ZfFollower, "ZF (Follower)"));
+            }
+            if conn.supports_autofocus {
+                visible_monitors.push((MonitorTab::AfAutofocus, "AF (Autofocus)"));
+            }
+            if is_fscut_driver {
+                visible_monitors.push((MonitorTab::EcEthercat, "EC (EtherCAT)"));
+            }
+            visible_monitors.push((MonitorTab::SafetyIo, "Safety I/O"));
+
+            if !visible_monitors
+                .iter()
+                .any(|(t, _)| *t == tabs_state.monitor_tab)
+            {
+                tabs_state.monitor_tab = MonitorTab::Controller;
+            }
+
             ui.horizontal_wrapped(|ui| {
-                for (tab, lbl) in [
-                    (MonitorTab::Controller, "Controller"),
-                    (MonitorTab::ZfFollower, "ZF (Follower)"),
-                    (MonitorTab::AfAutofocus, "AF (Autofocus)"),
-                    (MonitorTab::EcEthercat, "EC (EtherCAT)"),
-                    (MonitorTab::SafetyIo, "Safety I/O"),
-                ] {
+                for (tab, lbl) in &visible_monitors {
                     if ui
-                        .selectable_label(tabs_state.monitor_tab == tab, lbl)
+                        .selectable_label(tabs_state.monitor_tab == *tab, *lbl)
                         .clicked()
                     {
-                        tabs_state.monitor_tab = tab;
+                        tabs_state.monitor_tab = *tab;
                     }
                 }
             });
@@ -3615,88 +4996,254 @@ pub fn show_machine_workspace_full(
 
                     match tabs_state.monitor_tab {
                         MonitorTab::Controller => {
-                            egui::ScrollArea::horizontal()
-                                .id_salt("monitor_axes_hscroll")
-                                .show(ui, |ui| {
-                                    egui::Grid::new("monitor_axes_grid")
-                                        .num_columns(4)
-                                        .striped(true)
-                                        .spacing(vec2(16.0, 4.0))
-                                        .show(ui, |ui| {
-                                            ui.strong("Axis");
-                                            ui.strong("Position (mm)");
-                                            ui.strong("Velocity");
-                                            ui.strong("Servo");
-                                            ui.end_row();
-                                            for (idx, &ax) in AXIS_NAMES.iter().enumerate() {
-                                                let pos = match idx {
-                                                    0 => head_xyz[0],
-                                                    1 | 2 => head_xyz[1],
-                                                    4 => head_xyz[2],
-                                                    _ => 0.0,
-                                                };
-                                                ui.label(ax);
-                                                if connected {
-                                                    ui.label(
-                                                        RichText::new(format!("{pos:.3}"))
-                                                            .monospace(),
-                                                    );
-                                                    let v = if idx <= 2 {
-                                                        tabs_state.live_speed_mm_s * spd_mul
-                                                    } else {
-                                                        0.0
+                            if is_fscut_driver {
+                                egui::ScrollArea::horizontal()
+                                    .id_salt("monitor_axes_hscroll")
+                                    .show(ui, |ui| {
+                                        egui::Grid::new("monitor_axes_grid")
+                                            .num_columns(4)
+                                            .striped(true)
+                                            .spacing(vec2(16.0, 4.0))
+                                            .show(ui, |ui| {
+                                                ui.strong("Axis");
+                                                ui.strong("Position (mm)");
+                                                ui.strong("Velocity");
+                                                ui.strong("Servo");
+                                                ui.end_row();
+                                                for (idx, &ax) in AXIS_NAMES.iter().enumerate() {
+                                                    let pos = match idx {
+                                                        0 => head_xyz[0],
+                                                        1 | 2 => head_xyz[1],
+                                                        4 => head_xyz[2],
+                                                        _ => 0.0,
                                                     };
-                                                    ui.label(
-                                                        RichText::new(format!("{v:.1} {spd_unit}"))
+                                                    ui.label(ax);
+                                                    if connected {
+                                                        ui.label(
+                                                            RichText::new(format!("{pos:.3}"))
+                                                                .monospace(),
+                                                        );
+                                                        let v = if idx <= 2 {
+                                                            tabs_state.live_speed_mm_s * spd_mul
+                                                        } else {
+                                                            0.0
+                                                        };
+                                                        ui.label(
+                                                            RichText::new(format!(
+                                                                "{v:.1} {spd_unit}"
+                                                            ))
                                                             .monospace(),
-                                                    );
-                                                    ui.label(if is_faulted {
-                                                        RichText::new("FAULT").color(fault_col)
-                                                    } else if homed {
-                                                        RichText::new("OP / Homed").color(ok_col)
+                                                        );
+                                                        ui.label(if is_faulted {
+                                                            RichText::new("FAULT").color(fault_col)
+                                                        } else if homed {
+                                                            RichText::new("OP / Homed")
+                                                                .color(ok_col)
+                                                        } else {
+                                                            RichText::new("Idle (not homed)")
+                                                                .color(offline_col)
+                                                        });
                                                     } else {
-                                                        RichText::new("Idle (not homed)")
-                                                            .color(offline_col)
-                                                    });
-                                                } else {
-                                                    ui.label(RichText::new("—").monospace().weak());
-                                                    ui.label(RichText::new("—").monospace().weak());
-                                                    ui.label(RichText::new("—").weak());
+                                                        ui.label(
+                                                            RichText::new("—").monospace().weak(),
+                                                        );
+                                                        ui.label(
+                                                            RichText::new("—").monospace().weak(),
+                                                        );
+                                                        ui.label(RichText::new("—").weak());
+                                                    }
+                                                    ui.end_row();
                                                 }
+                                            });
+                                    });
+                                ui.add_space(8.0);
+                                egui::ScrollArea::horizontal()
+                                    .id_salt("monitor_ro_regs_hscroll")
+                                    .show(ui, |ui| {
+                                        egui::Grid::new("monitor_ro_regs_grid")
+                                            .num_columns(3)
+                                            .striped(true)
+                                            .spacing(vec2(16.0, 4.0))
+                                            .show(ui, |ui| {
+                                                ui.strong("Register");
+                                                ui.strong("Label");
+                                                ui.strong("Value");
                                                 ui.end_row();
-                                            }
-                                        });
-                                });
-                            ui.add_space(8.0);
-                            egui::ScrollArea::horizontal()
-                                .id_salt("monitor_ro_regs_hscroll")
-                                .show(ui, |ui| {
-                                    egui::Grid::new("monitor_ro_regs_grid")
-                                        .num_columns(3)
-                                        .striped(true)
-                                        .spacing(vec2(16.0, 4.0))
-                                        .show(ui, |ui| {
-                                            ui.strong("Register");
-                                            ui.strong("Label");
-                                            ui.strong("Value");
-                                            ui.end_row();
-                                            for i in 0..8.min(RO_KEYS.len()) {
-                                                ui.label(
-                                                    RichText::new(RO_KEYS[i]).monospace().small(),
-                                                );
-                                                ui.label(RO_EN[i]);
-                                                ui.label(
-                                                    RichText::new(if connected {
-                                                        "0"
+                                                for i in 0..8.min(RO_KEYS.len()) {
+                                                    ui.label(
+                                                        RichText::new(RO_KEYS[i])
+                                                            .monospace()
+                                                            .small(),
+                                                    );
+                                                    ui.label(RO_EN[i]);
+                                                    ui.label(
+                                                        RichText::new(if connected {
+                                                            "0"
+                                                        } else {
+                                                            "—"
+                                                        })
+                                                        .monospace(),
+                                                    );
+                                                    ui.end_row();
+                                                }
+                                            });
+                                    });
+                            } else {
+                                let caps = tabs_state.profile_draft.default_capabilities();
+                                egui::ScrollArea::horizontal()
+                                    .id_salt("monitor_driver_axes_hscroll")
+                                    .show(ui, |ui| {
+                                        egui::Grid::new("monitor_driver_axes_grid")
+                                            .num_columns(5)
+                                            .striped(true)
+                                            .spacing(vec2(16.0, 4.0))
+                                            .show(ui, |ui| {
+                                                ui.strong("Axis");
+                                                ui.strong("Position (mm)");
+                                                ui.strong("Travel Envelope");
+                                                ui.strong("Velocity");
+                                                ui.strong("State");
+                                                ui.end_row();
+                                                for ax in &caps.axes {
+                                                    let pos = match ax.name.as_str() {
+                                                        "X" => head_xyz[0],
+                                                        "Y" => head_xyz[1],
+                                                        "Z" => head_xyz[2],
+                                                        _ => 0.0,
+                                                    };
+                                                    ui.label(RichText::new(&ax.name).strong());
+                                                    if connected {
+                                                        ui.label(
+                                                            RichText::new(format!("{pos:.3}"))
+                                                                .monospace(),
+                                                        );
                                                     } else {
-                                                        "—"
-                                                    })
-                                                    .monospace(),
-                                                );
-                                                ui.end_row();
-                                            }
-                                        });
-                                });
+                                                        ui.label(
+                                                            RichText::new("—").monospace().weak(),
+                                                        );
+                                                    }
+                                                    let lim_txt = format!(
+                                                        "{:.0}..{:.0} {}",
+                                                        ax.min_limit.unwrap_or(0.0),
+                                                        ax.max_limit.unwrap_or(0.0),
+                                                        ax.unit
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(lim_txt).monospace().small(),
+                                                    );
+                                                    if connected {
+                                                        let v = if ax.name == "X" || ax.name == "Y"
+                                                        {
+                                                            tabs_state.live_speed_mm_s * spd_mul
+                                                        } else {
+                                                            0.0
+                                                        };
+                                                        ui.label(
+                                                            RichText::new(format!(
+                                                                "{v:.1} {spd_unit}"
+                                                            ))
+                                                            .monospace(),
+                                                        );
+                                                        ui.label(if is_faulted {
+                                                            RichText::new("ALARM / FAULT")
+                                                                .color(fault_col)
+                                                        } else if !conn.supports_homing || homed {
+                                                            RichText::new("Ready").color(ok_col)
+                                                        } else {
+                                                            RichText::new("Un-homed")
+                                                                .color(offline_col)
+                                                        });
+                                                    } else {
+                                                        ui.label(
+                                                            RichText::new("—").monospace().weak(),
+                                                        );
+                                                        ui.label(RichText::new("—").weak());
+                                                    }
+                                                    ui.end_row();
+                                                }
+                                            });
+                                    });
+                                ui.add_space(8.0);
+                                let dspecs = driver_parameter_specs(&tabs_state.profile_draft);
+                                let s32_txt = dspecs
+                                    .iter()
+                                    .find(|s| s.key == "$32")
+                                    .map(|s| {
+                                        if read_profile_driver_param(&tabs_state.profile_draft, s)
+                                            != "0"
+                                        {
+                                            "Enabled ($32=1)".to_string()
+                                        } else {
+                                            "Disabled ($32=0)".to_string()
+                                        }
+                                    })
+                                    .unwrap_or_else(|| "N/A".to_string());
+                                let s30_txt = dspecs
+                                    .iter()
+                                    .find(|s| s.key == "$30")
+                                    .map(|s| read_profile_driver_param(&tabs_state.profile_draft, s))
+                                    .unwrap_or_else(|| "—".to_string());
+                                let buf_txt = match &conn.buffer_bound {
+                                    BufferBoundModel::PlannerLookaheadCap {
+                                        default_ms,
+                                        rx_bytes,
+                                    } => format!("{default_ms} ms lookahead · {rx_bytes} B RX"),
+                                    BufferBoundModel::BoundedFifoMs { default_ms, .. } => {
+                                        format!("{default_ms} ms FIFO")
+                                    }
+                                    BufferBoundModel::AutonomousSpool { .. } => {
+                                        "Autonomous controller spool".to_string()
+                                    }
+                                    BufferBoundModel::ScanListChunk {
+                                        max_vectors_per_chunk,
+                                        max_chunk_ms,
+                                    } => format!(
+                                        "{max_vectors_per_chunk} vectors · {max_chunk_ms} ms"
+                                    ),
+                                };
+                                egui::Grid::new("monitor_driver_status_grid")
+                                    .num_columns(2)
+                                    .striped(true)
+                                    .spacing(vec2(18.0, 4.0))
+                                    .show(ui, |ui| {
+                                        ui.strong("Driver");
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} ({})",
+                                                tabs_state.profile_draft.driver_badge(),
+                                                conn.driver_kind
+                                            ))
+                                            .monospace(),
+                                        );
+                                        ui.end_row();
+                                        ui.strong("Execution Mode");
+                                        ui.label(
+                                            RichText::new(format!("{:?}", conn.paradigm))
+                                                .monospace()
+                                                .small(),
+                                        );
+                                        ui.end_row();
+                                        if conn.driver_kind.eq_ignore_ascii_case("grblhal") {
+                                            ui.strong("Laser Mode ($32)");
+                                            ui.label(RichText::new(s32_txt).monospace());
+                                            ui.end_row();
+                                            ui.strong("Max S ($30)");
+                                            ui.label(RichText::new(s30_txt).monospace());
+                                            ui.end_row();
+                                        } else {
+                                            ui.strong("Laser Source");
+                                            ui.label(format!(
+                                                "{} · {:.0} W",
+                                                tabs_state.profile_draft.laser_source().label(),
+                                                tabs_state.profile_draft.rated_power_w()
+                                            ));
+                                            ui.end_row();
+                                        }
+                                        ui.strong("Planner / RX Buffer");
+                                        ui.label(RichText::new(buf_txt).monospace());
+                                        ui.end_row();
+                                    });
+                            }
                         }
                         MonitorTab::ZfFollower => {
                             if !conn.supports_height_follower {
@@ -3809,69 +5356,180 @@ pub fn show_machine_workspace_full(
                                 });
                         }
                         MonitorTab::SafetyIo => {
-                            egui::Grid::new("safety_io_monitor_grid")
-                                .num_columns(2)
-                                .striped(true)
-                                .spacing(vec2(18.0, 4.0))
-                                .show(ui, |ui| {
-                                    let rows: [(&str, &str, Color32); 5] = if !connected {
-                                        [
-                                            ("E-Stop loop", "—", tokens.muted),
-                                            ("Door Interlock", "—", tokens.muted),
-                                            ("Chiller OK", "—", tokens.muted),
-                                            ("Gas Pressure OK", "—", tokens.muted),
-                                            ("Laser Ready", "—", tokens.muted),
-                                        ]
-                                    } else if is_faulted {
-                                        [
-                                            ("E-Stop loop", "FAULT / TRIPPED", fault_col),
-                                            ("Door Interlock", "FAULT / TRIPPED", fault_col),
-                                            ("Chiller OK", "Check interlock", fault_col),
-                                            ("Gas Pressure OK", "Check supply", fault_col),
-                                            ("Laser Ready", "Inhibited (fault)", fault_col),
-                                        ]
-                                    } else {
-                                        let ready_txt = if tabs_state.live_laser_firing {
-                                            "EMITTING"
-                                        } else if is_armed {
-                                            "Armed (beam off)"
+                            if is_fscut_driver {
+                                egui::Grid::new("safety_io_monitor_grid")
+                                    .num_columns(2)
+                                    .striped(true)
+                                    .spacing(vec2(18.0, 4.0))
+                                    .show(ui, |ui| {
+                                        let rows: [(&str, &str, Color32); 5] = if !connected {
+                                            [
+                                                ("E-Stop loop", "—", tokens.muted),
+                                                ("Door Interlock", "—", tokens.muted),
+                                                ("Chiller OK", "—", tokens.muted),
+                                                ("Gas Pressure OK", "—", tokens.muted),
+                                                ("Laser Ready", "—", tokens.muted),
+                                            ]
+                                        } else if is_faulted {
+                                            [
+                                                ("E-Stop loop", "FAULT / TRIPPED", fault_col),
+                                                ("Door Interlock", "FAULT / TRIPPED", fault_col),
+                                                ("Chiller OK", "Check interlock", fault_col),
+                                                ("Gas Pressure OK", "Check supply", fault_col),
+                                                ("Laser Ready", "Inhibited (fault)", fault_col),
+                                            ]
                                         } else {
-                                            "Ready (disarmed)"
+                                            let ready_txt = if tabs_state.live_laser_firing {
+                                                "EMITTING"
+                                            } else if is_armed {
+                                                "Armed (beam off)"
+                                            } else {
+                                                "Ready (disarmed)"
+                                            };
+                                            let ready_col = if tabs_state.live_laser_firing {
+                                                fault_col
+                                            } else if is_armed {
+                                                offline_col
+                                            } else {
+                                                ok_col
+                                            };
+                                            [
+                                                ("E-Stop loop", "OK (closed)", ok_col),
+                                                ("Door Interlock", "OK (closed)", ok_col),
+                                                ("Chiller OK", "Nominal", ok_col),
+                                                ("Gas Pressure OK", "Nominal", ok_col),
+                                                ("Laser Ready", ready_txt, ready_col),
+                                            ]
                                         };
-                                        let ready_col = if tabs_state.live_laser_firing {
-                                            fault_col
-                                        } else if is_armed {
-                                            offline_col
-                                        } else {
-                                            ok_col
-                                        };
-                                        [
-                                            ("E-Stop loop", "OK (closed)", ok_col),
-                                            ("Door Interlock", "OK (closed)", ok_col),
-                                            ("Chiller OK", "Nominal", ok_col),
-                                            ("Gas Pressure OK", "Nominal", ok_col),
-                                            ("Laser Ready", ready_txt, ready_col),
-                                        ]
-                                    };
-                                    for (name, status, col) in rows {
-                                        ui.strong(name);
-                                        ui.label(RichText::new(status).color(col));
+                                        for (name, status, col) in rows {
+                                            ui.strong(name);
+                                            ui.label(RichText::new(status).color(col));
+                                            ui.end_row();
+                                        }
+                                    });
+                            } else {
+                                ui.strong("Hardware Interlock Bindings");
+                                egui::Grid::new("driver_interlocks_grid")
+                                    .num_columns(4)
+                                    .striped(true)
+                                    .spacing(vec2(16.0, 4.0))
+                                    .show(ui, |ui| {
+                                        ui.strong("Interlock");
+                                        ui.strong("Source");
+                                        ui.strong("Policy");
+                                        ui.strong("Status");
                                         ui.end_row();
-                                    }
-                                });
+                                        if tabs_state.profile_draft.interlock_bindings.is_empty() {
+                                            ui.label("estop");
+                                            ui.label(RichText::new("host:halt").monospace());
+                                            ui.label("Latching");
+                                            ui.label(if !connected {
+                                                RichText::new("—").weak()
+                                            } else if is_faulted {
+                                                RichText::new("TRIPPED").color(fault_col)
+                                            } else {
+                                                RichText::new("OK").color(ok_col)
+                                            });
+                                            ui.end_row();
+                                        } else {
+                                            for b in &tabs_state.profile_draft.interlock_bindings {
+                                                ui.label(RichText::new(&b.name).strong());
+                                                ui.label(
+                                                    RichText::new(&b.source).monospace().small(),
+                                                );
+                                                let pol = format!(
+                                                    "{} · {}",
+                                                    if b.active_low {
+                                                        "Active-Low"
+                                                    } else {
+                                                        "Active-High"
+                                                    },
+                                                    if b.latching {
+                                                        "Latching"
+                                                    } else {
+                                                        "Non-latching"
+                                                    }
+                                                );
+                                                ui.label(RichText::new(pol).small());
+                                                ui.label(if !connected {
+                                                    RichText::new("—").weak()
+                                                } else if is_faulted {
+                                                    RichText::new("FAULT / TRIPPED")
+                                                        .color(fault_col)
+                                                } else {
+                                                    RichText::new("OK (closed)").color(ok_col)
+                                                });
+                                                ui.end_row();
+                                            }
+                                        }
+                                    });
+                                ui.add_space(8.0);
+                                ui.strong("Mapped Controller I/O Channels");
+                                let caps = tabs_state.profile_draft.default_capabilities();
+                                egui::Grid::new("driver_io_points_grid")
+                                    .num_columns(4)
+                                    .striped(true)
+                                    .spacing(vec2(16.0, 4.0))
+                                    .show(ui, |ui| {
+                                        ui.strong("Signal");
+                                        ui.strong("Channel");
+                                        ui.strong("Safety Class");
+                                        ui.strong("State");
+                                        ui.end_row();
+                                        for io in &caps.io_points {
+                                            ui.label(&io.label);
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{} (#{})",
+                                                    io.logical_name, io.hardware_id
+                                                ))
+                                                .monospace()
+                                                .small(),
+                                            );
+                                            ui.label(if io.guarded_emission {
+                                                RichText::new("Guarded Emission")
+                                                    .small()
+                                                    .color(offline_col)
+                                            } else {
+                                                RichText::new("Auxiliary Output").small().weak()
+                                            });
+                                            ui.label(if !connected {
+                                                RichText::new("—").weak()
+                                            } else if io.guarded_emission
+                                                && tabs_state.live_laser_firing
+                                            {
+                                                RichText::new("EMITTING").color(fault_col)
+                                            } else if io.guarded_emission && is_armed {
+                                                RichText::new("Armed (gated off)")
+                                                    .color(offline_col)
+                                            } else {
+                                                RichText::new("Safe / Off").color(ok_col)
+                                            });
+                                            ui.end_row();
+                                        }
+                                    });
+                            }
                         }
                     }
                 });
         }
 
-        // Tab 4 — Full 1,129-Parameter Editor
+        // Tab 4 — Adaptive Parameter Editor (1,129 FSCUT vs Driver-Specific Catalog)
         4 => {
-            if let Some(act) = tabs_state.params.show(ui, mode) {
+            if conn.driver_kind.eq_ignore_ascii_case("fscut") {
+                if let Some(act) = tabs_state.params.show(ui, mode) {
+                    action = Some(act);
+                }
+                if tabs_state.params.take_pending_read_from_controller() {
+                    tabs_state.pending_extra_action =
+                        Some(RunMachineExtraAction::ReadParamsFromController);
+                }
+            } else if let Some(act) =
+                tabs_state
+                    .driver_params_ui
+                    .show(ui, &mut tabs_state.profile_draft, mode)
+            {
                 action = Some(act);
-            }
-            if tabs_state.params.take_pending_read_from_controller() {
-                tabs_state.pending_extra_action =
-                    Some(RunMachineExtraAction::ReadParamsFromController);
             }
         }
 

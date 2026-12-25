@@ -21,7 +21,10 @@ use egui::{Color32, CornerRadius, RichText, Role, Stroke, WidgetInfo, vec2};
 use rslaser_canvas::{
     CadCanvasState, CanvasMode, CanvasTool, CraftPickKind, DrawToolKind, EditPickKind,
 };
-use rslaser_hal::{BufferBoundModel, ExecutionParadigm, MachineCapabilities, MachineProfile};
+use rslaser_hal::{
+    AxisDescriptor, BufferBoundModel, ExecutionParadigm, IoDescriptor, LaserSourceKind,
+    MachineCapabilities, MachineProfile,
+};
 use rslaser_model::Document;
 use rslaser_nest::NestJob;
 use rslaser_services::plugin_manager::{ActiveSlotContribution, PluginManager};
@@ -125,6 +128,34 @@ impl Default for ReportWorkspace {
     }
 }
 
+/// Summary descriptor for a configured [`MachineProfile`] exposed to shell switchers and tabs.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MachineProfileSummary {
+    pub id: String,
+    pub name: String,
+    pub driver_kind: String,
+    pub driver_badge: String,
+    pub laser_label: String,
+    pub rated_power_w: f64,
+    pub work_area_mm: [f64; 3],
+    pub endpoint_display: String,
+}
+
+impl MachineProfileSummary {
+    pub fn from_profile(profile: &MachineProfile) -> Self {
+        Self {
+            id: profile.id.clone(),
+            name: profile.name.clone(),
+            driver_kind: profile.driver_kind.clone(),
+            driver_badge: profile.driver_badge().to_string(),
+            laser_label: profile.laser_source().label().to_string(),
+            rated_power_w: profile.rated_power_w(),
+            work_area_mm: profile.work_area_mm,
+            endpoint_display: profile.endpoint.display_uri(),
+        }
+    }
+}
+
 /// Read-only view model rendered in `Machine -> Connection` and used to adapt tabs/monitors
 /// to the active machine's [`MachineCapabilities`].
 #[derive(Debug, Clone)]
@@ -132,6 +163,12 @@ pub struct MachineConnectionView {
     pub active_profile_id: String,
     pub active_profile_name: String,
     pub driver_kind: String,
+    pub driver_badge: String,
+    pub laser_source: LaserSourceKind,
+    pub rated_power_w: f64,
+    pub work_area_mm: [f64; 3],
+    pub has_assist_gas: bool,
+    pub has_z_axis: bool,
     pub endpoint_display: String,
     pub paradigm: ExecutionParadigm,
     pub buffer_bound: BufferBoundModel,
@@ -141,7 +178,11 @@ pub struct MachineConnectionView {
     pub supports_homing: bool,
     pub supports_jog: bool,
     pub supports_firmware_upgrade: bool,
+    pub axes: Vec<AxisDescriptor>,
+    pub io_points: Vec<IoDescriptor>,
+    pub interlock_names: Vec<(String, String)>,
     pub profiles: Vec<(String, String, String)>, // (id, name, driver_kind)
+    pub profile_summaries: Vec<MachineProfileSummary>,
 }
 
 impl Default for MachineConnectionView {
@@ -150,6 +191,12 @@ impl Default for MachineConnectionView {
             active_profile_id: "fscut-main".to_string(),
             active_profile_name: "Fiber Laser (FSCUT)".to_string(),
             driver_kind: "fscut".to_string(),
+            driver_badge: "FSCUT".to_string(),
+            laser_source: LaserSourceKind::Fiber,
+            rated_power_w: 1500.0,
+            work_area_mm: [3000.0, 1500.0, 120.0],
+            has_assist_gas: true,
+            has_z_axis: true,
             endpoint_display: "udp://10.1.1.168:502".to_string(),
             paradigm: ExecutionParadigm::HostPlannedStepFifo,
             buffer_bound: BufferBoundModel::BoundedFifoMs {
@@ -163,11 +210,24 @@ impl Default for MachineConnectionView {
             supports_homing: true,
             supports_jog: true,
             supports_firmware_upgrade: true,
+            axes: Vec::new(),
+            io_points: Vec::new(),
+            interlock_names: Vec::new(),
             profiles: vec![(
                 "fscut-main".to_string(),
                 "Fiber Laser (FSCUT)".to_string(),
                 "fscut".to_string(),
             )],
+            profile_summaries: vec![MachineProfileSummary {
+                id: "fscut-main".to_string(),
+                name: "Fiber Laser (FSCUT)".to_string(),
+                driver_kind: "fscut".to_string(),
+                driver_badge: "FSCUT".to_string(),
+                laser_label: "Fiber".to_string(),
+                rated_power_w: 1500.0,
+                work_area_mm: [3000.0, 1500.0, 120.0],
+                endpoint_display: "udp://10.1.1.168:502".to_string(),
+            }],
         }
     }
 }
@@ -182,6 +242,12 @@ impl MachineConnectionView {
         self.active_profile_id = active.id.clone();
         self.active_profile_name = active.name.clone();
         self.driver_kind = active.driver_kind.clone();
+        self.driver_badge = active.driver_badge().to_string();
+        self.laser_source = active.laser_source();
+        self.rated_power_w = active.rated_power_w();
+        self.work_area_mm = active.work_area_mm;
+        self.has_assist_gas = active.has_assist_gas();
+        self.has_z_axis = active.has_z_axis();
         self.endpoint_display = active.endpoint.display_uri();
         self.paradigm = caps.paradigm;
         self.buffer_bound = caps.buffer_bound.clone();
@@ -191,9 +257,20 @@ impl MachineConnectionView {
         self.supports_homing = caps.supports_homing;
         self.supports_jog = caps.supports_jog;
         self.supports_firmware_upgrade = caps.supports_firmware_upgrade;
+        self.axes = caps.axes.clone();
+        self.io_points = caps.io_points.clone();
+        self.interlock_names = active
+            .interlock_bindings
+            .iter()
+            .map(|b| (b.name.clone(), b.source.clone()))
+            .collect();
         self.profiles = all_profiles
             .iter()
             .map(|p| (p.id.clone(), p.name.clone(), p.driver_kind.clone()))
+            .collect();
+        self.profile_summaries = all_profiles
+            .iter()
+            .map(MachineProfileSummary::from_profile)
             .collect();
     }
 }

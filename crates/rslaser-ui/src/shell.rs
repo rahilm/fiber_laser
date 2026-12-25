@@ -1160,11 +1160,39 @@ impl MenuBar {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct TopBar {
     pub title: String,
     pub use_classic_ribbon: bool,
     pub dirty: bool,
+    pub active_machine_id: String,
+    pub active_machine_name: String,
+    pub active_machine_badge: String,
+    pub active_machine_bed: String,
+    pub machine_connected: bool,
+    pub machine_switch_locked: bool,
+    pub machine_choices: Vec<(String, String, String)>, // (id, name, detail)
+}
+
+impl Default for TopBar {
+    fn default() -> Self {
+        Self {
+            title: String::new(),
+            use_classic_ribbon: false,
+            dirty: false,
+            active_machine_id: "fscut-main".to_string(),
+            active_machine_name: "Fiber Laser (FSCUT)".to_string(),
+            active_machine_badge: "FSCUT".to_string(),
+            active_machine_bed: "3000×1500 mm".to_string(),
+            machine_connected: false,
+            machine_switch_locked: false,
+            machine_choices: vec![(
+                "fscut-main".to_string(),
+                "Fiber Laser (FSCUT)".to_string(),
+                "FSCUT · 3000×1500 mm".to_string(),
+            )],
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1175,6 +1203,8 @@ pub enum TopBarAction {
     SwitchLanguage(String),
     ToggleRtl,
     ToggleClassicRibbon,
+    SwitchMachineProfile(String),
+    OpenMachineConfig,
     Command(String),
 }
 
@@ -1211,13 +1241,22 @@ impl TopBar {
         simulator: bool,
         unconfigured_interlocks: usize,
     ) -> Option<TopBarAction> {
-        let _ = (rtl, safety_state, simulator);
+        let _ = rtl;
         self.dirty = dirty;
         let mut action = None;
         let eff = effective_theme(ui.ctx(), theme);
         let tokens = ThemeTokens::for_theme(eff);
-        let compact = ui.available_width() < 1100.0;
         let avail_w = ui.available_width();
+        let compact = avail_w < 1100.0;
+        let switch_locked = self.machine_switch_locked
+            || safety_state.is_some_and(|st| {
+                matches!(
+                    st,
+                    SafetyState::Armed { .. }
+                        | SafetyState::Running { .. }
+                        | SafetyState::Paused { .. }
+                )
+            });
 
         ui.allocate_ui_with_layout(
             vec2(avail_w, 34.0),
@@ -1232,7 +1271,13 @@ impl TopBar {
                 } else {
                     self.title.clone()
                 };
-                ui.add(egui::Label::new(RichText::new(title_text).strong().size(13.5)).truncate());
+                let max_title_w = if compact { 120.0 } else { 220.0 };
+                ui.scope(|ui| {
+                    ui.set_max_width(max_title_w);
+                    ui.add(
+                        egui::Label::new(RichText::new(title_text).strong().size(13.5)).truncate(),
+                    );
+                });
                 ui.separator();
 
                 // Search trigger with Tabler SVG icon
@@ -1258,6 +1303,115 @@ impl TopBar {
                 if search_resp.clicked() {
                     action = Some(TopBarAction::OpenPalette);
                 }
+
+                ui.separator();
+
+                // Prominent Active Machine Switcher ComboBox
+                let machine_icon = if self.machine_connected {
+                    "plug-connected"
+                } else if simulator {
+                    "device-desktop"
+                } else {
+                    "cpu"
+                };
+                let machine_icon_col = if self.machine_connected {
+                    tokens.success
+                } else {
+                    tokens.accent
+                };
+                icons::show_icon(ui, machine_icon, ICON_S, machine_icon_col);
+
+                let machine_name_disp = if self.active_machine_name.trim().is_empty() {
+                    "Fiber Laser (FSCUT)".to_string()
+                } else {
+                    self.active_machine_name.clone()
+                };
+                let bed_disp = format_bed_for_live_unit(ui.ctx(), &self.active_machine_bed);
+                let selected_machine_text = if compact {
+                    machine_name_disp.clone()
+                } else if !self.active_machine_badge.trim().is_empty() && !bed_disp.is_empty() {
+                    format!(
+                        "{} · {} ({})",
+                        machine_name_disp, self.active_machine_badge, bed_disp
+                    )
+                } else if !self.active_machine_badge.trim().is_empty() {
+                    format!("{} ({})", machine_name_disp, self.active_machine_badge)
+                } else {
+                    machine_name_disp.clone()
+                };
+
+                let right_reserve = 252.0
+                    + if unconfigured_interlocks > 0 {
+                        if compact { 52.0 } else { 156.0 }
+                    } else {
+                        0.0
+                    };
+                let max_machine_combo_w = (ui.available_width() - right_reserve).max(108.0);
+                let target_combo_w = if compact {
+                    188.0_f32.min(max_machine_combo_w)
+                } else {
+                    286.0_f32.min(max_machine_combo_w)
+                };
+
+                let machine_cb = egui::ComboBox::from_id_salt("topbar_machine_combo")
+                    .selected_text(RichText::new(&selected_machine_text).strong())
+                    .width(target_combo_w)
+                    .truncate()
+                    .show_ui(ui, |ui| {
+                        ui.set_min_width(240.0);
+                        if switch_locked {
+                            ui.label(
+                                RichText::new("Disarm / stop active job to switch machine")
+                                    .small()
+                                    .strong()
+                                    .color(tokens.warning),
+                            );
+                            ui.separator();
+                        }
+                        if self.machine_choices.is_empty() {
+                            let id = self.active_machine_id.clone();
+                            let resp = ui
+                                .add_enabled_ui(!switch_locked, |ui| {
+                                    ui.selectable_label(true, &machine_name_disp)
+                                })
+                                .inner
+                                .on_disabled_hover_text(
+                                    "Disarm / stop active job to switch machine",
+                                );
+                            if !switch_locked && resp.clicked() {
+                                action = Some(TopBarAction::SwitchMachineProfile(id));
+                            }
+                        } else {
+                            for (id, name, detail) in &self.machine_choices {
+                                let is_active = *id == self.active_machine_id;
+                                let row_text = if detail.trim().is_empty() {
+                                    name.clone()
+                                } else {
+                                    format!("{name}  ({detail})")
+                                };
+                                let resp = ui
+                                    .add_enabled_ui(!switch_locked, |ui| {
+                                        ui.selectable_label(is_active, row_text)
+                                    })
+                                    .inner
+                                    .on_disabled_hover_text(
+                                        "Disarm / stop active job to switch machine",
+                                    );
+                                if !switch_locked && resp.clicked() {
+                                    action = Some(TopBarAction::SwitchMachineProfile(id.clone()));
+                                }
+                            }
+                        }
+                        ui.separator();
+                        if ui.button("Configure Machine...").clicked() {
+                            action = Some(TopBarAction::OpenMachineConfig);
+                            ui.close();
+                        }
+                    });
+                let machine_a11y = format!("Active machine: {machine_name_disp}");
+                machine_cb.response.widget_info(move || {
+                    WidgetInfo::labeled(Role::ComboBox, true, machine_a11y.clone())
+                });
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing = vec2(SP2, 0.0);
@@ -1691,7 +1845,7 @@ impl WorkspaceToolbar {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ClassicRibbon {
     pub visible: bool,
     pub active_tab: usize,
@@ -1700,6 +1854,22 @@ pub struct ClassicRibbon {
     pub undo_label: Option<String>,
     pub redo_label: Option<String>,
     pub active_tool_cmd: Option<String>,
+    pub active_machine_label: String,
+}
+
+impl Default for ClassicRibbon {
+    fn default() -> Self {
+        Self {
+            visible: false,
+            active_tab: 0,
+            tabs: Vec::new(),
+            checked_commands: BTreeSet::new(),
+            undo_label: None,
+            redo_label: None,
+            active_tool_cmd: None,
+            active_machine_label: "Fiber Laser (FSCUT)".to_string(),
+        }
+    }
 }
 
 impl ClassicRibbon {
@@ -1764,6 +1934,28 @@ impl ClassicRibbon {
                             {
                                 self.visible = false;
                                 clicked = Some("shell.classic_ribbon".to_string());
+                            }
+                            if !self.active_machine_label.trim().is_empty() {
+                                let mach_lbl = self.active_machine_label.trim().to_string();
+                                let mach_btn = icons::icon_text_button(
+                                    ui,
+                                    "cpu",
+                                    14.0,
+                                    RichText::new(&mach_lbl).size(11.5).strong(),
+                                    tokens.text,
+                                    vec2(0.0, 22.0),
+                                    Some(tokens.window),
+                                    Some(Stroke::new(1.0, tokens.control_border)),
+                                    false,
+                                )
+                                .on_hover_text("Active machine — click to open Machine workspace");
+                                let mach_a11y = format!("Active machine: {mach_lbl}");
+                                mach_btn.widget_info(move || {
+                                    WidgetInfo::labeled(Role::Button, true, mach_a11y.clone())
+                                });
+                                if mach_btn.clicked() {
+                                    clicked = Some("workspace.machine".to_string());
+                                }
                             }
                         });
                     },
@@ -2181,6 +2373,9 @@ pub struct StatusBar {
     pub rtl: bool,
     pub length_unit: String,
     pub speed_unit: String,
+    pub supports_height_follower: bool,
+    pub has_z_axis: bool,
+    pub active_machine_tag: String,
 }
 
 impl Default for StatusBar {
@@ -2196,6 +2391,9 @@ impl Default for StatusBar {
             rtl: false,
             length_unit: "mm".to_string(),
             speed_unit: "mm/s".to_string(),
+            supports_height_follower: true,
+            has_z_axis: true,
+            active_machine_tag: String::new(),
         }
     }
 }
@@ -2257,11 +2455,19 @@ impl StatusBar {
     }
 
     pub fn show(&self, ui: &mut egui::Ui) {
+        if !self.length_unit.trim().is_empty() {
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(
+                    egui::Id::unique("rslaser_live_length_unit"),
+                    self.length_unit.clone(),
+                );
+            });
+        }
         let tokens = ThemeTokens::for_theme(current_theme_from_ctx(ui.ctx()));
         let w = ui.available_width();
         let show_cursor = w >= 900.0;
         let show_speed = w >= 760.0;
-        let show_follower = w >= 640.0;
+        let show_follower = w >= 640.0 && self.supports_height_follower;
         let show_laser = w >= 560.0;
 
         let cursor_unit = if self.length_unit.trim().is_empty() {
@@ -2274,7 +2480,12 @@ impl StatusBar {
             None => format!("Cursor: — , — {cursor_unit}"),
         };
 
-        let mut right_est = 216.0_f32 + 96.0; // XYZ + MC
+        let xyz_est = if self.has_z_axis {
+            216.0_f32
+        } else {
+            148.0_f32
+        };
+        let mut right_est = xyz_est + 96.0; // XYZ(or XY) + MC
         if show_cursor {
             right_est += 188.0;
         }
@@ -2309,6 +2520,15 @@ impl StatusBar {
                             vec2(left_w, 24.0),
                             Layout::left_to_right(Align::Center),
                             |ui| {
+                                if !self.active_machine_tag.trim().is_empty() && w >= 520.0 {
+                                    ui.label(
+                                        RichText::new(self.active_machine_tag.trim())
+                                            .small()
+                                            .strong()
+                                            .color(tokens.text),
+                                    );
+                                    ui.separator();
+                                }
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(msg).small().color(tokens.muted),
@@ -2342,12 +2562,17 @@ impl StatusBar {
                                 ui.separator();
                             }
 
-                            // Machine XYZ coordinates (strictly LTR isolated in RTL languages)
-                            let z_str = self.format_coord_readout("Z", self.head_xyz_mm[2]);
+                            // Machine XYZ/XY coordinates (strictly LTR isolated in RTL languages)
                             let y_str = self.format_coord_readout("Y", self.head_xyz_mm[1]);
                             let x_str = self.format_coord_readout("X", self.head_xyz_mm[0]);
+                            let coords_text = if self.has_z_axis {
+                                let z_str = self.format_coord_readout("Z", self.head_xyz_mm[2]);
+                                format!("{x_str}  {y_str}  {z_str}")
+                            } else {
+                                format!("{x_str}  {y_str}")
+                            };
                             ui.label(
-                                RichText::new(format!("{x_str}  {y_str}  {z_str}"))
+                                RichText::new(coords_text)
                                     .monospace()
                                     .small()
                                     .color(tokens.text),
@@ -2479,6 +2704,7 @@ impl Default for ShellState {
                 title: "rslaser".to_string(),
                 use_classic_ribbon: false,
                 dirty: false,
+                ..Default::default()
             },
             rail: WorkspaceRail::default(),
             toolbar: WorkspaceToolbar::default(),
@@ -2493,6 +2719,28 @@ impl Default for ShellState {
             kept_notice: KeptNotice::default(),
         }
     }
+}
+
+fn format_bed_for_live_unit(ctx: &egui::Context, raw_bed: &str) -> String {
+    let trimmed = raw_bed.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let is_imperial = ctx
+        .data(|d| d.get_temp::<String>(egui::Id::unique("rslaser_live_length_unit")))
+        .is_some_and(|u| u.eq_ignore_ascii_case("in"));
+    if !is_imperial {
+        return trimmed.to_string();
+    }
+    if let Some(dims) = trimmed.strip_suffix("mm").map(str::trim) {
+        let parts: Vec<&str> = dims.split(['×', 'x', 'X']).map(str::trim).collect();
+        if parts.len() == 2
+            && let (Ok(w_mm), Ok(h_mm)) = (parts[0].parse::<f64>(), parts[1].parse::<f64>())
+        {
+            return format!("{:.2}×{:.2} in", w_mm / 25.4, h_mm / 25.4);
+        }
+    }
+    trimmed.to_string()
 }
 
 fn length_decimals(unit: &str) -> usize {

@@ -44,7 +44,7 @@ pub fn fscut_capabilities() -> MachineCapabilities {
             kind: AxisKind::Linear,
             unit: "mm".to_string(),
             min_limit: Some(0.0),
-            max_limit: Some(1500.0),
+            max_limit: Some(3000.0),
             max_speed: Some(1000.0),
             max_accel: Some(15_000.0),
             can_home: true,
@@ -55,7 +55,7 @@ pub fn fscut_capabilities() -> MachineCapabilities {
             kind: AxisKind::Linear,
             unit: "mm".to_string(),
             min_limit: Some(0.0),
-            max_limit: Some(3000.0),
+            max_limit: Some(1500.0),
             max_speed: Some(1000.0),
             max_accel: Some(15_000.0),
             can_home: true,
@@ -134,7 +134,7 @@ pub fn fscut_capabilities() -> MachineCapabilities {
         supports_realtime_power_override: false,
         supports_firmware_upgrade: true,
         requires_external_interlock_for_spool: false,
-        work_envelope_mm: ([0.0, 0.0, -20.0], [1500.0, 3000.0, 120.0]),
+        work_envelope_mm: ([0.0, 0.0, -20.0], [3000.0, 1500.0, 120.0]),
         default_max_buffer_ms: Some(1200),
     }
 }
@@ -239,6 +239,7 @@ impl FscutSession {
     ) -> Self {
         let mut caps = fscut_capabilities();
         caps.work_envelope_mm = ([0.0, 0.0, -20.0], profile.work_area_mm);
+        profile.apply_capability_overrides(&mut caps);
         let ppm = profile
             .driver_params
             .get("pulses_per_mm")

@@ -1125,6 +1125,8 @@ pub struct NestUiController {
     pub project_path: Option<PathBuf>,
     pub dirty: bool,
     pub units: UnitsConfig,
+    pub active_machine_name: String,
+    pub machine_bed_mm: [f64; 2],
     pub pending_extra_action: Option<NestExtraAction>,
     part_geom_cache: BTreeMap<usize, CachedPartGeom>,
     sheet_geom_cache: BTreeMap<usize, CachedSheetGeom>,
@@ -1175,6 +1177,8 @@ impl NestUiController {
             project_path: None,
             dirty: false,
             units: UnitsConfig::default(),
+            active_machine_name: String::new(),
+            machine_bed_mm: [3000.0, 1500.0],
             pending_extra_action: None,
             part_geom_cache: BTreeMap::new(),
             sheet_geom_cache: BTreeMap::new(),
@@ -2927,12 +2931,94 @@ fn show_nest_stock_section(
 ) -> Option<NestOrdersReportAction> {
     let mut action = None;
 
+    let tokens = ThemeTokens::for_theme(current_theme_from_ctx(ui.ctx()));
     let (len_mul, len_unit) = nest_len_factor_unit(&ctrl.units);
     let len_suffix = format!(" {len_unit}");
     let dim_decimals = if len_unit == "in" { 2 } else { 1 };
     let dim_speed = if len_unit == "in" { 0.25 } else { 5.0 };
 
-    ui.strong("Stock Sheets");
+    let bed_w_mm = ctrl.machine_bed_mm[0].max(1.0);
+    let bed_h_mm = ctrl.machine_bed_mm[1].max(1.0);
+    let bed_w_str = fmt_nest_dim(bed_w_mm, &ctrl.units);
+    let bed_h_str = fmt_nest_dim(bed_h_mm, &ctrl.units);
+    let bed_indicator = if ctrl.active_machine_name.trim().is_empty() {
+        format!("Bed: {bed_w_str} × {bed_h_str} {len_unit}")
+    } else {
+        format!(
+            "{} bed: {bed_w_str} × {bed_h_str} {len_unit}",
+            ctrl.active_machine_name.trim()
+        )
+    };
+
+    ui.horizontal_wrapped(|ui| {
+        ui.strong("Stock Sheets");
+        ui.separator();
+        ui.label(
+            RichText::new(&bed_indicator)
+                .small()
+                .monospace()
+                .color(tokens.info),
+        );
+        if ui
+            .small_button("Match Bed")
+            .on_hover_text("Resize stock sheet dimensions to match the active machine bed")
+            .clicked()
+        {
+            *sheet_width_mm = bed_w_mm;
+            *sheet_height_mm = bed_h_mm;
+            ctrl.new_sheet_width_mm = bed_w_mm;
+            ctrl.new_sheet_height_mm = bed_h_mm;
+            let total_placements: usize = nest_job
+                .result
+                .layouts
+                .iter()
+                .map(|l| l.placements.len())
+                .sum();
+            if nest_job.sheets.len() == 1
+                && total_placements == 0
+                && nest_job.sheets[0].boundary.is_none()
+                && nest_job.sheets[0].holes.is_empty()
+            {
+                nest_job.sheets[0].width = bed_w_mm;
+                nest_job.sheets[0].height = bed_h_mm;
+            }
+            ctrl.dirty = true;
+        }
+    });
+
+    if let Some(over_sh) = nest_job
+        .sheets
+        .iter()
+        .find(|sh| sh.width > bed_w_mm + 1e-3 || sh.height > bed_h_mm + 1e-3)
+    {
+        let sh_w_str = fmt_nest_dim(over_sh.width, &ctrl.units);
+        let sh_h_str = fmt_nest_dim(over_sh.height, &ctrl.units);
+        let mach_desc = if ctrl.active_machine_name.trim().is_empty() {
+            "active machine".to_string()
+        } else {
+            ctrl.active_machine_name.trim().to_string()
+        };
+        let warn_text = format!(
+            "Warning: Stock sheet '{}' ({sh_w_str} × {sh_h_str} {len_unit}) exceeds {mach_desc} bed ({bed_w_str} × {bed_h_str} {len_unit}).",
+            over_sh.name
+        );
+        egui::Frame::new()
+            .fill(tokens.warning_fill)
+            .stroke(Stroke::new(1.0, tokens.warning))
+            .corner_radius(CornerRadius::same(4))
+            .inner_margin(egui::Margin::symmetric(8, 4))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    icons::show_icon(ui, "alert-triangle", 14.0, tokens.on_warning);
+                    ui.label(
+                        RichText::new(warn_text)
+                            .small()
+                            .strong()
+                            .color(tokens.on_warning),
+                    );
+                });
+            });
+    }
     ui.horizontal_wrapped(|ui| {
         ui.label("Default:");
         let mut disp_w = *sheet_width_mm * len_mul;

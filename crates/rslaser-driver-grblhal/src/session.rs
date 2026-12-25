@@ -101,10 +101,10 @@ impl GrblHalSession {
         };
         caps.default_max_buffer_ms = Some(default_max_buffer_ms);
         caps.work_envelope_mm = ([0.0, 0.0, 0.0], profile.work_area_mm);
-        for (idx, axis) in caps.axes.iter_mut().take(3).enumerate() {
+        for axis in caps.axes.iter_mut().take(3) {
             axis.min_limit = Some(0.0);
-            axis.max_limit = Some(profile.work_area_mm[idx]);
         }
+        profile.apply_capability_overrides(&mut caps);
 
         let link_timeout =
             Duration::from_millis(u64::from(profile.safety_deadlines.link_timeout_ms.max(100)));
@@ -209,7 +209,9 @@ impl GrblHalSession {
         for (idx, setting_id) in [130u32, 131, 132].iter().enumerate() {
             if let Some(&val) = self.settings.get(setting_id) {
                 if val.is_finite() && val > 0.0 {
-                    env_max[idx] = val;
+                    if idx < 2 || self.profile.has_z_axis() {
+                        env_max[idx] = val;
+                    }
                     if let Some(axis) = self.caps.axes.get_mut(idx) {
                         axis.min_limit = Some(0.0);
                         axis.max_limit = Some(val);
@@ -262,18 +264,30 @@ impl GrblHalSession {
         line: &str,
     ) -> Result<(), HalError> {
         let wire = format!("{line}\n");
-        let _cmd = link.check_and_audit(wire.as_bytes())?;
-        link.write_stream_preemptible(wire.as_bytes(), GRBL_PREEMPT_CHUNK_BYTES)?;
+        let cmd = link.check_and_audit(wire.as_bytes())?;
+        match link.write_stream_preemptible(wire.as_bytes(), GRBL_PREEMPT_CHUNK_BYTES) {
+            Ok(_) => {}
+            Err(HalError::Preempted) if cmd == Cmd::READ => {
+                link.write_priority_halt(wire.as_bytes())?;
+            }
+            Err(e) => return Err(e),
+        }
         Ok(())
     }
 
     fn send_checked_rt(&mut self, link: &mut dyn GuardedLink, byte: u8) -> Result<(), HalError> {
         let buf = [byte];
-        let _cmd = link.check_and_audit(&buf)?;
+        let cmd = link.check_and_audit(&buf)?;
         if matches!(byte, RT_SOFT_RESET | RT_FEED_HOLD | RT_JOG_CANCEL) {
             link.write_priority_halt(&buf)?;
         } else {
-            link.write_stream_preemptible(&buf, 1)?;
+            match link.write_stream_preemptible(&buf, 1) {
+                Ok(_) => {}
+                Err(HalError::Preempted) if cmd == Cmd::READ => {
+                    link.write_priority_halt(&buf)?;
+                }
+                Err(e) => return Err(e),
+            }
         }
         Ok(())
     }
@@ -523,6 +537,9 @@ impl DriverSession for GrblHalSession {
     }
 
     fn poll_telemetry(&mut self, link: &mut dyn GuardedLink) -> Result<DriverTelemetry, HalError> {
+        if !self.handshaked {
+            self.handshake(link)?;
+        }
         let buf = [RT_STATUS_QUERY];
         let cmd = link.check_and_audit(&buf)?;
         match link.write_stream_preemptible(&buf, 1) {

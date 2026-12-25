@@ -7,6 +7,7 @@ use crate::costing::CostRates;
 use indexmap::IndexMap;
 use rslaser_cam_nc::nc::Machine;
 use rslaser_formats_cad::params::XmlParamFile;
+use rslaser_machine::api::{EndpointUri, KinematicModel, MachineProfile};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::Write;
@@ -190,6 +191,8 @@ pub struct AppSettings {
     pub api: WebApiSettingsConfig,
     #[serde(default)]
     pub notify: NotifySettingsConfig,
+    #[serde(default)]
+    pub extra: IndexMap<String, Value>,
 }
 
 impl AppSettings {
@@ -218,7 +221,25 @@ impl AppSettings {
 
     pub fn save_to_data_dir(&self, data_dir: &Path) -> Result<PathBuf, ConfigError> {
         let toml_path = data_dir.join("config.toml");
-        let text = toml::to_string_pretty(self).map_err(|e| ConfigError::Toml(e.to_string()))?;
+        let mut clean = self.clone();
+        if !clean.extra.is_empty() {
+            let mut scalars = IndexMap::new();
+            let mut tables = IndexMap::new();
+            for (k, v) in clean.extra.drain(..) {
+                match v {
+                    Value::Null => {}
+                    Value::Object(_) => {
+                        tables.insert(k, v);
+                    }
+                    other => {
+                        scalars.insert(k, other);
+                    }
+                }
+            }
+            scalars.extend(tables);
+            clean.extra = scalars;
+        }
+        let text = toml::to_string_pretty(&clean).map_err(|e| ConfigError::Toml(e.to_string()))?;
         atomic_write_bytes(&toml_path, text.as_bytes())?;
         Ok(toml_path)
     }
@@ -891,6 +912,986 @@ impl ConfigService {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct MachineProfilesFile {
+    #[serde(default)]
+    profiles: Vec<MachineProfile>,
+}
+
+/// Built-in default fleet profiles seeded when `<data_dir>/machines.toml` is missing or empty.
+pub fn default_machine_profiles() -> Vec<MachineProfile> {
+    vec![
+        MachineProfile::fscut_default("fscut-main", "Fiber Laser (FSCUT)", "10.1.1.168", 502),
+        MachineProfile::grblhal_default(
+            "grbl-bench",
+            "Bench G-Code Laser",
+            EndpointUri::serial_8n1("/dev/ttyUSB0", 115_200),
+        ),
+    ]
+}
+
+/// Load persistent machine profiles from `<data_dir>/machines.toml`, returning
+/// [`default_machine_profiles`] when the file is absent or empty.
+pub fn load_machine_profiles(data_dir: &Path) -> Result<Vec<MachineProfile>, ConfigError> {
+    let path = data_dir.join("machines.toml");
+    if !path.exists() || path.is_dir() {
+        return Ok(default_machine_profiles());
+    }
+    let text = std::fs::read_to_string(&path)?;
+    if text.trim().is_empty() {
+        return Ok(default_machine_profiles());
+    }
+    let parsed: MachineProfilesFile =
+        toml::from_str(&text).map_err(|e| ConfigError::Toml(e.to_string()))?;
+    if parsed.profiles.is_empty() {
+        return Ok(default_machine_profiles());
+    }
+    Ok(parsed.profiles)
+}
+
+/// Atomically persist `profiles` to `<data_dir>/machines.toml`.
+pub fn save_machine_profiles(
+    data_dir: &Path,
+    profiles: &[MachineProfile],
+) -> Result<PathBuf, ConfigError> {
+    let path = data_dir.join("machines.toml");
+    let wrapper = MachineProfilesFile {
+        profiles: profiles.to_vec(),
+    };
+    let text = toml::to_string_pretty(&wrapper).map_err(|e| ConfigError::Toml(e.to_string()))?;
+    atomic_write_bytes(&path, text.as_bytes())?;
+    Ok(path)
+}
+
+/// Structured controller/driver parameter descriptor for non-CypCut machine profiles
+/// (`grblhal` `$` settings, `ruida` framed-spool parameters, `galvo` scan-head parameters).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriverParamSpec {
+    pub key: String,
+    pub code: String,
+    pub label: String,
+    pub category: String,
+    pub unit: String,
+    pub default_value: String,
+    pub description: String,
+}
+
+fn fmt_driver_number(v: f64) -> String {
+    if !v.is_finite() {
+        return "0".to_string();
+    }
+    if (v - v.round_ties_even()).abs() < 1e-9 {
+        format!("{:.1}", v)
+    } else {
+        let s = format!("{:.3}", v);
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+fn dspec(
+    key: &str,
+    code: &str,
+    label: &str,
+    category: &str,
+    unit: &str,
+    default_value: impl Into<String>,
+    description: &str,
+) -> DriverParamSpec {
+    DriverParamSpec {
+        key: key.to_string(),
+        code: code.to_string(),
+        label: label.to_string(),
+        category: category.to_string(),
+        unit: unit.to_string(),
+        default_value: default_value.into(),
+        description: description.to_string(),
+    }
+}
+
+fn grblhal_parameter_specs(profile: &MachineProfile) -> Vec<DriverParamSpec> {
+    vec![
+        dspec(
+            "$0",
+            "$0",
+            "Step pulse time",
+            "Stepper & Signals",
+            "us",
+            "10",
+            "Step pulse duration in microseconds",
+        ),
+        dspec(
+            "$1",
+            "$1",
+            "Step idle delay",
+            "Stepper & Signals",
+            "ms",
+            "25",
+            "Stepper hold delay before disabling motors (255 keeps always enabled)",
+        ),
+        dspec(
+            "$2",
+            "$2",
+            "Step port invert",
+            "Stepper & Signals",
+            "mask",
+            "0",
+            "Bitmask inverting X/Y/Z step pulse polarity",
+        ),
+        dspec(
+            "$3",
+            "$3",
+            "Direction port invert",
+            "Stepper & Signals",
+            "mask",
+            "0",
+            "Bitmask inverting X/Y/Z axis direction polarity",
+        ),
+        dspec(
+            "$4",
+            "$4",
+            "Step enable invert",
+            "Stepper & Signals",
+            "bool",
+            "0",
+            "Invert stepper enable pin polarity (0=normal, 1=inverted)",
+        ),
+        dspec(
+            "$5",
+            "$5",
+            "Limit pins invert",
+            "Limits & Homing",
+            "bool",
+            "0",
+            "Invert limit switch input pins (0=NO, 1=NC)",
+        ),
+        dspec(
+            "$10",
+            "$10",
+            "Status report mask",
+            "Reporting",
+            "mask",
+            "1",
+            "Real-time '?' status report content bitmask",
+        ),
+        dspec(
+            "$20",
+            "$20",
+            "Soft limits enable",
+            "Limits & Homing",
+            "bool",
+            "1",
+            "Enforce $130-$132 maximum travel limits after homing",
+        ),
+        dspec(
+            "$21",
+            "$21",
+            "Hard limits enable",
+            "Limits & Homing",
+            "bool",
+            "0",
+            "Trigger immediate ALARM:1 on hard limit switch trip",
+        ),
+        dspec(
+            "$22",
+            "$22",
+            "Homing cycle enable",
+            "Limits & Homing",
+            "bool",
+            "1",
+            "Enable $H homing cycle and require homing lock clearance",
+        ),
+        dspec(
+            "$23",
+            "$23",
+            "Homing dir invert",
+            "Limits & Homing",
+            "mask",
+            "0",
+            "Bitmask controlling homing search direction per axis",
+        ),
+        dspec(
+            "$24",
+            "$24",
+            "Homing locate feed",
+            "Limits & Homing",
+            "mm/min",
+            "25.0",
+            "Precision pull-off locate feed rate during homing",
+        ),
+        dspec(
+            "$25",
+            "$25",
+            "Homing search seek",
+            "Limits & Homing",
+            "mm/min",
+            "500.0",
+            "Rapid search rate toward limit switches during homing",
+        ),
+        dspec(
+            "$27",
+            "$27",
+            "Homing pull-off",
+            "Limits & Homing",
+            "mm",
+            "1.0",
+            "Clearance distance backed off switches after homing",
+        ),
+        dspec(
+            "$30",
+            "$30",
+            "Max laser/spindle S",
+            "Laser & PWM",
+            "S",
+            "1000",
+            "S-word value corresponding to 100% PWM laser output",
+        ),
+        dspec(
+            "$31",
+            "$31",
+            "Min laser/spindle S",
+            "Laser & PWM",
+            "S",
+            "0",
+            "Minimum S-word value when PWM modulation is active",
+        ),
+        dspec(
+            "$32",
+            "$32",
+            "Laser mode enable",
+            "Laser & PWM",
+            "bool",
+            "1",
+            "Enable velocity-scaled laser PWM and continuous S updates ($32=1)",
+        ),
+        dspec(
+            "$100",
+            "$100",
+            "X steps/mm",
+            "Axis Calibration",
+            "steps/mm",
+            "80.0",
+            "X-axis travel resolution in steps per millimeter",
+        ),
+        dspec(
+            "$101",
+            "$101",
+            "Y steps/mm",
+            "Axis Calibration",
+            "steps/mm",
+            "80.0",
+            "Y-axis travel resolution in steps per millimeter",
+        ),
+        dspec(
+            "$102",
+            "$102",
+            "Z steps/mm",
+            "Axis Calibration",
+            "steps/mm",
+            "400.0",
+            "Z-axis travel resolution in steps per millimeter",
+        ),
+        dspec(
+            "$110",
+            "$110",
+            "X max rate",
+            "Kinematics & Limits",
+            "mm/min",
+            "6000.0",
+            "X-axis maximum rapid/feed rate",
+        ),
+        dspec(
+            "$111",
+            "$111",
+            "Y max rate",
+            "Kinematics & Limits",
+            "mm/min",
+            "6000.0",
+            "Y-axis maximum rapid/feed rate",
+        ),
+        dspec(
+            "$112",
+            "$112",
+            "Z max rate",
+            "Kinematics & Limits",
+            "mm/min",
+            "1000.0",
+            "Z-axis maximum rapid/feed rate",
+        ),
+        dspec(
+            "$120",
+            "$120",
+            "X acceleration",
+            "Kinematics & Limits",
+            "mm/sec²",
+            "500.0",
+            "X-axis acceleration",
+        ),
+        dspec(
+            "$121",
+            "$121",
+            "Y acceleration",
+            "Kinematics & Limits",
+            "mm/sec²",
+            "500.0",
+            "Y-axis acceleration",
+        ),
+        dspec(
+            "$122",
+            "$122",
+            "Z acceleration",
+            "Kinematics & Limits",
+            "mm/sec²",
+            "200.0",
+            "Z-axis acceleration",
+        ),
+        dspec(
+            "$130",
+            "$130",
+            "X max travel",
+            "Kinematics & Limits",
+            "mm",
+            fmt_driver_number(profile.work_area_mm[0]),
+            "X-axis soft-limit maximum travel",
+        ),
+        dspec(
+            "$131",
+            "$131",
+            "Y max travel",
+            "Kinematics & Limits",
+            "mm",
+            fmt_driver_number(profile.work_area_mm[1]),
+            "Y-axis soft-limit maximum travel",
+        ),
+        dspec(
+            "$132",
+            "$132",
+            "Z max travel",
+            "Kinematics & Limits",
+            "mm",
+            fmt_driver_number(profile.work_area_mm[2]),
+            "Z-axis soft-limit maximum travel",
+        ),
+    ]
+}
+
+fn ruida_parameter_specs(profile: &MachineProfile) -> Vec<DriverParamSpec> {
+    vec![
+        dspec(
+            "work_area_x",
+            "RD-X",
+            "X Bed Width",
+            "Envelope",
+            "mm",
+            fmt_driver_number(profile.work_area_mm[0]),
+            "Maximum X gantry travel",
+        ),
+        dspec(
+            "work_area_y",
+            "RD-Y",
+            "Y Bed Height",
+            "Envelope",
+            "mm",
+            fmt_driver_number(profile.work_area_mm[1]),
+            "Maximum Y gantry travel",
+        ),
+        dspec(
+            "work_area_z",
+            "RD-Z",
+            "Z Table Travel",
+            "Envelope",
+            "mm",
+            fmt_driver_number(profile.work_area_mm[2]),
+            "Motorized Z table travel",
+        ),
+        dspec(
+            "reply_port",
+            "RD-PORT",
+            "UDP Reply Port",
+            "Communication",
+            "port",
+            "40200",
+            "Local UDP port bound for Ruida status and ACK packets",
+        ),
+        dspec(
+            "autonomous_spool",
+            "RD-SPOOL",
+            "Autonomous Spool Mode",
+            "Execution",
+            "bool",
+            "true",
+            "Spool framed RD job to controller memory with OOB supervision",
+        ),
+        dspec(
+            "max_power_pct",
+            "RD-PMAX",
+            "Tube Max Power Cap",
+            "Laser Tube",
+            "%",
+            "95.0",
+            "Upper CO2 tube current protection limit",
+        ),
+        dspec(
+            "min_power_pct",
+            "RD-PMIN",
+            "Tube Corner Min Power",
+            "Laser Tube",
+            "%",
+            "10.0",
+            "Minimum CO2 ionization power during corner deceleration",
+        ),
+        dspec(
+            "pwm_freq_hz",
+            "RD-PWM",
+            "Laser PWM Frequency",
+            "Laser Tube",
+            "Hz",
+            "20000",
+            "CO2 PSU PWM carrier frequency",
+        ),
+        dspec(
+            "pre_ignition_pct",
+            "RD-PREIG",
+            "Pre-Ignition Simmer",
+            "Laser Tube",
+            "%",
+            "1.0",
+            "RF tube tickle / simmer pulse duty when idle",
+        ),
+        dspec(
+            "x_max_speed_mm_s",
+            "RD-VX",
+            "X Max Rapid Speed",
+            "Kinematics",
+            "mm/s",
+            "500.0",
+            "X-axis maximum rapid traverse velocity",
+        ),
+        dspec(
+            "y_max_speed_mm_s",
+            "RD-VY",
+            "Y Max Rapid Speed",
+            "Kinematics",
+            "mm/s",
+            "400.0",
+            "Y-axis maximum rapid traverse velocity",
+        ),
+        dspec(
+            "xy_accel_mm_s2",
+            "RD-ACC",
+            "XY Cut Acceleration",
+            "Kinematics",
+            "mm/s²",
+            "3000.0",
+            "Vector cutting acceleration limit",
+        ),
+        dspec(
+            "home_on_powerup",
+            "RD-HOME",
+            "Auto-Home on Boot",
+            "Homing & IO",
+            "bool",
+            "true",
+            "Run X/Y datum homing automatically on controller power-up",
+        ),
+        dspec(
+            "water_protect_enable",
+            "RD-WP1",
+            "Chiller Water Interlock",
+            "Homing & IO",
+            "bool",
+            "true",
+            "Require WP1 chiller flow signal before enabling HV emission",
+        ),
+    ]
+}
+
+fn galvo_parameter_specs(profile: &MachineProfile) -> Vec<DriverParamSpec> {
+    let focal_default = match profile.kinematics {
+        KinematicModel::Galvo2d {
+            focal_length_mm, ..
+        }
+        | KinematicModel::Galvo3d {
+            focal_length_mm, ..
+        } => focal_length_mm,
+        _ => 163.0,
+    };
+    vec![
+        dspec(
+            "field_x_mm",
+            "GLV-FX",
+            "Scan Field X",
+            "Optics & Field",
+            "mm",
+            fmt_driver_number(profile.work_area_mm[0]),
+            "F-theta horizontal marking field width",
+        ),
+        dspec(
+            "field_y_mm",
+            "GLV-FY",
+            "Scan Field Y",
+            "Optics & Field",
+            "mm",
+            fmt_driver_number(profile.work_area_mm[1]),
+            "F-theta vertical marking field height",
+        ),
+        dspec(
+            "focal_length_mm",
+            "GLV-FL",
+            "F-Theta Focal Length",
+            "Optics & Field",
+            "mm",
+            fmt_driver_number(focal_default),
+            "Nominal F-theta lens focal length",
+        ),
+        dspec(
+            "q_switch_khz",
+            "GLV-QSW",
+            "Default Pulse Freq",
+            "Laser Source",
+            "kHz",
+            "30.0",
+            "Nominal MOPA / Q-switched pulse repetition frequency",
+        ),
+        dspec(
+            "pulse_width_ns",
+            "GLV-PW",
+            "MOPA Pulse Width",
+            "Laser Source",
+            "ns",
+            "100",
+            "MOPA pulse duration waveform",
+        ),
+        dspec(
+            "simmer_pct",
+            "GLV-SIM",
+            "MO Simmer / Seed",
+            "Laser Source",
+            "%",
+            "5.0",
+            "Master oscillator standby seed level",
+        ),
+        dspec(
+            "dac_bits",
+            "GLV-DAC",
+            "XY2-100 DAC Resolution",
+            "Scanner",
+            "bits",
+            "16",
+            "Galvo mirror DAC bit depth (16=XY2-100, 20=SL2-100)",
+        ),
+        dspec(
+            "jump_speed_mm_s",
+            "GLV-JMP",
+            "Jump Speed",
+            "Scanner",
+            "mm/s",
+            "4000.0",
+            "Laser-off mirror positioning jump velocity",
+        ),
+        dspec(
+            "mark_speed_max_mm_s",
+            "GLV-MRK",
+            "Max Mark Speed",
+            "Scanner",
+            "mm/s",
+            "2000.0",
+            "Maximum laser-on vector marking speed",
+        ),
+        dspec(
+            "laser_on_delay_us",
+            "GLV-TON",
+            "Laser On Delay",
+            "Sky-Writing & Delays",
+            "us",
+            "120",
+            "Galvo mirror lag compensation before gating laser on",
+        ),
+        dspec(
+            "laser_off_delay_us",
+            "GLV-TOFF",
+            "Laser Off Delay",
+            "Sky-Writing & Delays",
+            "us",
+            "150",
+            "Hold laser gate at vector end while mirrors finish stroke",
+        ),
+        dspec(
+            "mark_delay_us",
+            "GLV-DMK",
+            "Mark Settling Delay",
+            "Sky-Writing & Delays",
+            "us",
+            "200",
+            "Mirror settling delay at end of a mark vector",
+        ),
+        dspec(
+            "jump_delay_us",
+            "GLV-DJMP",
+            "Jump Settling Delay",
+            "Sky-Writing & Delays",
+            "us",
+            "350",
+            "Mirror settling delay after a rapid jump",
+        ),
+        dspec(
+            "polygon_delay_us",
+            "GLV-DPOLY",
+            "Polygon Corner Delay",
+            "Sky-Writing & Delays",
+            "us",
+            "60",
+            "Corner dwell between connected polyline segments",
+        ),
+    ]
+}
+
+/// Return the driver-native controller parameter catalog for `profile`.
+/// Returns an empty list for `"fscut"`, which uses the full 1,129-item CypCut `ConfigService` catalog.
+pub fn driver_parameter_specs(profile: &MachineProfile) -> Vec<DriverParamSpec> {
+    match profile.driver_kind.trim().to_ascii_lowercase().as_str() {
+        "fscut" => Vec::new(),
+        "grblhal" => grblhal_parameter_specs(profile),
+        "ruida" => ruida_parameter_specs(profile),
+        "galvo" => galvo_parameter_specs(profile),
+        _ => vec![
+            dspec(
+                "work_area_x",
+                "ENV-X",
+                "X Work Area",
+                "Envelope",
+                "mm",
+                fmt_driver_number(profile.work_area_mm[0]),
+                "Maximum X travel",
+            ),
+            dspec(
+                "work_area_y",
+                "ENV-Y",
+                "Y Work Area",
+                "Envelope",
+                "mm",
+                fmt_driver_number(profile.work_area_mm[1]),
+                "Maximum Y travel",
+            ),
+            dspec(
+                "work_area_z",
+                "ENV-Z",
+                "Z Work Area",
+                "Envelope",
+                "mm",
+                fmt_driver_number(profile.work_area_mm[2]),
+                "Maximum Z travel",
+            ),
+        ],
+    }
+}
+
+fn format_toml_scalar(v: &toml::Value) -> String {
+    match v {
+        toml::Value::String(s) => s.clone(),
+        toml::Value::Integer(i) => i.to_string(),
+        toml::Value::Float(f) => {
+            if (f - f.round_ties_even()).abs() < 1e-9 {
+                format!("{}", f.round_ties_even() as i64)
+            } else {
+                let s = format!("{:.3}", f);
+                s.trim_end_matches('0').trim_end_matches('.').to_string()
+            }
+        }
+        toml::Value::Boolean(b) => b.to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Read the effective value of `spec` from `profile`, honoring synced fields
+/// (`$30` <-> `max_s_value`, `$32` <-> `laser_mode_s32`, `$130..$132` / `work_area_*` /
+/// `field_*_mm` <-> `profile.work_area_mm`, `focal_length_mm` <-> `Galvo2d`/`Galvo3d`).
+pub fn read_profile_driver_param(profile: &MachineProfile, spec: &DriverParamSpec) -> String {
+    match spec.key.as_str() {
+        "$30" => {
+            if let Some(v) = profile.driver_params.get("$30") {
+                return format_toml_scalar(v);
+            }
+            if let Some(v) = profile.driver_params.get("max_s_value") {
+                return format_toml_scalar(v);
+            }
+            spec.default_value.clone()
+        }
+        "$32" => {
+            if let Some(v) = profile.driver_params.get("$32") {
+                return match v {
+                    toml::Value::Boolean(b) => if *b { "1" } else { "0" }.to_string(),
+                    _ => format_toml_scalar(v),
+                };
+            }
+            if let Some(v) = profile.driver_params.get("laser_mode_s32") {
+                return match v {
+                    toml::Value::Boolean(b) => if *b { "1" } else { "0" }.to_string(),
+                    toml::Value::Integer(i) => if *i != 0 { "1" } else { "0" }.to_string(),
+                    _ => format_toml_scalar(v),
+                };
+            }
+            spec.default_value.clone()
+        }
+        "$130" | "work_area_x" | "field_x_mm" => {
+            if let Some(v) = profile.driver_params.get(&spec.key) {
+                return format_toml_scalar(v);
+            }
+            fmt_driver_number(profile.work_area_mm[0])
+        }
+        "$131" | "work_area_y" | "field_y_mm" => {
+            if let Some(v) = profile.driver_params.get(&spec.key) {
+                return format_toml_scalar(v);
+            }
+            fmt_driver_number(profile.work_area_mm[1])
+        }
+        "$132" | "work_area_z" => {
+            if let Some(v) = profile.driver_params.get(&spec.key) {
+                return format_toml_scalar(v);
+            }
+            fmt_driver_number(profile.work_area_mm[2])
+        }
+        "focal_length_mm" => {
+            if let Some(v) = profile.driver_params.get("focal_length_mm") {
+                return format_toml_scalar(v);
+            }
+            match profile.kinematics {
+                KinematicModel::Galvo2d {
+                    focal_length_mm, ..
+                }
+                | KinematicModel::Galvo3d {
+                    focal_length_mm, ..
+                } => fmt_driver_number(focal_length_mm),
+                _ => spec.default_value.clone(),
+            }
+        }
+        other => profile
+            .driver_params
+            .get(other)
+            .map(format_toml_scalar)
+            .unwrap_or_else(|| spec.default_value.clone()),
+    }
+}
+
+fn parse_bool_like(val: &str) -> Option<bool> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        other => other
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(|v| v >= 0.5),
+    }
+}
+
+fn parse_toml_driver_value(val: &str) -> toml::Value {
+    let trimmed = val.trim();
+    if trimmed.eq_ignore_ascii_case("true") {
+        toml::Value::Boolean(true)
+    } else if trimmed.eq_ignore_ascii_case("false") {
+        toml::Value::Boolean(false)
+    } else if let Ok(i) = trimmed.parse::<i64>() {
+        toml::Value::Integer(i)
+    } else if let Ok(f) = trimmed.parse::<f64>()
+        && f.is_finite()
+    {
+        toml::Value::Float(f)
+    } else {
+        toml::Value::String(trimmed.to_string())
+    }
+}
+
+/// Write a driver parameter `(key, val)` into `profile`, keeping linked fields synchronized:
+/// - `$30` <-> `max_s_value`
+/// - `$32` <-> `laser_mode_s32`
+/// - `$130..$132` / `work_area_x..z` / `field_x_mm..y_mm` <-> `profile.work_area_mm` (and `Galvo2d`/`Galvo3d` `field_mm`)
+/// - `focal_length_mm` <-> `Galvo2d`/`Galvo3d` `focal_length_mm`
+/// - `reply_port` <-> `EndpointUri::Udp { local_port, .. }`
+pub fn write_profile_driver_param(profile: &mut MachineProfile, key: &str, val: &str) {
+    let trimmed = val.trim();
+    match key {
+        "$30" | "max_s_value" => {
+            if let Ok(f) = trimmed.parse::<f64>()
+                && f.is_finite()
+                && f > 0.0
+            {
+                profile
+                    .driver_params
+                    .insert("$30".to_string(), parse_toml_driver_value(trimmed));
+                profile
+                    .driver_params
+                    .insert("max_s_value".to_string(), toml::Value::Float(f));
+            }
+        }
+        "$32" | "laser_mode_s32" => {
+            if let Some(b) = parse_bool_like(trimmed) {
+                profile.driver_params.insert(
+                    "$32".to_string(),
+                    toml::Value::Integer(if b { 1 } else { 0 }),
+                );
+                profile
+                    .driver_params
+                    .insert("laser_mode_s32".to_string(), toml::Value::Boolean(b));
+            }
+        }
+        "$130" | "work_area_x" | "field_x_mm" => {
+            if let Ok(f) = trimmed.parse::<f64>()
+                && f.is_finite()
+                && f >= 0.0
+            {
+                profile.work_area_mm[0] = f;
+                profile
+                    .driver_params
+                    .insert(key.to_string(), toml::Value::Float(f));
+                match &mut profile.kinematics {
+                    KinematicModel::Galvo2d { field_mm, .. }
+                    | KinematicModel::Galvo3d { field_mm, .. } => {
+                        field_mm.0 = f;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "$131" | "work_area_y" | "field_y_mm" => {
+            if let Ok(f) = trimmed.parse::<f64>()
+                && f.is_finite()
+                && f >= 0.0
+            {
+                profile.work_area_mm[1] = f;
+                profile
+                    .driver_params
+                    .insert(key.to_string(), toml::Value::Float(f));
+                match &mut profile.kinematics {
+                    KinematicModel::Galvo2d { field_mm, .. }
+                    | KinematicModel::Galvo3d { field_mm, .. } => {
+                        field_mm.1 = f;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "$132" | "work_area_z" => {
+            if let Ok(f) = trimmed.parse::<f64>()
+                && f.is_finite()
+                && f >= 0.0
+            {
+                profile.work_area_mm[2] = f;
+                profile
+                    .driver_params
+                    .insert(key.to_string(), toml::Value::Float(f));
+            }
+        }
+        "focal_length_mm" => {
+            if let Ok(f) = trimmed.parse::<f64>()
+                && f.is_finite()
+                && f > 0.0
+            {
+                profile
+                    .driver_params
+                    .insert("focal_length_mm".to_string(), toml::Value::Float(f));
+                match &mut profile.kinematics {
+                    KinematicModel::Galvo2d {
+                        focal_length_mm, ..
+                    }
+                    | KinematicModel::Galvo3d {
+                        focal_length_mm, ..
+                    } => {
+                        *focal_length_mm = f;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "reply_port" => {
+            if let Ok(port) = trimmed.parse::<u16>()
+                && port > 0
+            {
+                profile.driver_params.insert(
+                    "reply_port".to_string(),
+                    toml::Value::Integer(i64::from(port)),
+                );
+                if let EndpointUri::Udp { local_port, .. } = &mut profile.endpoint {
+                    *local_port = Some(port);
+                }
+            }
+        }
+        other => {
+            profile
+                .driver_params
+                .insert(other.to_string(), parse_toml_driver_value(trimmed));
+        }
+    }
+}
+
+/// Export all canonical GRBL / grblHAL `$$` dollar settings for `profile` (`$0=10\n...`).
+pub fn export_grbl_dollar_settings(profile: &MachineProfile) -> String {
+    let specs = grblhal_parameter_specs(profile);
+    let mut out = String::new();
+    let mut emitted_ids = std::collections::BTreeSet::new();
+    for spec in &specs {
+        if let Some(id) = spec
+            .code
+            .strip_prefix('$')
+            .and_then(|s| s.parse::<u32>().ok())
+        {
+            emitted_ids.insert(id);
+        }
+        let val = read_profile_driver_param(profile, spec);
+        out.push_str(&format!("{}={}\n", spec.code, val));
+    }
+    let mut extras: Vec<(u32, String)> = profile
+        .driver_params
+        .iter()
+        .filter_map(|(k, v)| {
+            let id = k.strip_prefix('$')?.parse::<u32>().ok()?;
+            (!emitted_ids.contains(&id)).then(|| (id, format_toml_scalar(v)))
+        })
+        .collect();
+    extras.sort_by_key(|(id, _)| *id);
+    for (id, val) in extras {
+        out.push_str(&format!("${id}={val}\n"));
+    }
+    out
+}
+
+/// Import GRBL / grblHAL `$$` dollar-setting lines (`$<id>=<val>`) into `profile`,
+/// returning the number of settings applied.
+pub fn import_grbl_dollar_settings(profile: &mut MachineProfile, text: &str) -> usize {
+    let mut applied = 0usize;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty()
+            || line.starts_with(';')
+            || line.starts_with('#')
+            || line.starts_with('[')
+            || line.eq_ignore_ascii_case("ok")
+        {
+            continue;
+        }
+        let Some(rest) = line.strip_prefix('$') else {
+            continue;
+        };
+        let Some((id_part, val_part)) = rest.split_once('=') else {
+            continue;
+        };
+        let id_trimmed = id_part.trim();
+        if id_trimmed.is_empty() || !id_trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(id) = id_trimmed.parse::<u32>() else {
+            continue;
+        };
+        let cleaned_val = val_part.split(['(', ';', '#']).next().unwrap_or("").trim();
+        if cleaned_val.is_empty() {
+            continue;
+        }
+        let key = format!("${id}");
+        write_profile_driver_param(profile, &key, cleaned_val);
+        applied += 1;
+    }
+    applied
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -926,5 +1927,118 @@ mod tests {
 
         let bench = ConfigService::new("bench");
         assert_eq!(bench.machine(), Machine::default());
+    }
+
+    #[test]
+    fn machine_profiles_store_and_driver_param_catalog_sync_and_roundtrip() {
+        let dir = tempdir().unwrap();
+
+        // Missing machines.toml returns default profiles (FSCUT 3000x1500x120 + grbl-bench 600x400x80).
+        let defaults = load_machine_profiles(dir.path()).unwrap();
+        assert_eq!(defaults.len(), 2);
+        assert_eq!(defaults[0].id, "fscut-main");
+        assert_eq!(defaults[0].work_area_mm, [3000.0, 1500.0, 120.0]);
+        assert_eq!(defaults[0].rated_power_w(), 1500.0);
+        assert_eq!(defaults[1].id, "grbl-bench");
+        assert_eq!(defaults[1].work_area_mm, [600.0, 400.0, 80.0]);
+        assert_eq!(defaults[1].rated_power_w(), 20.0);
+
+        // Save heterogeneous fleet (fscut, grblhal, ruida, galvo) and reload atomically.
+        let mut fleet = defaults.clone();
+        fleet.push(MachineProfile::ruida_default(
+            "ruida-shop",
+            "Ruida CO2 100W",
+            "192.168.1.88",
+            50200,
+        ));
+        fleet.push(MachineProfile::galvo_default(
+            "galvo-cell",
+            "Galvo MOPA 30W",
+            EndpointUri::Sim {
+                instance_id: "glv-cell".into(),
+            },
+        ));
+        let saved_path = save_machine_profiles(dir.path(), &fleet).unwrap();
+        assert!(saved_path.exists());
+        let reloaded = load_machine_profiles(dir.path()).unwrap();
+        assert_eq!(reloaded, fleet);
+
+        // FSCUT uses CypCut catalog (empty driver_parameter_specs); grblhal/ruida/galvo expose typed catalogs.
+        assert!(driver_parameter_specs(&fleet[0]).is_empty());
+
+        let mut grbl = fleet[1].clone();
+        let gspecs = driver_parameter_specs(&grbl);
+        assert!(gspecs.len() >= 26);
+        let s32 = gspecs.iter().find(|s| s.key == "$32").unwrap();
+        assert_eq!(read_profile_driver_param(&grbl, s32), "1");
+
+        write_profile_driver_param(&mut grbl, "$30", "2000");
+        write_profile_driver_param(&mut grbl, "$32", "0");
+        write_profile_driver_param(&mut grbl, "$130", "850.0");
+        write_profile_driver_param(&mut grbl, "$131", "550.0");
+        write_profile_driver_param(&mut grbl, "$132", "95.0");
+        assert_eq!(grbl.work_area_mm, [850.0, 550.0, 95.0]);
+        assert_eq!(
+            grbl.driver_params
+                .get("max_s_value")
+                .and_then(|v| v.as_float()),
+            Some(2000.0)
+        );
+        assert_eq!(
+            grbl.driver_params
+                .get("laser_mode_s32")
+                .and_then(|v| v.as_bool()),
+            Some(false)
+        );
+
+        let exported = export_grbl_dollar_settings(&grbl);
+        assert!(exported.contains("$30=2000\n"));
+        assert!(exported.contains("$32=0\n"));
+        assert!(exported.contains("$130=850\n"));
+
+        let mut imported_grbl = fleet[1].clone();
+        let count = import_grbl_dollar_settings(
+            &mut imported_grbl,
+            "$0=12 (step pulse)\n$30=4095\n$32=1\n$130=700.5\n$131=450.0\nok\n",
+        );
+        assert_eq!(count, 5);
+        assert_eq!(imported_grbl.work_area_mm[0], 700.5);
+        assert_eq!(imported_grbl.work_area_mm[1], 450.0);
+        assert_eq!(
+            imported_grbl
+                .driver_params
+                .get("max_s_value")
+                .and_then(|v| v.as_float()),
+            Some(4095.0)
+        );
+
+        let mut ruida = fleet[2].clone();
+        let rspecs = driver_parameter_specs(&ruida);
+        assert!((12..=16).contains(&rspecs.len()));
+        write_profile_driver_param(&mut ruida, "reply_port", "40205");
+        write_profile_driver_param(&mut ruida, "work_area_x", "1300");
+        assert_eq!(ruida.work_area_mm[0], 1300.0);
+        assert!(matches!(
+            ruida.endpoint,
+            EndpointUri::Udp {
+                local_port: Some(40205),
+                ..
+            }
+        ));
+
+        let mut galvo = fleet[3].clone();
+        let vspecs = driver_parameter_specs(&galvo);
+        assert!((12..=16).contains(&vspecs.len()));
+        write_profile_driver_param(&mut galvo, "field_x_mm", "175");
+        write_profile_driver_param(&mut galvo, "field_y_mm", "175");
+        write_profile_driver_param(&mut galvo, "focal_length_mm", "254");
+        assert_eq!(galvo.work_area_mm[0], 175.0);
+        assert_eq!(
+            galvo.kinematics,
+            KinematicModel::Galvo2d {
+                field_mm: (175.0, 175.0),
+                focal_length_mm: 254.0,
+            }
+        );
     }
 }

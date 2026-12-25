@@ -104,6 +104,57 @@ pub struct ConfigSchemaEntry {
     pub options: Vec<String>,
 }
 
+/// Permissive raw schema entry allowing `"file": null` (and other nullable strings)
+/// in `test-fixtures/ui_services_catalog.json` without failing deserialization.
+#[derive(Deserialize)]
+struct RawConfigSchemaEntry {
+    key: String,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    section: Option<String>,
+    #[serde(default)]
+    home: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    unit: Option<String>,
+    #[serde(default)]
+    file: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    live: Option<bool>,
+    #[serde(default)]
+    default: Value,
+    #[serde(default)]
+    min: Option<f64>,
+    #[serde(default)]
+    max: Option<f64>,
+    #[serde(default)]
+    options: Option<Vec<String>>,
+}
+
+impl From<RawConfigSchemaEntry> for ConfigSchemaEntry {
+    fn from(r: RawConfigSchemaEntry) -> Self {
+        Self {
+            key: r.key,
+            label: r.label.unwrap_or_default(),
+            section: r.section.unwrap_or_default(),
+            home: r.home.unwrap_or_default(),
+            kind: r.kind.unwrap_or_default(),
+            unit: r.unit.unwrap_or_default(),
+            file: r.file.unwrap_or_default(),
+            source: r.source.unwrap_or_default(),
+            live: r.live.unwrap_or(false),
+            default: r.default,
+            min: r.min,
+            max: r.max,
+            options: r.options.unwrap_or_default(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CatalogIntegrityReport {
     pub total_commands: usize,
@@ -143,9 +194,15 @@ static CATALOG: LazyLock<ParsedCatalogBundle> = LazyLock::new(|| {
         parse_commands_value(&root).expect("embedded ui_services_catalog.json commands must parse");
     let ribbon_tabs = parse_ribbon_tabs(&root);
     let file_menu = parse_file_menu(&root);
-    let config_schema = root
+    let config_schema: Vec<ConfigSchemaEntry> = root
         .get("config_schema")
-        .and_then(|v| serde_json::from_value::<Vec<ConfigSchemaEntry>>(v.clone()).ok())
+        .map(|v| {
+            serde_json::from_value::<Vec<RawConfigSchemaEntry>>(v.clone())
+                .expect("embedded ui_services_catalog.json config_schema must parse")
+                .into_iter()
+                .map(ConfigSchemaEntry::from)
+                .collect()
+        })
         .unwrap_or_default();
     ParsedCatalogBundle {
         commands,
@@ -379,6 +436,176 @@ pub fn file_menu() -> Vec<FileMenuItem> {
 
 pub fn config_schema() -> &'static [ConfigSchemaEntry] {
     &CATALOG.config_schema
+}
+
+fn split_human_words(ident: &str) -> String {
+    let mut words: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let chars: Vec<char> = ident.chars().collect();
+    for i in 0..chars.len() {
+        let ch = chars[i];
+        if ch == '_' || ch == '-' || ch == ':' {
+            if !cur.is_empty() {
+                words.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        let prev = if i > 0 { Some(chars[i - 1]) } else { None };
+        let next = chars.get(i + 1).copied();
+        let boundary = ch.is_ascii_uppercase()
+            && !cur.is_empty()
+            && (prev.is_some_and(|p| p.is_ascii_lowercase() || p.is_ascii_digit())
+                || (prev.is_some_and(|p| p.is_ascii_uppercase())
+                    && next.is_some_and(|n| n.is_ascii_lowercase())));
+        if boundary {
+            words.push(std::mem::take(&mut cur));
+        }
+        cur.push(ch);
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    let mut out = Vec::with_capacity(words.len());
+    for (idx, w) in words.into_iter().enumerate() {
+        let up = w.to_ascii_uppercase();
+        if matches!(
+            up.as_str(),
+            "DXF"
+                | "SVG"
+                | "XML"
+                | "CSV"
+                | "PDF"
+                | "API"
+                | "LAN"
+                | "SMTP"
+                | "URL"
+                | "PWM"
+                | "CW"
+                | "CCW"
+                | "CO2"
+                | "ZF"
+                | "AF"
+                | "IO"
+                | "IP"
+                | "QR"
+                | "ID"
+        ) {
+            out.push(up);
+        } else if idx == 0 {
+            let mut c = w.chars();
+            if let Some(first) = c.next() {
+                out.push(format!(
+                    "{}{}",
+                    first.to_ascii_uppercase(),
+                    c.as_str().to_ascii_lowercase()
+                ));
+            }
+        } else {
+            out.push(w.to_ascii_lowercase());
+        }
+    }
+    out.join(" ")
+}
+
+/// Produce a clean human-readable label for a [`ConfigSchemaEntry`], replacing empty labels or
+/// raw CypCut translation tokens (`"pd198"`, `"pd_Nest_*"`) with humanized key titles.
+pub fn human_setting_label(entry: &ConfigSchemaEntry) -> String {
+    let lbl = entry.label.trim();
+    if !lbl.is_empty()
+        && !lbl.starts_with("pd")
+        && !lbl.starts_with("settings.")
+        && !lbl.contains('.')
+    {
+        return lbl.to_string();
+    }
+    let mut tail = entry.key.as_str();
+    for prefix in [
+        "plugin.ext_notify.",
+        "plugin.ext_automation.",
+        "plugin.ext_labels.",
+        "plugin.ext_options.",
+        "plugin.ext_project.",
+        "plugin.ext_practice.",
+        "plugin.ext_diag.",
+        "plugin.orders.",
+        "plugin.run.",
+        "CO2LayerParam:GP.",
+        "ImportGraphParam.",
+    ] {
+        if let Some(rest) = tail.strip_prefix(prefix) {
+            tail = rest;
+            break;
+        }
+    }
+    if let Some((grp, field)) = tail.split_once('.') {
+        if matches!(
+            grp,
+            "app"
+                | "shell"
+                | "settings"
+                | "units"
+                | "display"
+                | "import"
+                | "design"
+                | "cam"
+                | "nest"
+                | "costing"
+                | "material"
+                | "bed"
+                | "safety"
+                | "GP"
+                | "NP"
+                | "IGP"
+                | "MGP"
+                | "MP"
+                | "SP"
+                | "LP"
+                | "HP"
+                | "ZF"
+                | "AF"
+                | "MC"
+        ) {
+            return split_human_words(field);
+        }
+        return format!("{} · {}", grp, split_human_words(field));
+    }
+    split_human_words(tail)
+}
+
+/// Humanize an enum option string if it is a raw `"pd*"` or `"settings.opt.*"` token.
+pub fn human_option_label(opt: &str, index: usize) -> String {
+    let t = opt.trim();
+    if t.is_empty() {
+        return "System default".to_string();
+    }
+    if let Some(rest) = t.strip_prefix("settings.opt.") {
+        let leaf = rest.rsplit('.').next().unwrap_or(rest);
+        return split_human_words(leaf);
+    }
+    if let Some(rest) = t.strip_prefix("pd_") {
+        let stripped = rest.strip_prefix("Nest_").unwrap_or(rest);
+        if stripped.ends_with("_L2R") {
+            return "Left to right".to_string();
+        }
+        if stripped.ends_with("_R2L") {
+            return "Right to left".to_string();
+        }
+        if stripped.ends_with("_D2U") {
+            return "Bottom to top".to_string();
+        }
+        if stripped.ends_with("_U2D") {
+            return "Top to bottom".to_string();
+        }
+        return split_human_words(stripped);
+    }
+    if t.starts_with("pd")
+        && t[2..]
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '_' || c == '-')
+    {
+        return format!("Mode {}", index + 1);
+    }
+    t.to_string()
 }
 
 /// Map a settings schema entry's `(section, home)` into one of the 13 `SETTINGS_PAGES`.

@@ -2720,15 +2720,31 @@ fn render_speed_curve_editor(
 
 /// Searchable 164-parameter `GP.*` technology recipe editor form loaded strictly from
 /// `ParamRegistry::embedded().layer_params()`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct TechForm {
     pub params: Vec<TechParamEntry>,
     pub filter: String,
     pub show_all: bool,
     pub units: UnitsConfig,
+    pub supports_height_follower: bool,
     input_ids: Vec<egui::Id>,
     next_input_ids: Vec<egui::Id>,
     display_drafts: IndexMap<String, String>,
+}
+
+impl Default for TechForm {
+    fn default() -> Self {
+        Self {
+            params: Vec::new(),
+            filter: String::new(),
+            show_all: false,
+            units: UnitsConfig::default(),
+            supports_height_follower: true,
+            input_ids: Vec::new(),
+            next_input_ids: Vec::new(),
+            display_drafts: IndexMap::new(),
+        }
+    }
 }
 
 impl TechForm {
@@ -2770,6 +2786,7 @@ impl TechForm {
             filter: String::new(),
             show_all: false,
             units: UnitsConfig::default(),
+            supports_height_follower: true,
             input_ids: Vec::new(),
             next_input_ids: Vec::new(),
             display_drafts: IndexMap::new(),
@@ -3017,14 +3034,27 @@ impl TechForm {
                 if idxs.is_empty() {
                     continue;
                 }
-                let open = !q.is_empty()
-                    || matches!(
-                        group,
-                        "Cut" | "Pierce" | "Pierce Stage 1" | "Gas & Nozzle" | "Height Follower"
-                    )
-                    || (group == "Corner / Speed Curve" && (power_curve_on || freq_curve_on));
+                let open = if group == "Height Follower" && !self.supports_height_follower {
+                    false
+                } else {
+                    !q.is_empty()
+                        || matches!(
+                            group,
+                            "Cut"
+                                | "Pierce"
+                                | "Pierce Stage 1"
+                                | "Gas & Nozzle"
+                                | "Height Follower"
+                        )
+                        || (group == "Corner / Speed Curve" && (power_curve_on || freq_curve_on))
+                };
+                let sec_salt = (
+                    "tech_sec",
+                    group,
+                    group != "Height Follower" || self.supports_height_follower,
+                );
                 egui::CollapsingHeader::new(format!("{group} ({})", idxs.len()))
-                    .id_salt(("tech_sec", group))
+                    .id_salt(sec_salt)
                     .default_open(open)
                     .show(ui, |ui| {
                         egui::Grid::new(("tech_group_grid", group))

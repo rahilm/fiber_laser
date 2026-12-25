@@ -522,6 +522,10 @@ pub struct ProcessUiState {
     pub strategy: CuttingStrategyState,
     pub cost_rates: CostRates,
     pub units: UnitsConfig,
+    pub active_machine_name: String,
+    pub active_machine_detail: String,
+    pub default_power_w: u32,
+    pub supports_height_follower: bool,
     pub store_rev: u64,
     pub recipe_picker: RecipePickerDialog,
     pub compare_dialog: TechCompareDialog,
@@ -533,6 +537,7 @@ pub struct ProcessUiState {
     cached_tech_sync_key: u64,
     cached_cost_key: u64,
     cached_cost_summary: Option<CostCardSummary>,
+    last_synced_height_follower: Option<bool>,
 }
 
 impl Default for ProcessUiState {
@@ -552,6 +557,10 @@ impl Default for ProcessUiState {
             strategy: CuttingStrategyState::default(),
             cost_rates: CostRates::default(),
             units: UnitsConfig::default(),
+            active_machine_name: String::new(),
+            active_machine_detail: String::new(),
+            default_power_w: 1500,
+            supports_height_follower: true,
             store_rev: 0,
             recipe_picker: RecipePickerDialog::default(),
             compare_dialog: TechCompareDialog::default(),
@@ -563,6 +572,7 @@ impl Default for ProcessUiState {
             cached_tech_sync_key: 0,
             cached_cost_key: 0,
             cached_cost_summary: None,
+            last_synced_height_follower: None,
         }
     }
 }
@@ -806,13 +816,51 @@ pub fn show_process_workspace_full(
     store: &mut TechnologyStore,
 ) -> Vec<ProcessUiAction> {
     let mut actions = Vec::new();
+    let tokens = ThemeTokens::for_theme(current_theme_from_ctx(ui.ctx()));
 
-    ui.horizontal(|ui| {
+    state.library_form.supports_height_follower = state.supports_height_follower;
+    if state.last_synced_height_follower != Some(state.supports_height_follower) {
+        if state.last_synced_height_follower.is_some() || !state.supports_height_follower {
+            tech_form.supports_height_follower = state.supports_height_follower;
+        }
+        state.last_synced_height_follower = Some(state.supports_height_follower);
+    }
+
+    ui.horizontal_wrapped(|ui| {
         if ui.selectable_label(*sub_tab == 0, "Drawing").clicked() {
             *sub_tab = 0;
         }
         if ui.selectable_label(*sub_tab == 1, "Library").clicked() {
             *sub_tab = 1;
+        }
+        if !state.active_machine_name.trim().is_empty() {
+            ui.separator();
+            let machine_pill = if state.active_machine_detail.trim().is_empty() {
+                format!("Machine: {}", state.active_machine_name.trim())
+            } else {
+                format!(
+                    "Machine: {} ({})",
+                    state.active_machine_name.trim(),
+                    state.active_machine_detail.trim()
+                )
+            };
+            egui::Frame::new()
+                .fill(tokens.alt_base)
+                .stroke(egui::Stroke::new(1.0, tokens.border))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(egui::Margin::symmetric(8, 2))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        crate::icons::show_icon(ui, "cpu", 14.0, tokens.info);
+                        ui.label(
+                            RichText::new(machine_pill)
+                                .small()
+                                .strong()
+                                .color(tokens.text),
+                        );
+                    });
+                });
         }
     });
     ui.separator();
@@ -1852,7 +1900,7 @@ fn show_process_library_tab(
                 thickness_mm: 2.0,
                 gas: "N2".to_string(),
                 nozzle: "1.5 single".to_string(),
-                power_w: 1500,
+                power_w: state.default_power_w.max(1),
             };
             let id = generate_recipe_id(store, &key.material, key.thickness_mm);
             let mut params = IndexMap::new();
@@ -2234,7 +2282,7 @@ fn show_process_library_tab(
                         ui.label("Power");
                         let pw = ui.add(
                             egui::DragValue::new(&mut state.key_draft.power_w)
-                                .range(50..=60000)
+                                .range(1..=60000)
                                 .suffix(" W"),
                         );
                         pw.widget_info(|| {

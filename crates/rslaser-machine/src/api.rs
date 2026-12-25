@@ -33,7 +33,9 @@ pub const PLUGIN_PRIVILEGED: [&str; 5] = [
 /// Callback deciding whether a plugin source (`"plugin:<name>"`) may run a privileged action.
 pub type PluginPolicy = Arc<dyn Fn(&str, &str, &str) -> Option<String> + Send + Sync>;
 
-pub use rslaser_hal::{AlarmEntry, EndpointUri, MachineCapabilities, MachineProfile};
+pub use rslaser_hal::{
+    AlarmEntry, EndpointUri, KinematicModel, LaserSourceKind, MachineCapabilities, MachineProfile,
+};
 
 /// `ArcSwap`-friendly machine state snapshot.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

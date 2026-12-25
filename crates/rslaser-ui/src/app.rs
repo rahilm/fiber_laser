@@ -59,7 +59,6 @@ use rslaser_canvas::{
     CanvasTool, CraftPickKind, DrawToolKind, EditPickKind, ThemeMode, ToolOutput, ToolpathMark,
     ToolpathRole, ToolpathSegment,
 };
-use rslaser_controller::FscutDriver;
 use rslaser_diag_report::{
     Ledger, NestSheetPdfRow, NestSummaryPdfInput, ProductionRecord, ProductionReportOptions,
     RunSource, render_nest_summary_pdf,
@@ -75,7 +74,7 @@ use rslaser_formats_cad::labels::marking::{place_text, stroke_font_4x6};
 use rslaser_formats_cad::labels::qr::{LabelSpec, build_qr_label_pdf};
 use rslaser_formats_cad::params::XmlParamFile;
 use rslaser_formats_cad::project::{Project, load_project, save_project, save_project_bytes};
-use rslaser_hal::{EndpointUri, MachineCapabilities, MachineDriver, MachineProfile};
+use rslaser_hal::{EndpointUri, MachineCapabilities, MachineProfile};
 use rslaser_i18n::{Translator, is_rtl_language};
 use rslaser_io::dxf_import::{DxfImportOptions, import_dxf};
 use rslaser_io::gcode::{export_gcode, import_gcode};
@@ -893,33 +892,37 @@ impl RslaserApp {
         workspaces.report.real_sources_only = true;
         workspaces.report.period_days = 30;
 
-        let default_fscut_profile =
-            MachineProfile::fscut_default("fscut-main", "Fiber Laser (FSCUT)", "10.1.1.168", 502);
-        let secondary_grbl_profile = MachineProfile::grblhal_default(
-            "grbl-bench",
-            "Bench G-Code Laser",
-            EndpointUri::serial_8n1("/dev/ttyUSB0", 115_200),
-        );
-        let machine_profiles = vec![default_fscut_profile.clone(), secondary_grbl_profile];
-        let active_profile_id = default_fscut_profile.id.clone();
-        let active_capabilities = FscutDriver::new().static_capabilities();
+        let machine_profiles = config
+            .data_dir
+            .as_deref()
+            .and_then(|dir| rslaser_services::config::load_machine_profiles(dir).ok())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(rslaser_services::config::default_machine_profiles);
+        let active_profile = machine_profiles
+            .iter()
+            .find(|p| p.id == app_settings.machine.active_profile_id)
+            .cloned()
+            .unwrap_or_else(|| machine_profiles[0].clone());
+        let active_profile_id = active_profile.id.clone();
+        app_settings.machine.active_profile_id = active_profile_id.clone();
+        let active_capabilities = rslaser_controller::capabilities_for_profile(&active_profile);
         workspaces.machine.connection.sync_from(
-            &default_fscut_profile,
+            &active_profile,
             &active_capabilities,
             &machine_profiles,
         );
 
         // Open profile-scoped SQLite TechnologyStore (or isolated in-memory store).
         let tech_store = if let Some(ref dir) = config.data_dir {
-            TechnologyStore::open_for_profile(dir, &active_profile_id).unwrap_or_else(|e| {
+            TechnologyStore::open_for_machine_profile(dir, &active_profile).unwrap_or_else(|e| {
                 log_lines.push(format!("Technology DB fallback to memory: {e}"));
                 let mut st = TechnologyStore::open_in_memory().expect("in-memory sqlite");
-                let _ = st.seed_examples();
+                let _ = st.seed_examples_for_profile(&active_profile);
                 st
             })
         } else {
             let mut st = TechnologyStore::open_in_memory().expect("in-memory sqlite");
-            let _ = st.seed_examples();
+            let _ = st.seed_examples_for_profile(&active_profile);
             st
         };
 
@@ -972,6 +975,7 @@ impl RslaserApp {
         process_state.cost_rates = app_settings.cost.clone();
 
         let mut dialogs = DialogState::default();
+        dialogs.settings.set_machine_profiles(&machine_profiles);
         dialogs.settings.load_from(&app_settings);
         dialogs.api_settings.enabled = app_settings.api.enabled;
         dialogs.api_settings.bind_host = app_settings.api.bind_host.clone();
@@ -1024,7 +1028,7 @@ impl RslaserApp {
             None => {
                 let demo = Arc::new(DemoController::new(None, true));
                 if config.simulator_mode {
-                    demo.connect(None, None);
+                    demo.connect_profile(&active_profile);
                 }
                 demo
             }
@@ -1194,7 +1198,9 @@ impl RslaserApp {
         } else {
             app.sync_document_preserving_view();
         }
+        app.sync_active_machine_to_ui();
         app.apply_units_settings();
+        app.apply_extra_settings();
         app.refresh_tech_form(true);
         app.sync_undo_redo_labels();
         app
@@ -1233,6 +1239,115 @@ impl RslaserApp {
     pub fn set_units_config(&mut self, units: rslaser_services::config::UnitsConfig) {
         self.app_settings.units = units;
         self.apply_units_settings();
+    }
+
+    fn apply_extra_settings(&mut self) {
+        // Sync Automation API & Notification sub-configs
+        self.api_enabled = self.app_settings.api.enabled;
+        self.dialogs.api_settings.enabled = self.app_settings.api.enabled;
+        self.dialogs.api_settings.bind_host = self.app_settings.api.bind_host.clone();
+        self.dialogs.api_settings.port = self.app_settings.api.port;
+        self.dialogs.notify_settings.webhook_url = self.app_settings.notify.webhook_url.clone();
+        self.dialogs.notify_settings.smtp_host = self.app_settings.notify.smtp_host.clone();
+        self.dialogs.notify_settings.smtp_port = self.app_settings.notify.smtp_port;
+        self.dialogs.notify_settings.smtp_from = self.app_settings.notify.smtp_from.clone();
+        self.dialogs.notify_settings.smtp_to = self.app_settings.notify.smtp_to.clone();
+        self.dialogs.notify_settings.on_sheet_done = self.app_settings.notify.on_job_done;
+        self.dialogs.notify_settings.on_alarm = self.app_settings.notify.on_fault;
+        self.machine_tabs
+            .sync_from_machine_config(&self.app_settings.machine);
+
+        let ex = &self.app_settings.extra;
+
+        // Canvas display defaults
+        if let Some(v) = ex.get("display.show_index").and_then(Value::as_bool) {
+            self.canvas.scene.options.show_index = v;
+        }
+        if let Some(v) = ex.get("display.show_start").and_then(Value::as_bool) {
+            self.canvas.scene.options.show_start = v;
+        }
+        if let Some(v) = ex.get("display.show_direction").and_then(Value::as_bool) {
+            self.canvas.scene.options.show_direction = v;
+        }
+        if let Some(v) = ex.get("display.show_move_path").and_then(Value::as_bool) {
+            self.canvas.scene.options.show_move_path = v;
+        }
+        if let Some(v) = ex.get("display.show_bbox").and_then(Value::as_bool) {
+            self.canvas.scene.options.show_bbox = v;
+        }
+        if let Some(v) = ex.get("display.unclosed_red").and_then(Value::as_bool) {
+            self.canvas.scene.options.unclosed_red = v;
+        }
+        self.canvas.scene.mark_static_dirty();
+
+        // Import & cleanup defaults
+        if let Some(v) = ex.get("import.close_gap").and_then(Value::as_f64) {
+            self.dialogs.import_review.options.close_gap_mm = v.max(0.0);
+        }
+        if let Some(v) = ex.get("import.connect_gate").and_then(Value::as_f64) {
+            self.dialogs.import_review.options.join_tol_mm = v.max(0.0);
+        }
+        if let Some(v) = ex.get("import.remove_small").and_then(Value::as_bool) {
+            self.dialogs.import_review.options.fix_tiny_segments = v;
+        }
+        if let Some(v) = ex.get("import.remove_overlap").and_then(Value::as_bool) {
+            self.dialogs.import_review.options.fix_overlaps = v;
+        }
+
+        // CAM & bed slat defaults
+        if let Some(v) = ex.get("cam.lead_clearance_mm").and_then(Value::as_f64) {
+            self.process_state.strategy.lead_clearance_mm = v.max(0.0);
+        }
+        if let Some(v) = ex.get("cam.edge_clearance_mm").and_then(Value::as_f64) {
+            self.process_state.strategy.edge_clearance_mm = v.max(0.0);
+        }
+        if let Some(v) = ex.get("bed.slat_pitch").and_then(Value::as_f64) {
+            self.process_state.strategy.slat_pitch_mm = v.max(5.0);
+        }
+        if let Some(v) = ex.get("bed.slat_width").and_then(Value::as_f64) {
+            self.process_state.strategy.slat_width_mm = v.max(0.5);
+        }
+
+        // Nesting defaults
+        if let Some(eng) = ex.get("nest.engine").and_then(Value::as_str) {
+            self.nest_ctrl.exec_config.engine = if eng == "fft_blf" {
+                rslaser_nest::NestEngineKind::FftBlf
+            } else {
+                rslaser_nest::NestEngineKind::Jagua
+            };
+        }
+        if let Some(v) = ex.get("nest.spacing").and_then(Value::as_f64) {
+            self.nest_ctrl.exec_config.options.spacing_mm = v.max(0.0);
+        }
+        if let Some(v) = ex.get("nest.margin").and_then(Value::as_f64) {
+            self.nest_ctrl.exec_config.options.margin_mm = v.max(0.0);
+        }
+        if let Some(v) = ex.get("nest.allow_part_in_part").and_then(Value::as_bool) {
+            self.nest_ctrl.exec_config.options.allow_part_in_part = v;
+        }
+        if let Some(v) = ex.get("nest.fix_lead_collisions").and_then(Value::as_bool) {
+            self.nest_ctrl.fix_lead_collisions = v;
+        }
+        if let Some(v) = ex.get("nest.sheet_width").and_then(Value::as_f64)
+            && v > 10.0
+        {
+            self.nest_ctrl.new_sheet_width_mm = v;
+            self.workspaces.nest.sheet_width_mm = v;
+        }
+        if let Some(v) = ex.get("nest.sheet_height").and_then(Value::as_f64)
+            && v > 10.0
+        {
+            self.nest_ctrl.new_sheet_height_mm = v;
+            self.workspaces.nest.sheet_height_mm = v;
+        }
+
+        // Run & material gate tolerance
+        if let Some(pct) = ex
+            .get("material.thickness_tolerance_pct")
+            .and_then(Value::as_f64)
+        {
+            self.material_gate = MaterialGate::new((pct / 100.0).clamp(0.001, 0.5));
+        }
     }
 
     fn current_checked_commands(&self) -> BTreeSet<String> {
@@ -4546,6 +4661,9 @@ impl RslaserApp {
         self.dialogs.active_modal = modal.clone();
         self.dialogs.settings.open = matches!(modal, ActiveModal::Settings);
         if self.dialogs.settings.open {
+            self.dialogs
+                .settings
+                .set_machine_profiles(&self.machine_profiles);
             self.dialogs.settings.load_from(&self.app_settings);
         }
         self.dialogs.bitmap.open = matches!(modal, ActiveModal::Bitmap);
@@ -4582,9 +4700,12 @@ impl RslaserApp {
         } else {
             self.dialogs.diag_program.open = false;
         }
+        let active_prof = self.active_machine_profile();
+        let active_caps = self.active_capabilities.clone();
         for wiz in &mut self.dialogs.wizards {
             wiz.open = modal == ActiveModal::Wizard(wiz.kind);
             if wiz.open {
+                wiz.rebuild_for_machine(&active_prof, &active_caps);
                 wiz.step_index = 0;
             }
         }
@@ -4790,15 +4911,31 @@ impl RslaserApp {
                 self.dispatch_command(&cmd);
             }
             RunMachineAction::Connect { endpoint } => {
-                let (host, port) = if let Some(rest) = endpoint.strip_prefix("udp://") {
-                    let mut parts = rest.split(':');
-                    let h = parts.next().map(str::to_string);
-                    let p = parts.next().and_then(|s| s.parse::<u16>().ok());
-                    (h, p)
+                let connected_ok = if let Ok(parsed_uri) = EndpointUri::parse_uri(&endpoint) {
+                    if let Some(p) = self
+                        .machine_profiles
+                        .iter_mut()
+                        .find(|p| p.id == self.active_profile_id)
+                    {
+                        p.endpoint = parsed_uri;
+                    }
+                    let prof = self.active_machine_profile();
+                    let ok = self.machine_controller.connect_profile(&prof);
+                    self.sync_active_machine_to_ui();
+                    self.persist_machine_profiles();
+                    ok
                 } else {
-                    (Some(endpoint.clone()), Some(502))
+                    let (host, port) = if let Some(rest) = endpoint.strip_prefix("udp://") {
+                        let mut parts = rest.split(':');
+                        let h = parts.next().map(str::to_string);
+                        let p = parts.next().and_then(|s| s.parse::<u16>().ok());
+                        (h, p)
+                    } else {
+                        (Some(endpoint.clone()), Some(502))
+                    };
+                    self.machine_controller.connect(host.as_deref(), port)
                 };
-                if self.machine_controller.connect(host.as_deref(), port) {
+                if connected_ok {
                     self.safety.safety_state = SafetyState::Disarmed;
                     self.push_log(format!("Connected to {endpoint}."));
                 } else {
@@ -5093,6 +5230,177 @@ impl RslaserApp {
                 plugin_id,
                 workspace_id,
             } => self.open_plugin_workspace(plugin_id, workspace_id),
+            RunMachineAction::SaveMachineProfile(updated) => {
+                if self.is_machine_switch_locked() {
+                    self.push_log("Machine configuration refused while armed or running.");
+                    return;
+                }
+                let name = updated.name.clone();
+                let id = updated.id.clone();
+                if let Some(slot) = self.machine_profiles.iter_mut().find(|p| p.id == id) {
+                    *slot = updated.clone();
+                } else {
+                    self.machine_profiles.push(updated.clone());
+                }
+                if id == self.active_profile_id {
+                    self.active_capabilities =
+                        rslaser_controller::capabilities_for_profile(&updated);
+                    if self.machine_controller.is_demo()
+                        && self.machine_controller.state().connected
+                    {
+                        let _ = self.machine_controller.connect_profile(&updated);
+                    }
+                }
+                self.sync_active_machine_to_ui();
+                self.persist_machine_profiles();
+                self.persist_settings();
+                self.push_log(format!("Saved machine profile '{name}'."));
+            }
+            RunMachineAction::CreateMachineProfile { driver_kind } => {
+                if self.is_machine_switch_locked() {
+                    self.push_log("Profile creation refused while machine is armed or running");
+                    return;
+                }
+                let mut n = self.machine_profiles.len() + 1;
+                let new_id = loop {
+                    let cand = format!("{driver_kind}-{n}");
+                    if !self.machine_profiles.iter().any(|p| p.id == cand) {
+                        break cand;
+                    }
+                    n += 1;
+                };
+                let new_prof = match driver_kind.as_str() {
+                    "grblhal" => MachineProfile::grblhal_default(
+                        &new_id,
+                        format!("G-Code Laser #{n}"),
+                        EndpointUri::serial_8n1("/dev/ttyACM0", 115_200),
+                    ),
+                    "ruida" => MachineProfile::ruida_default(
+                        &new_id,
+                        format!("CO2 Laser (Ruida) #{n}"),
+                        "192.168.1.100",
+                        50200,
+                    ),
+                    "galvo" => MachineProfile::galvo_default(
+                        &new_id,
+                        format!("Galvo Marker #{n}"),
+                        EndpointUri::Sim {
+                            instance_id: new_id.clone(),
+                        },
+                    ),
+                    _ => MachineProfile::fscut_default(
+                        &new_id,
+                        format!("Fiber Laser (FSCUT) #{n}"),
+                        "10.1.1.169",
+                        502,
+                    ),
+                };
+                self.machine_profiles.push(new_prof);
+                self.persist_machine_profiles();
+                self.switch_machine_profile(&new_id);
+            }
+            RunMachineAction::DuplicateMachineProfile(src_id) => {
+                if self.is_machine_switch_locked() {
+                    self.push_log("Profile duplication refused while machine is armed or running");
+                    return;
+                }
+                if let Some(mut copy) = self
+                    .machine_profiles
+                    .iter()
+                    .find(|p| p.id == src_id)
+                    .cloned()
+                {
+                    let mut n = 2usize;
+                    let new_id = loop {
+                        let cand = format!("{src_id}-{n}");
+                        if !self.machine_profiles.iter().any(|p| p.id == cand) {
+                            break cand;
+                        }
+                        n += 1;
+                    };
+                    copy.id = new_id.clone();
+                    copy.name = format!("{} (Copy)", copy.name);
+                    self.machine_profiles.push(copy);
+                    self.persist_machine_profiles();
+                    self.switch_machine_profile(&new_id);
+                }
+            }
+            RunMachineAction::DeleteMachineProfile(del_id) => {
+                if self.is_machine_switch_locked() {
+                    self.push_log("Profile deletion refused while machine is armed or running");
+                    return;
+                }
+                if self.machine_profiles.len() <= 1 {
+                    self.push_log("Cannot delete the last configured machine profile.");
+                    return;
+                }
+                self.machine_profiles.retain(|p| p.id != del_id);
+                self.persist_machine_profiles();
+                if self.active_profile_id == del_id {
+                    let fallback = self.machine_profiles[0].id.clone();
+                    self.switch_machine_profile(&fallback);
+                } else {
+                    self.sync_active_machine_to_ui();
+                }
+            }
+            RunMachineAction::ExportDriverParams => {
+                if let Some(path) = self.resolve_single_file_dialog(
+                    "Export GRBL $$ Controller Settings",
+                    FileDialogMode::Save {
+                        default_name: format!("{}_settings.txt", self.active_profile_id),
+                    },
+                    &[
+                        FileFilter::new("GRBL Settings", &["txt", "nc", "cfg"]),
+                        FileFilter::new("All files", &["*"]),
+                    ],
+                    "param.export_driver",
+                ) {
+                    let prof = self.active_machine_profile();
+                    let text = rslaser_services::config::export_grbl_dollar_settings(&prof);
+                    match std::fs::write(&path, text) {
+                        Ok(()) => self.push_log(format!(
+                            "Exported {} settings to {}.",
+                            prof.driver_badge(),
+                            path.display()
+                        )),
+                        Err(e) => self.push_log(format!("Failed exporting settings: {e}")),
+                    }
+                }
+            }
+            RunMachineAction::ImportDriverParams => {
+                if let Some(path) = self.resolve_single_file_dialog(
+                    "Import GRBL $$ Controller Settings",
+                    FileDialogMode::OpenSingle,
+                    &[
+                        FileFilter::new("GRBL Settings", &["txt", "nc", "cfg"]),
+                        FileFilter::new("All files", &["*"]),
+                    ],
+                    "param.import_driver",
+                ) {
+                    match std::fs::read_to_string(&path) {
+                        Ok(text) => {
+                            let mut prof = self.active_machine_profile();
+                            let count = rslaser_services::config::import_grbl_dollar_settings(
+                                &mut prof, &text,
+                            );
+                            if let Some(slot) =
+                                self.machine_profiles.iter_mut().find(|p| p.id == prof.id)
+                            {
+                                *slot = prof.clone();
+                            }
+                            self.active_capabilities =
+                                rslaser_controller::capabilities_for_profile(&prof);
+                            self.sync_active_machine_to_ui();
+                            self.persist_machine_profiles();
+                            self.push_log(format!(
+                                "Imported {count} setting(s) from {}.",
+                                path.display()
+                            ));
+                        }
+                        Err(e) => self.push_log(format!("Failed reading settings file: {e}")),
+                    }
+                }
+            }
         }
     }
 
@@ -8019,13 +8327,113 @@ impl RslaserApp {
         &self.machine_profiles
     }
 
+    fn is_machine_switch_locked(&self) -> bool {
+        matches!(
+            self.safety.safety_state,
+            SafetyState::Armed { .. } | SafetyState::Running { .. } | SafetyState::Paused { .. }
+        )
+    }
+
+    pub fn active_machine_profile(&self) -> MachineProfile {
+        self.machine_profiles
+            .iter()
+            .find(|p| p.id == self.active_profile_id)
+            .cloned()
+            .unwrap_or_else(|| {
+                self.machine_profiles.first().cloned().unwrap_or_else(|| {
+                    MachineProfile::fscut_default(
+                        "fscut-main",
+                        "Fiber Laser (FSCUT)",
+                        "10.1.1.168",
+                        502,
+                    )
+                })
+            })
+    }
+
+    fn persist_machine_profiles(&self) {
+        if let Some(ref dir) = self.config.data_dir {
+            let _ = rslaser_services::config::save_machine_profiles(dir, &self.machine_profiles);
+        }
+    }
+
+    fn sync_active_machine_to_ui(&mut self) {
+        let profile = self.active_machine_profile();
+        self.workspaces.machine.connection.sync_from(
+            &profile,
+            &self.active_capabilities,
+            &self.machine_profiles,
+        );
+        self.machine_tabs.sync_from_profile(&profile);
+        self.run_cockpit.sync_from_profile(&profile);
+
+        let bed_x = profile.work_area_mm[0].max(10.0);
+        let bed_y = profile.work_area_mm[1].max(10.0);
+        self.canvas.scene.options.table_size_mm = [bed_x, bed_y];
+        self.canvas.scene.mark_static_dirty();
+        if let Some(root) = self.outline_view.roots.first_mut() {
+            root.label = format!("Sheet Probe ({bed_x:.0}×{bed_y:.0} mm)");
+        }
+
+        self.shell.top_bar.active_machine_id = profile.id.clone();
+        self.shell.top_bar.active_machine_name = profile.name.clone();
+        self.shell.top_bar.active_machine_badge = profile.driver_badge().to_string();
+        self.shell.top_bar.active_machine_bed = format!("{bed_x:.0}×{bed_y:.0} mm");
+        self.shell.top_bar.machine_choices = self
+            .machine_profiles
+            .iter()
+            .map(|p| {
+                (
+                    p.id.clone(),
+                    p.name.clone(),
+                    format!(
+                        "{} · {} {:.0} W · {:.0}×{:.0} mm",
+                        p.driver_badge(),
+                        p.laser_source().label(),
+                        p.rated_power_w(),
+                        p.work_area_mm[0],
+                        p.work_area_mm[1]
+                    ),
+                )
+            })
+            .collect();
+        self.shell.ribbon.active_machine_label =
+            format!("{} ({})", profile.name, profile.driver_badge());
+
+        self.shell.status_bar.supports_height_follower =
+            self.active_capabilities.supports_height_follower;
+        self.shell.status_bar.has_z_axis = profile.has_z_axis();
+        self.shell.status_bar.active_machine_tag =
+            format!("{} [{}]", profile.name, profile.driver_badge());
+        self.safety.jog_pad.show_z = profile.has_z_axis();
+
+        self.process_state.active_machine_name = profile.name.clone();
+        self.process_state.active_machine_detail = format!(
+            "{} · {} {:.0} W",
+            profile.driver_badge(),
+            profile.laser_source().label(),
+            profile.rated_power_w()
+        );
+        self.process_state.default_power_w = profile.rated_power_w().round().max(1.0) as u32;
+        self.process_state.supports_height_follower =
+            self.active_capabilities.supports_height_follower;
+        self.tech_form.supports_height_follower = self.active_capabilities.supports_height_follower;
+
+        self.nest_ctrl.active_machine_name = profile.name.clone();
+        self.nest_ctrl.machine_bed_mm = [bed_x, bed_y];
+
+        self.dialogs
+            .settings
+            .set_machine_profiles(&self.machine_profiles);
+        for wiz in &mut self.dialogs.wizards {
+            wiz.rebuild_for_machine(&profile, &self.active_capabilities);
+        }
+    }
+
     /// Switch the active UI machine profile. Strictly refused while `SafetyState` is
     /// `Armed`, `Running`, or `Paused`.
     pub fn switch_machine_profile(&mut self, profile_id: &str) -> bool {
-        if matches!(
-            self.safety.safety_state,
-            SafetyState::Armed { .. } | SafetyState::Running { .. } | SafetyState::Paused { .. }
-        ) {
+        if self.is_machine_switch_locked() {
             self.push_log("Profile switch refused while machine is armed or running");
             return false;
         }
@@ -8038,71 +8446,31 @@ impl RslaserApp {
             self.push_log(format!("Unknown machine profile '{profile_id}'"));
             return false;
         };
-        let caps = match profile.driver_kind.as_str() {
-            "fscut" => FscutDriver::new().static_capabilities(),
-            "grblhal" => {
-                let mut c = FscutDriver::new().static_capabilities();
-                c.driver_kind = "grblhal".to_string();
-                c.display_name = profile.name.clone();
-                c.paradigm = rslaser_hal::ExecutionParadigm::ControllerPlannedGcode;
-                c.buffer_bound = rslaser_hal::BufferBoundModel::PlannerLookaheadCap {
-                    default_ms: 250,
-                    rx_bytes: 128,
-                };
-                c.duplex = rslaser_hal::DuplexKind::HalfDuplexSinglePort;
-                c.supports_height_follower = false;
-                c.supports_autofocus = false;
-                c.supports_edge_seek = false;
-                c.supports_firmware_upgrade = false;
-                c.heartbeat = rslaser_hal::HeartbeatCapability::ProtocolKeepalive {
-                    interval_ms: 100,
-                    timeout_ms: 500,
-                };
-                c
-            }
-            "ruida" => {
-                let mut c = FscutDriver::new().static_capabilities();
-                c.driver_kind = "ruida".to_string();
-                c.display_name = profile.name.clone();
-                c.paradigm = rslaser_hal::ExecutionParadigm::FramedJobSpool;
-                c.buffer_bound = rslaser_hal::BufferBoundModel::AutonomousSpool {
-                    warning: std::borrow::Cow::Borrowed(
-                        "Autonomous spool continues running on link loss; external hardware interlock relay required.",
-                    ),
-                };
-                c.requires_external_interlock_for_spool = true;
-                c.supports_height_follower = false;
-                c.supports_autofocus = false;
-                c.supports_edge_seek = false;
-                c.supports_firmware_upgrade = false;
-                c
-            }
-            _ => FscutDriver::new().static_capabilities(),
-        };
+        let caps = rslaser_controller::capabilities_for_profile(&profile);
         self.active_profile_id = profile.id.clone();
         self.active_capabilities = caps;
-        self.workspaces.machine.selected_tab = 0;
-        self.workspaces.machine.connection.sync_from(
-            &profile,
-            &self.active_capabilities,
-            &self.machine_profiles,
-        );
         self.app_settings.machine.active_profile_id = profile.id.clone();
+
+        if self.machine_controller.is_demo() && self.machine_controller.state().connected {
+            let _ = self.machine_controller.connect_profile(&profile);
+        }
 
         // Re-open independent SQLite technology library per profile.
         self.tech_store = if let Some(ref dir) = self.config.data_dir {
-            TechnologyStore::open_for_profile(dir, &profile.id).unwrap_or_else(|_| {
+            TechnologyStore::open_for_machine_profile(dir, &profile).unwrap_or_else(|_| {
                 let mut st = TechnologyStore::open_in_memory().expect("in-memory sqlite");
-                let _ = st.seed_examples();
+                let _ = st.seed_examples_for_profile(&profile);
                 st
             })
         } else {
             let mut st = TechnologyStore::open_in_memory().expect("in-memory sqlite");
-            let _ = st.seed_examples();
+            let _ = st.seed_examples_for_profile(&profile);
             st
         };
         self.process_state.selected_library_id = None;
+        self.sync_active_machine_to_ui();
         self.refresh_tech_form(true);
+        self.persist_machine_profiles();
         self.persist_settings();
         self.push_log(format!(
             "Switched active machine profile to '{}' ({})",
@@ -8669,6 +9037,8 @@ impl RslaserApp {
                         }
                         ui.separator();
                     }
+                    self.shell.top_bar.machine_connected = m_state.connected;
+                    self.shell.top_bar.machine_switch_locked = self.is_machine_switch_locked();
                     if let Some(act) = self.shell.top_bar.show_with_context(
                         ui,
                         self.shell.user_mode,
@@ -8696,6 +9066,13 @@ impl RslaserApp {
                                 self.app_settings.shell.classic_ribbon = self.shell.ribbon.visible;
                                 self.persist_settings();
                             }
+                            TopBarAction::SwitchMachineProfile(pid) => {
+                                self.switch_machine_profile(&pid);
+                            }
+                            TopBarAction::OpenMachineConfig => {
+                                self.set_workspace(WorkspaceId::Machine);
+                                self.workspaces.machine.selected_tab = 0;
+                            }
                             TopBarAction::Command(id) => pending_cmd = Some(id),
                         }
                     }
@@ -8706,7 +9083,12 @@ impl RslaserApp {
         Panel::top("state_banner_panel")
             .frame(egui::Frame::new().inner_margin(Margin::ZERO))
             .show(ui, |ui| {
-                let banner = StateBanner::from_safety_state(&self.safety.safety_state);
+                let active_prof = self.active_machine_profile();
+                let banner = StateBanner::from_safety_state(&self.safety.safety_state)
+                    .with_machine_context(
+                        format!("{} · {}", active_prof.name, active_prof.driver_badge()),
+                        active_prof.driver_kind == "fscut",
+                    );
                 let alarm_code = self.safety.safety_state.fault_record().map(|_| "ALM-001");
                 if let Some(act) = banner.show_interactive(
                     ui,
@@ -9209,7 +9591,16 @@ impl RslaserApp {
         {
             if applied {
                 self.dialogs.settings.apply_pins_to(&mut self.user_modes);
+                let requested_profile_id = self
+                    .dialogs
+                    .settings
+                    .draft
+                    .machine
+                    .active_profile_id
+                    .clone();
                 self.app_settings = self.dialogs.settings.draft.clone();
+                // Keep active_profile_id aligned with live profile state until switch_machine_profile validates safety!
+                self.app_settings.machine.active_profile_id = self.active_profile_id.clone();
                 let new_theme = parse_theme_str(&self.app_settings.shell.theme);
                 self.set_theme(new_theme);
                 self.canvas.set_theme(
@@ -9222,7 +9613,13 @@ impl RslaserApp {
                 self.shell.top_bar.use_classic_ribbon = self.app_settings.shell.classic_ribbon;
                 self.process_state.cost_rates = self.app_settings.cost.clone();
                 self.report_ui.rates = services_rates_to_report_rates(&self.app_settings.cost);
+                if !requested_profile_id.is_empty()
+                    && requested_profile_id != self.active_profile_id
+                {
+                    self.switch_machine_profile(&requested_profile_id);
+                }
                 self.apply_units_settings();
+                self.apply_extra_settings();
                 self.persist_settings();
                 self.push_log("Settings applied and persisted to config.toml.");
             }
@@ -9230,13 +9627,23 @@ impl RslaserApp {
                 self.dialogs.active_modal = ActiveModal::None;
             }
         }
+        if let Some(cmd) = self.dialogs.settings.pending_command.take() {
+            self.dialogs.settings.open = false;
+            self.dialogs.active_modal = ActiveModal::None;
+            pending_cmd = Some(cmd);
+        }
 
         // Guided Wizards
         let mut wiz_actions = Vec::new();
+        let wiz_machine_ctx = crate::dialogs_wizards::WizardMachineContext::from_profile(
+            &self.active_machine_profile(),
+            &self.active_capabilities,
+        );
         for wiz in &mut self.dialogs.wizards {
-            let act = wiz.show_interactive(
+            let act = wiz.show_for_machine(
                 &ctx,
                 self.config.simulator_mode,
+                &wiz_machine_ctx,
                 &self.curve_plot,
                 &mut self.outline_view,
             );
@@ -9268,6 +9675,18 @@ impl RslaserApp {
                 WizardAction::HomeAll => {
                     self.machine_controller.home("XY");
                     self.push_log("Wizard homed axes.");
+                }
+                WizardAction::HomeAxis(ax) => {
+                    self.machine_controller.home(&ax);
+                    let st = self.machine_controller.state();
+                    self.homed = st.homed;
+                    self.head_xyz_mm = [st.x, st.y, st.z];
+                    self.push_log(format!("Wizard homed axis {ax}."));
+                }
+                WizardAction::OpenMachineConfig => {
+                    self.close_modal();
+                    self.set_workspace(WorkspaceId::Machine);
+                    self.workspaces.machine.selected_tab = 0;
                 }
                 WizardAction::ProbeEdge { axis, step_mm } => {
                     self.machine_controller.jog_step(&axis, 1, step_mm, false);
@@ -9315,7 +9734,26 @@ impl RslaserApp {
                 }
                 WizardAction::ApplyImportedParams(items) => {
                     for (cat, k, v) in items {
-                        self.machine_tabs.params.draft_values.insert((cat, k), v);
+                        let file_key = self
+                            .machine_tabs
+                            .params
+                            .registry
+                            .entries
+                            .iter()
+                            .find(|e| {
+                                e.key == k && (e.category == cat || e.table == cat || e.file == cat)
+                            })
+                            .or_else(|| {
+                                self.machine_tabs
+                                    .params
+                                    .registry
+                                    .entries
+                                    .iter()
+                                    .find(|e| e.key == k)
+                            })
+                            .map(|e| (e.file.clone(), e.key.clone()))
+                            .unwrap_or((cat, k));
+                        self.machine_tabs.params.draft_values.insert(file_key, v);
                     }
                     self.push_log("Applied imported XML parameters.");
                 }
@@ -9818,10 +10256,11 @@ impl RslaserApp {
             .and_then(|p| p.file_name())
             .and_then(|n| n.to_str())
             .unwrap_or("Untitled");
+        let machine_name = self.active_machine_profile().name;
         let title = if self.dirty {
-            format!("{doc_label} ● — rslaser")
+            format!("{doc_label} ● — {machine_name} — rslaser")
         } else {
-            format!("{doc_label} — rslaser")
+            format!("{doc_label} — {machine_name} — rslaser")
         };
         if title != self.last_window_title {
             ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));

@@ -1383,3 +1383,166 @@ fn dump_polished_nest_screenshots() {
         &out_dir.join("14_nest_imperial_and_process_leads.png"),
     );
 }
+
+#[test]
+fn dump_run_and_settings_audit_screenshots() {
+    if std::env::var_os("RSLASER_DUMP_RUN_AUDIT").is_none() {
+        return;
+    }
+    let out_dir = PathBuf::from(
+        std::env::var("RSLASER_SCREENSHOT_OUT_DIR")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_OUT_DIR.to_string()),
+    );
+    std::fs::create_dir_all(&out_dir).expect("create screenshot output directory");
+
+    // A: Fresh app (starts on Design, then switches to Run) at 1440x900 empty
+    {
+        let dir = tempdir().unwrap();
+        let mut app = new_app(dir.path(), None);
+        let mut sess = HeadlessSession::new(1440, 900);
+        let _ = sess.step(&mut app, false);
+        app.set_workspace(WorkspaceId::Run);
+        sess.run_and_save(&mut app, 4, &out_dir.join("15_run_empty_no_clipping.png"));
+    }
+
+    // B: Populated Run at 1280x800, 920x660 (compact side-by-side) & 1024x600 (short height)
+    for (name, w, h) in [
+        ("08_run_populated.png", 1280, 800),
+        ("16_run_compact_920x660.png", 920, 660),
+        ("run_D_1024x600.png", 1024, 600),
+    ] {
+        let dir = tempdir().unwrap();
+        let mut app = new_app(dir.path(), None);
+        load_populated_design(&mut app, true);
+        app.set_workspace(WorkspaceId::Run);
+        let mut sess = HeadlessSession::new(w, h);
+        sess.run_and_save(&mut app, 4, &out_dir.join(name));
+    }
+
+    // E: Settings dialog across previously empty sections (25 steps so modal fade-in is 100% opaque)
+    {
+        let dir = tempdir().unwrap();
+        let mut app = new_app(dir.path(), None);
+        assert!(app.dispatch_command("app.settings"));
+        let mut sess = HeadlessSession::new(1280, 800);
+        app.dialogs.settings.active_page = 3; // Import / Export
+        sess.run_and_save(&mut app, 25, &out_dir.join("17_settings_import_export.png"));
+        app.dialogs.settings.active_page = 5; // Nesting
+        sess.run_and_save(&mut app, 4, &out_dir.join("18_settings_nesting.png"));
+        app.dialogs.settings.active_page = 10; // Automation API
+        sess.run_and_save(&mut app, 4, &out_dir.join("19_settings_automation_api.png"));
+        app.dialogs.settings.active_page = 12; // Advanced
+        sess.run_and_save(&mut app, 4, &out_dir.join("20_settings_advanced.png"));
+    }
+}
+
+#[test]
+fn dump_machine_abstraction_ux_screenshots() {
+    if std::env::var_os("RSLASER_DUMP_MACHINE_UX").is_none() {
+        return;
+    }
+    let out_dir = PathBuf::from(
+        std::env::var("RSLASER_SCREENSHOT_OUT_DIR")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_OUT_DIR.to_string()),
+    );
+    std::fs::create_dir_all(&out_dir).expect("create screenshot output directory");
+
+    // 21: FSCUT Machine -> Connection & Specs
+    {
+        let dir = tempdir().unwrap();
+        let mut app = new_app(dir.path(), None);
+        app.set_workspace(WorkspaceId::Machine);
+        app.workspaces.machine.selected_tab = 0;
+        let mut sess = HeadlessSession::new(1360, 860);
+        sess.run_and_save(
+            &mut app,
+            4,
+            &out_dir.join("21_machine_fscut_connection.png"),
+        );
+
+        // 22: Switch to Bench G-Code Laser (grblHAL) -> Connection & Specs
+        assert!(app.switch_machine_profile("grbl-bench"));
+        app.workspaces.machine.selected_tab = 0;
+        sess.run_and_save(&mut app, 4, &out_dir.join("22_machine_grbl_connection.png"));
+
+        // 23: Bench G-Code Laser -> Guided Setup (capability-disabled Follower/EdgeSeek/FocusHome)
+        app.workspaces.machine.selected_tab = 2;
+        sess.run_and_save(
+            &mut app,
+            4,
+            &out_dir.join("23_machine_grbl_guided_setup.png"),
+        );
+
+        // 24: Bench G-Code Laser -> Parameters (GRBL $$)
+        app.workspaces.machine.selected_tab = 4;
+        sess.run_and_save(&mut app, 4, &out_dir.join("24_machine_grbl_parameters.png"));
+
+        // 25: Bench G-Code Laser -> Commissioning Wizard (Target Machine Banner + GRBL steps)
+        assert!(app.dispatch_command("wizard.commissioning"));
+        sess.run_and_save(
+            &mut app,
+            25,
+            &out_dir.join("25_wizard_grbl_commissioning.png"),
+        );
+    }
+
+    // 26: Bench G-Code Laser -> Run Cockpit with oversize 1200x800 drawing exceeding 600x400 bed
+    {
+        let dir = tempdir().unwrap();
+        let mut app = new_app(dir.path(), None);
+        assert!(app.switch_machine_profile("grbl-bench"));
+        let rect = rslaser_model::Contour::new(
+            vec![
+                rslaser_model::Segment::Line(rslaser_model::Line::new(
+                    rslaser_model::Point::new(0.0, 0.0),
+                    rslaser_model::Point::new(1200.0, 0.0),
+                )),
+                rslaser_model::Segment::Line(rslaser_model::Line::new(
+                    rslaser_model::Point::new(1200.0, 0.0),
+                    rslaser_model::Point::new(1200.0, 800.0),
+                )),
+                rslaser_model::Segment::Line(rslaser_model::Line::new(
+                    rslaser_model::Point::new(1200.0, 800.0),
+                    rslaser_model::Point::new(0.0, 800.0),
+                )),
+                rslaser_model::Segment::Line(rslaser_model::Line::new(
+                    rslaser_model::Point::new(0.0, 800.0),
+                    rslaser_model::Point::new(0.0, 0.0),
+                )),
+            ],
+            true,
+        );
+        app.document_mut().parts.push(rslaser_model::Part::new(
+            "Oversize_Sheet_1200x800",
+            vec![rect],
+            rslaser_model::Craft::default(),
+        ));
+        app.sync_document_to_scene();
+        app.set_workspace(WorkspaceId::Run);
+        let mut sess = HeadlessSession::new(1360, 860);
+        sess.run_and_save(
+            &mut app,
+            4,
+            &out_dir.join("26_run_grbl_oversize_warning.png"),
+        );
+    }
+
+    // 27: Settings -> Machine connection (Page 7) with profile selector & summary card
+    {
+        let dir = tempdir().unwrap();
+        let mut app = new_app(dir.path(), None);
+        assert!(app.switch_machine_profile("grbl-bench"));
+        assert!(app.dispatch_command("app.settings"));
+        app.dialogs.settings.active_page = 7;
+        let mut sess = HeadlessSession::new(1360, 860);
+        sess.run_and_save(
+            &mut app,
+            25,
+            &out_dir.join("27_settings_machine_connection.png"),
+        );
+    }
+}

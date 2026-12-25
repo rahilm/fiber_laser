@@ -2,6 +2,7 @@
 //! `FollowerCal`, `FocusHome`, `LaserTest`, simulator dry-run rig) enforcing
 //! `abort -> safe_halt()`.
 
+use rslaser_machine::api::{MachineCapabilities, MachineProfile};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -438,4 +439,427 @@ pub fn all_procedures() -> Vec<Procedure> {
         laser_test_procedure(),
         settings_import_procedure(),
     ]
+}
+
+fn format_axes_list(caps: &MachineCapabilities) -> String {
+    let mut names: Vec<&str> = caps
+        .axes
+        .iter()
+        .filter(|a| a.can_home)
+        .map(|a| a.name.as_str())
+        .collect();
+    if names.is_empty() {
+        names = caps.axes.iter().map(|a| a.name.as_str()).collect();
+    }
+    match names.as_slice() {
+        [] => "X and Y".to_string(),
+        [only] => (*only).to_string(),
+        [a, b] => format!("{a} and {b}"),
+        many => {
+            let last = many[many.len() - 1];
+            let head = many[..many.len() - 1].join(", ");
+            format!("{head}, and {last}")
+        }
+    }
+}
+
+/// Capability- and driver-aware machine commissioning procedure tailored to `profile` and `caps`.
+pub fn commissioning_procedure_for(
+    profile: &MachineProfile,
+    caps: &MachineCapabilities,
+) -> Procedure {
+    let dk = profile.driver_kind.trim().to_ascii_lowercase();
+    let safety_step = match dk.as_str() {
+        "grblhal" => step(
+            "safety_check",
+            "Safety Interlocks & $32=1 Laser Mode",
+            &format!(
+                "Verify enclosure door switch, E-stop, and confirm grblHAL $32=1 Laser Mode is enabled on {}.",
+                profile.name
+            ),
+            StepKind::Confirm,
+            false,
+            false,
+        ),
+        "ruida" => step(
+            "safety_check",
+            "Safety & Chiller Interlocks",
+            &format!(
+                "Verify E-stop, lid interlock, WP1 chiller flow switch, and external spool interlock relay on {}.",
+                profile.name
+            ),
+            StepKind::Confirm,
+            false,
+            false,
+        ),
+        "galvo" => step(
+            "safety_check",
+            "Class 1 Enclosure & Source Interlocks",
+            &format!(
+                "Verify Class 1 enclosure interlock, E-stop, and MO/PA laser safety gate on {}.",
+                profile.name
+            ),
+            StepKind::Confirm,
+            false,
+            false,
+        ),
+        _ => step(
+            "safety_check",
+            "Safety Interlocks",
+            &format!(
+                "Verify E-stop, chiller, and enclosure interlocks on {}.",
+                profile.name
+            ),
+            StepKind::Confirm,
+            false,
+            false,
+        ),
+    };
+
+    let datum_step = if !caps.supports_homing || dk == "galvo" {
+        step(
+            "field_check",
+            "F-Theta Red-Dot Field Check",
+            &format!(
+                "Project red-dot framing perimeter across the {:.0}×{:.0} mm F-theta scan field and confirm focal plane on {}.",
+                profile.work_area_mm[0], profile.work_area_mm[1], profile.name
+            ),
+            StepKind::Action,
+            false,
+            false,
+        )
+    } else {
+        let axes_list = format_axes_list(caps);
+        step(
+            "home_axes",
+            "Home All Axes",
+            &format!(
+                "Home {axes_list} axes to establish machine reference coordinates on {}.",
+                profile.name
+            ),
+            StepKind::Action,
+            false,
+            false,
+        )
+    };
+
+    let limits_text = if profile.has_z_axis() && profile.work_area_mm[2] > 0.0 {
+        format!(
+            "Confirm travel envelope matches {:.0}×{:.0}×{:.0} mm configured bounds on {}.",
+            profile.work_area_mm[0], profile.work_area_mm[1], profile.work_area_mm[2], profile.name
+        )
+    } else {
+        format!(
+            "Confirm work envelope matches {:.0}×{:.0} mm configured bounds on {}.",
+            profile.work_area_mm[0], profile.work_area_mm[1], profile.name
+        )
+    };
+    let limits_step = step(
+        "limits_check",
+        if dk == "galvo" {
+            "Scan Field Envelope Check"
+        } else {
+            "Soft Limits Check"
+        },
+        &limits_text,
+        StepKind::Measure,
+        false,
+        false,
+    );
+
+    let gas_step = if profile.has_assist_gas() {
+        let (title, text) = match dk.as_str() {
+            "grblhal" => (
+                "Air Assist & Exhaust Check",
+                "Verify air assist pump (M8/M9) airflow and fume extraction.",
+            ),
+            "ruida" => (
+                "Air Assist & Exhaust Check",
+                "Verify air assist solenoid airflow and exhaust blower response.",
+            ),
+            _ => (
+                "Assist Gas Check",
+                "Verify assist gas pressure and proportional valve response.",
+            ),
+        };
+        step("gas_check", title, text, StepKind::Confirm, false, false)
+    } else {
+        step(
+            "gas_check",
+            "Fume Extraction & Optics Check",
+            "Verify fume extractor airflow and clean protective lens window (assist gas disabled on this profile).",
+            StepKind::Confirm,
+            false,
+            false,
+        )
+    };
+
+    let done_step = step(
+        "done",
+        "Commissioning Complete",
+        &format!(
+            "Record commissioning sign-off for {} ({}, {:.0} W {}).",
+            profile.name,
+            profile.driver_badge(),
+            profile.rated_power_w(),
+            profile.laser_source().label()
+        ),
+        StepKind::Info,
+        true,
+        false,
+    );
+
+    Procedure::new(
+        "commissioning",
+        format!("Machine Commissioning — {}", profile.name),
+        vec![safety_step, datum_step, limits_step, gas_step, done_step],
+    )
+}
+
+/// Capability- and source-aware low-power laser pulse test procedure tailored to `profile` and `caps`.
+pub fn laser_test_procedure_for(profile: &MachineProfile, caps: &MachineCapabilities) -> Procedure {
+    let uses_cutting_nozzle =
+        caps.supports_height_follower || profile.driver_kind.eq_ignore_ascii_case("fscut");
+    let watts = profile.rated_power_w();
+    let src_label = profile.laser_source().label();
+
+    let (target_title, target_text, inspect_title, inspect_text) = if uses_cutting_nozzle {
+        (
+            "Prepare Nozzle Tape Target",
+            format!(
+                "Apply transparent tape across the nozzle tip on {} ({:.0} W {}), place scrap plate beneath, and close guards.",
+                profile.name, watts, src_label
+            ),
+            "Inspect Nozzle Orifice Centering",
+            "Confirm beam pin-hole mark is concentric inside the nozzle orifice.".to_string(),
+        )
+    } else {
+        (
+            "Prepare Focus Spot Card",
+            format!(
+                "Place thermal focus spot card or anodized coupon at focal plane on {} ({:.0} W {}), wear rated eyewear, and close enclosure.",
+                profile.name, watts, src_label
+            ),
+            "Inspect Focus Spot Quality",
+            "Confirm a crisp, round focal spot mark on the test card without clipping or halo."
+                .to_string(),
+        )
+    };
+
+    Procedure::new(
+        "laser_test",
+        format!("Low-Power Laser Pulse Test — {}", profile.name),
+        vec![
+            step(
+                "target",
+                target_title,
+                &target_text,
+                StepKind::Confirm,
+                false,
+                false,
+            ),
+            step(
+                "fire",
+                "Test Pulse",
+                &format!(
+                    "Emit brief low-power test pulse on {} ({:.0} W {} rated) while armed.",
+                    profile.name, watts, src_label
+                ),
+                StepKind::Action,
+                false,
+                true,
+            ),
+            step(
+                "center_check",
+                inspect_title,
+                &inspect_text,
+                StepKind::Confirm,
+                false,
+                false,
+            ),
+        ],
+    )
+}
+
+/// Driver-aware settings import procedure (`CypCut XML` on `fscut`, `GRBL $$ settings` on
+/// `grblhal`, and `Profile TOML parameters` on `ruida` / `galvo` / custom).
+pub fn settings_import_procedure_for(profile: &MachineProfile) -> Procedure {
+    match profile.driver_kind.trim().to_ascii_lowercase().as_str() {
+        "fscut" => Procedure::new(
+            "settings_import",
+            format!("CypCut XML Import — {}", profile.name),
+            vec![
+                step(
+                    "select_file",
+                    "Select CypCut XML Backup",
+                    "Choose HardPara.xml, ManuPara.xml, or LayerPara.xml backup to import.",
+                    StepKind::Action,
+                    false,
+                    false,
+                ),
+                step(
+                    "review_diff",
+                    "Review Safety Differences",
+                    "Inspect changed CypCut parameters and safety-critical values before applying.",
+                    StepKind::Measure,
+                    false,
+                    false,
+                ),
+                step(
+                    "apply",
+                    "Apply Imported Parameters",
+                    &format!("Write approved CypCut XML values to {}.", profile.name),
+                    StepKind::Confirm,
+                    false,
+                    false,
+                ),
+            ],
+        ),
+        "grblhal" => Procedure::new(
+            "settings_import",
+            format!("GRBL $$ Settings Import — {}", profile.name),
+            vec![
+                step(
+                    "select_file",
+                    "Select GRBL $$ Settings",
+                    "Load or paste GRBL $$ settings ($0..$132) exported from grblHAL / FluidNC.",
+                    StepKind::Action,
+                    false,
+                    false,
+                ),
+                step(
+                    "review_diff",
+                    "Verify $32 Laser Mode & Travel Limits",
+                    "Confirm $32=1 Laser Mode, $30 max S value, and $130-$132 soft limits match hardware.",
+                    StepKind::Measure,
+                    false,
+                    false,
+                ),
+                step(
+                    "apply",
+                    "Apply GRBL $$ Parameters",
+                    &format!("Write approved GRBL $$ settings to {}.", profile.name),
+                    StepKind::Confirm,
+                    false,
+                    false,
+                ),
+            ],
+        ),
+        _ => Procedure::new(
+            "settings_import",
+            format!("Profile TOML Parameters Import — {}", profile.name),
+            vec![
+                step(
+                    "select_file",
+                    "Select Profile TOML Parameters",
+                    &format!(
+                        "Choose a {} Profile TOML parameters backup to import.",
+                        profile.driver_badge()
+                    ),
+                    StepKind::Action,
+                    false,
+                    false,
+                ),
+                step(
+                    "review_diff",
+                    "Review Controller Parameters",
+                    "Inspect work envelope, laser power bounds, and safety interlock bindings before applying.",
+                    StepKind::Measure,
+                    false,
+                    false,
+                ),
+                step(
+                    "apply",
+                    "Apply Profile TOML Parameters",
+                    &format!(
+                        "Write approved Profile TOML parameters to {}.",
+                        profile.name
+                    ),
+                    StepKind::Confirm,
+                    false,
+                    false,
+                ),
+            ],
+        ),
+    }
+}
+
+/// Return all supported procedures adapted to `profile` and `caps`.
+pub fn all_procedures_for(profile: &MachineProfile, caps: &MachineCapabilities) -> Vec<Procedure> {
+    let mut out = vec![commissioning_procedure_for(profile, caps)];
+    if caps.supports_edge_seek {
+        out.push(edge_seek_procedure());
+    }
+    if caps.supports_height_follower {
+        out.push(follower_cal_procedure());
+    }
+    if caps.supports_autofocus {
+        out.push(focus_home_procedure());
+    }
+    if caps.supports_laser_test {
+        out.push(laser_test_procedure_for(profile, caps));
+    }
+    out.push(settings_import_procedure_for(profile));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rslaser_machine::api::EndpointUri;
+
+    #[test]
+    fn profile_aware_procedures_adapt_to_fscut_grblhal_ruida_and_galvo() {
+        let fscut =
+            MachineProfile::fscut_default("fscut-main", "Fiber Laser (FSCUT)", "10.1.1.168", 502);
+        let fcaps = fscut.default_capabilities();
+        let f_comm = commissioning_procedure_for(&fscut, &fcaps);
+        let f_home = f_comm.steps.iter().find(|s| s.id == "home_axes").unwrap();
+        assert!(!f_home.requires_armed);
+        assert!(f_home.text.contains("X, Y, Z, and W"));
+        let f_lt = laser_test_procedure_for(&fscut, &fcaps);
+        assert!(f_lt.steps[2].text.contains("nozzle orifice"));
+        let f_imp = settings_import_procedure_for(&fscut);
+        assert!(f_imp.title.contains("CypCut XML"));
+
+        let grbl = MachineProfile::grblhal_default(
+            "grbl-bench",
+            "Bench G-Code Laser",
+            EndpointUri::serial_8n1("/dev/ttyUSB0", 115_200),
+        );
+        let gcaps = grbl.default_capabilities();
+        let g_comm = commissioning_procedure_for(&grbl, &gcaps);
+        assert!(g_comm.steps[0].title.contains("$32=1"));
+        let g_home = g_comm.steps.iter().find(|s| s.id == "home_axes").unwrap();
+        assert!(!g_home.requires_armed);
+        assert!(g_home.text.contains("X, Y, and Z"));
+        let g_lt = laser_test_procedure_for(&grbl, &gcaps);
+        assert!(g_lt.steps[0].text.contains("20 W Diode"));
+        assert!(g_lt.steps[2].text.contains("focal spot"));
+        let g_imp = settings_import_procedure_for(&grbl);
+        assert!(g_imp.title.contains("GRBL $$"));
+
+        let galvo = MachineProfile::galvo_default(
+            "galvo-1",
+            "Galvo MOPA 30W",
+            EndpointUri::Sim {
+                instance_id: "glv".into(),
+            },
+        );
+        let vcaps = galvo.default_capabilities();
+        let v_comm = commissioning_procedure_for(&galvo, &vcaps);
+        assert!(v_comm.steps.iter().any(|s| s.id == "field_check"));
+        assert!(v_comm.steps.iter().all(|s| s.id != "home_axes"));
+        assert!(
+            v_comm
+                .steps
+                .iter()
+                .find(|s| s.id == "gas_check")
+                .unwrap()
+                .text
+                .contains("assist gas disabled")
+        );
+        let v_imp = settings_import_procedure_for(&galvo);
+        assert!(v_imp.title.contains("Profile TOML"));
+    }
 }

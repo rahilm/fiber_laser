@@ -29,7 +29,10 @@ pub use ir::{
     ArtifactMetadata, CanonicalJobIr, CompiledArtifact, EmissionAudit, GalvoJobParams,
     JobBackendCompiler, JobCursor, JobRunMode, PreviewPoint,
 };
-pub use profile::{InterlockBinding, MachineProfile, SafetyDeadlines};
+pub use profile::{
+    InterlockBinding, LaserSourceKind, MachineProfile, SafetyDeadlines, galvo_static_capabilities,
+    ruida_static_capabilities,
+};
 pub use transport::{
     DatagramTransport, DuplexKind, FieldbusTransport, HalError, HidApiTransport, LinkStats,
     PreemptSignal, SealedTransport, SimDatagramTransport, SimStreamPair, SimStreamTransport,

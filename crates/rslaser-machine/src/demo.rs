@@ -1,6 +1,9 @@
 //! Protocol-free demo controller (`rebuild/rslaser/machine/demo.py`).
 
-use crate::api::{AlarmEntry, JobSpec, MachineApi, MachineState, PLUGIN_PRIVILEGED, PluginPolicy};
+use crate::api::{
+    AlarmEntry, EndpointUri, JobSpec, MachineApi, MachineCapabilities, MachineProfile,
+    MachineState, PLUGIN_PRIVILEGED, PluginPolicy,
+};
 use crate::events::{EventBus, MachineEvent};
 use crate::fault_text::headline;
 use crate::jobphase::JobPhase;
@@ -401,6 +404,7 @@ struct DemoInner {
     plugin_policy: Option<PluginPolicy>,
     stopped_checkpoint: Option<StoppedCheckpoint>,
     is_homing: bool,
+    active_profile: Option<MachineProfile>,
 }
 
 impl DemoInner {
@@ -782,11 +786,42 @@ impl DemoController {
                 plugin_policy: None,
                 stopped_checkpoint: None,
                 is_homing: false,
+                active_profile: None,
             }),
         }
     }
 
+    fn table_extents(&self) -> (f64, f64, f64, f64) {
+        if let Some(p) = self.inner.lock().active_profile.as_ref() {
+            let max_x = if p.work_area_mm[0] > 0.0 {
+                p.work_area_mm[0]
+            } else {
+                DEMO_TABLE.2
+            };
+            let max_y = if p.work_area_mm[1] > 0.0 {
+                p.work_area_mm[1]
+            } else {
+                DEMO_TABLE.3
+            };
+            return (0.0, 0.0, max_x, max_y);
+        }
+        DEMO_TABLE
+    }
+
     pub fn travel_limits(&self) -> TravelLimits {
+        if let Some(p) = self.inner.lock().active_profile.as_ref() {
+            let max_x = if p.work_area_mm[0] > 0.0 {
+                p.work_area_mm[0]
+            } else {
+                DEMO_TABLE.2
+            };
+            let max_y = if p.work_area_mm[1] > 0.0 {
+                p.work_area_mm[1]
+            } else {
+                DEMO_TABLE.3
+            };
+            return TravelLimits::new((0.0, max_x), (0.0, max_y), format!("profile:{}", p.id));
+        }
         TravelLimits::new(
             (DEMO_TABLE.0, DEMO_TABLE.2),
             (DEMO_TABLE.1, DEMO_TABLE.3),
@@ -828,6 +863,18 @@ impl DemoController {
         let mut finished: Option<(String, bool, String, f64, bool)> = None;
         {
             let mut inner = self.inner.lock();
+            let table_max_x = inner
+                .active_profile
+                .as_ref()
+                .map(|p| p.work_area_mm[0])
+                .filter(|&w| w > 0.0)
+                .unwrap_or(DEMO_TABLE.2);
+            let table_max_y = inner
+                .active_profile
+                .as_ref()
+                .map(|p| p.work_area_mm[1])
+                .filter(|&h| h > 0.0)
+                .unwrap_or(DEMO_TABLE.3);
             let dt = (now - inner.t).max(0.0);
             inner.t = now;
             let mut dirty = inner.snapshot_dirty;
@@ -861,8 +908,8 @@ impl DemoController {
                 let sample = inner
                     .traj
                     .sample_at(inner.elapsed_s, (inner.s.x, inner.s.y));
-                let nx = sample.x.clamp(DEMO_TABLE.0, DEMO_TABLE.2);
-                let ny = sample.y.clamp(DEMO_TABLE.1, DEMO_TABLE.3);
+                let nx = sample.x.clamp(DEMO_TABLE.0, table_max_x);
+                let ny = sample.y.clamp(DEMO_TABLE.1, table_max_y);
                 let progress = if total_t > 0.0 {
                     (inner.elapsed_s / total_t).clamp(0.0, 1.0)
                 } else {
@@ -932,8 +979,8 @@ impl DemoController {
                 inner.s.speed = 0.0;
                 dirty = true;
             }
-            let cx = inner.s.x.clamp(DEMO_TABLE.0, DEMO_TABLE.2);
-            let cy = inner.s.y.clamp(DEMO_TABLE.1, DEMO_TABLE.3);
+            let cx = inner.s.x.clamp(DEMO_TABLE.0, table_max_x);
+            let cy = inner.s.y.clamp(DEMO_TABLE.1, table_max_y);
             if cx != inner.s.x || cy != inner.s.y {
                 inner.s.x = cx;
                 inner.s.y = cy;
@@ -1131,11 +1178,51 @@ impl MachineApi for DemoController {
         self.invalidate_starts();
         {
             let mut inner = self.inner.lock();
+            inner.active_profile = None;
             inner.s.connected = true;
             inner.s.mode = "ready".to_string();
             inner.s.ftc = "ready".to_string();
             inner.s.laser = "ready".to_string();
             inner.s.link_ok = true;
+            inner.snapshot_dirty = true;
+        }
+        self.fsm.set_simulator(true);
+        if !self.laser_enabled {
+            let _ = self.fsm.try_set_dry_run(true);
+        }
+        self.fsm.connected();
+        self.advance_and_publish();
+        true
+    }
+
+    fn connect_profile(&self, profile: &MachineProfile) -> bool {
+        if !matches!(
+            profile.endpoint,
+            EndpointUri::Serial { .. }
+                | EndpointUri::Tcp { .. }
+                | EndpointUri::Udp { .. }
+                | EndpointUri::Sim { .. }
+                | EndpointUri::UsbBulk { .. }
+                | EndpointUri::UsbHid { .. }
+        ) {
+            return false;
+        }
+        self.invalidate_starts();
+        {
+            let mut inner = self.inner.lock();
+            inner.active_profile = Some(profile.clone());
+            inner.s.connected = true;
+            inner.s.mode = "ready".to_string();
+            inner.s.ftc = if profile.has_height_follower() {
+                "ready".to_string()
+            } else {
+                "offline".to_string()
+            };
+            inner.s.laser = "ready".to_string();
+            inner.s.link_ok = true;
+            for name in profile.io_map.keys() {
+                inner.s.outputs.entry(name.clone()).or_insert(false);
+            }
             inner.snapshot_dirty = true;
         }
         self.fsm.set_simulator(true);
@@ -1192,7 +1279,35 @@ impl MachineApi for DemoController {
     }
 
     fn endpoint(&self) -> Option<(String, u16)> {
-        None
+        let guard = self.inner.lock();
+        let prof = guard.active_profile.as_ref()?;
+        match &prof.endpoint {
+            EndpointUri::Udp { host, port, .. } | EndpointUri::Tcp { host, port } => {
+                Some((host.clone(), *port))
+            }
+            _ => None,
+        }
+    }
+
+    fn endpoint_uri(&self) -> Option<EndpointUri> {
+        self.inner
+            .lock()
+            .active_profile
+            .as_ref()
+            .map(|p| p.endpoint.clone())
+    }
+
+    fn active_profile(&self) -> Option<MachineProfile> {
+        self.inner.lock().active_profile.clone()
+    }
+
+    fn capabilities(&self) -> Option<MachineCapabilities> {
+        let _ = self.table_extents();
+        self.inner
+            .lock()
+            .active_profile
+            .as_ref()
+            .map(MachineProfile::default_capabilities)
     }
 
     fn safety(&self) -> SafetyStatus {
@@ -2434,5 +2549,54 @@ mod tests {
             assert!(err <= 0.1 + 1e-9, "arc chord error {err} > 0.1 mm");
             prev = p;
         }
+    }
+
+    #[test]
+    fn demo_connect_profile_supports_serial_tcp_udp_sim_and_restores_defaults_on_connect() {
+        let ctl = DemoController::new(None, true);
+        let serial_prof = MachineProfile::grblhal_default(
+            "grbl-bench",
+            "Bench G-Code Laser",
+            EndpointUri::serial_8n1("/dev/ttyUSB0", 115_200),
+        );
+        assert!(ctl.connect_profile(&serial_prof));
+        assert!(ctl.state().connected);
+        assert_eq!(ctl.active_profile().as_ref(), Some(&serial_prof));
+        assert_eq!(ctl.endpoint_uri(), Some(serial_prof.endpoint.clone()));
+        assert_eq!(ctl.endpoint(), None);
+        let caps = ctl.capabilities().expect("capabilities on connect_profile");
+        assert_eq!(caps.driver_kind, "grblhal");
+        assert_eq!(caps.work_envelope_mm.1, [600.0, 400.0, 80.0]);
+        assert!(!caps.supports_height_follower);
+        assert_eq!(ctl.travel_limits().x, (0.0, 600.0));
+        assert_eq!(ctl.travel_limits().y, (0.0, 400.0));
+
+        // Sim, TCP, and UDP profiles also succeed.
+        let mut sim_prof = serial_prof.clone();
+        sim_prof.endpoint = EndpointUri::Sim {
+            instance_id: "demo-sim".into(),
+        };
+        assert!(ctl.connect_profile(&sim_prof));
+        assert_eq!(ctl.endpoint_uri(), Some(sim_prof.endpoint));
+
+        let mut tcp_prof = serial_prof.clone();
+        tcp_prof.endpoint = EndpointUri::Tcp {
+            host: "127.0.0.1".into(),
+            port: 23,
+        };
+        assert!(ctl.connect_profile(&tcp_prof));
+        assert_eq!(ctl.endpoint(), Some(("127.0.0.1".into(), 23)));
+
+        let udp_prof = MachineProfile::fscut_default("fscut-main", "Fiber", "10.1.1.168", 502);
+        assert!(ctl.connect_profile(&udp_prof));
+        assert_eq!(ctl.endpoint(), Some(("10.1.1.168".into(), 502)));
+        assert!(ctl.capabilities().unwrap().supports_height_follower);
+
+        // Plain connect(host, port) restores default profile-less demo behavior.
+        assert!(ctl.connect(None, None));
+        assert!(ctl.active_profile().is_none());
+        assert!(ctl.endpoint_uri().is_none());
+        assert!(ctl.capabilities().is_none());
+        assert_eq!(ctl.travel_limits().x, (0.0, 3000.0));
     }
 }

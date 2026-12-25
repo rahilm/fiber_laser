@@ -7,6 +7,7 @@ use crate::thickness;
 use indexmap::{IndexMap, IndexSet};
 use parking_lot::Mutex;
 use rslaser_formats_cad::params::{ParamRegistry, XmlParamFile};
+use rslaser_machine::api::{LaserSourceKind, MachineProfile};
 use rslaser_model::{Document, LayerParams, LeadParams};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -152,6 +153,20 @@ pub fn material_density_g_cm3(material: &str) -> Option<f64> {
         Some(8.50)
     } else if m.contains("titanium") {
         Some(4.43)
+    } else if m.contains("acrylic") || m.contains("pmma") {
+        Some(1.18)
+    } else if m.contains("mdf") {
+        Some(0.75)
+    } else if m.contains("birch") || m.contains("plywood") {
+        Some(0.65)
+    } else if m.contains("basswood") || m.contains("balsa") {
+        Some(0.42)
+    } else if m.contains("leather") {
+        Some(0.86)
+    } else if m.contains("cardstock") || m.contains("kraft") || m.contains("paper") {
+        Some(0.70)
+    } else if m.contains("abs") || m.contains("polycarbonate") {
+        Some(1.05)
     } else {
         None
     }
@@ -531,6 +546,356 @@ pub fn example_recipes() -> Vec<(Technology, f64)> {
         .collect()
 }
 
+struct NonMetalExampleSpec {
+    id: &'static str,
+    material: &'static str,
+    density_g_cm3: f64,
+    gas: &'static str,
+    nozzle: &'static str,
+    thickness_mm: f64,
+    base_speed_20w: f64,
+    peak_pct: i64,
+    freq_hz: i64,
+    kerf_mm: f64,
+}
+
+const BENCH_GANTRY_SPECS: &[NonMetalExampleSpec; 9] = &[
+    NonMetalExampleSpec {
+        id: "1",
+        material: "Birch Plywood",
+        density_g_cm3: 0.65,
+        gas: "Air",
+        nozzle: "Air assist",
+        thickness_mm: 3.0,
+        base_speed_20w: 12.0,
+        peak_pct: 90,
+        freq_hz: 1000,
+        kerf_mm: 0.15,
+    },
+    NonMetalExampleSpec {
+        id: "2",
+        material: "Birch Plywood",
+        density_g_cm3: 0.65,
+        gas: "Air",
+        nozzle: "Air assist",
+        thickness_mm: 6.0,
+        base_speed_20w: 5.0,
+        peak_pct: 100,
+        freq_hz: 1000,
+        kerf_mm: 0.18,
+    },
+    NonMetalExampleSpec {
+        id: "3",
+        material: "Cast Acrylic",
+        density_g_cm3: 1.18,
+        gas: "Air",
+        nozzle: "Low air",
+        thickness_mm: 3.0,
+        base_speed_20w: 10.0,
+        peak_pct: 90,
+        freq_hz: 5000,
+        kerf_mm: 0.14,
+    },
+    NonMetalExampleSpec {
+        id: "4",
+        material: "Cast Acrylic",
+        density_g_cm3: 1.18,
+        gas: "Air",
+        nozzle: "Low air",
+        thickness_mm: 5.0,
+        base_speed_20w: 5.5,
+        peak_pct: 100,
+        freq_hz: 5000,
+        kerf_mm: 0.16,
+    },
+    NonMetalExampleSpec {
+        id: "5",
+        material: "MDF",
+        density_g_cm3: 0.75,
+        gas: "Air",
+        nozzle: "Air assist",
+        thickness_mm: 3.0,
+        base_speed_20w: 9.0,
+        peak_pct: 95,
+        freq_hz: 1000,
+        kerf_mm: 0.15,
+    },
+    NonMetalExampleSpec {
+        id: "6",
+        material: "Basswood",
+        density_g_cm3: 0.42,
+        gas: "Air",
+        nozzle: "Air assist",
+        thickness_mm: 4.0,
+        base_speed_20w: 14.0,
+        peak_pct: 85,
+        freq_hz: 1000,
+        kerf_mm: 0.14,
+    },
+    NonMetalExampleSpec {
+        id: "7",
+        material: "Leather",
+        density_g_cm3: 0.86,
+        gas: "Air",
+        nozzle: "Air assist",
+        thickness_mm: 2.0,
+        base_speed_20w: 18.0,
+        peak_pct: 70,
+        freq_hz: 2000,
+        kerf_mm: 0.12,
+    },
+    NonMetalExampleSpec {
+        id: "8",
+        material: "Kraft Cardstock",
+        density_g_cm3: 0.70,
+        gas: "Air",
+        nozzle: "Air assist",
+        thickness_mm: 0.5,
+        base_speed_20w: 45.0,
+        peak_pct: 35,
+        freq_hz: 2000,
+        kerf_mm: 0.08,
+    },
+    NonMetalExampleSpec {
+        id: "9",
+        material: "Anodized Aluminium Mark",
+        density_g_cm3: 2.70,
+        gas: "Air",
+        nozzle: "Focus lens",
+        thickness_mm: 1.0,
+        base_speed_20w: 80.0,
+        peak_pct: 60,
+        freq_hz: 5000,
+        kerf_mm: 0.06,
+    },
+];
+
+const GALVO_MARK_SPECS: &[NonMetalExampleSpec; 9] = &[
+    NonMetalExampleSpec {
+        id: "1",
+        material: "Anodized Aluminium Mark",
+        density_g_cm3: 2.70,
+        gas: "Air",
+        nozzle: "F-theta 163mm",
+        thickness_mm: 1.0,
+        base_speed_20w: 800.0,
+        peak_pct: 45,
+        freq_hz: 60_000,
+        kerf_mm: 0.03,
+    },
+    NonMetalExampleSpec {
+        id: "2",
+        material: "Stainless Steel Anneal Black",
+        density_g_cm3: 7.93,
+        gas: "Air",
+        nozzle: "F-theta 163mm",
+        thickness_mm: 1.0,
+        base_speed_20w: 250.0,
+        peak_pct: 55,
+        freq_hz: 80_000,
+        kerf_mm: 0.03,
+    },
+    NonMetalExampleSpec {
+        id: "3",
+        material: "Stainless Steel Deep Engrave",
+        density_g_cm3: 7.93,
+        gas: "Air",
+        nozzle: "F-theta 163mm",
+        thickness_mm: 1.5,
+        base_speed_20w: 500.0,
+        peak_pct: 90,
+        freq_hz: 30_000,
+        kerf_mm: 0.04,
+    },
+    NonMetalExampleSpec {
+        id: "4",
+        material: "Brass Tag Engrave",
+        density_g_cm3: 8.50,
+        gas: "Air",
+        nozzle: "F-theta 163mm",
+        thickness_mm: 1.0,
+        base_speed_20w: 450.0,
+        peak_pct: 80,
+        freq_hz: 40_000,
+        kerf_mm: 0.04,
+    },
+    NonMetalExampleSpec {
+        id: "5",
+        material: "Titanium Color Mark",
+        density_g_cm3: 4.43,
+        gas: "Air",
+        nozzle: "F-theta 163mm",
+        thickness_mm: 1.0,
+        base_speed_20w: 600.0,
+        peak_pct: 40,
+        freq_hz: 100_000,
+        kerf_mm: 0.03,
+    },
+    NonMetalExampleSpec {
+        id: "6",
+        material: "ABS / Polycarbonate Mark",
+        density_g_cm3: 1.05,
+        gas: "Air",
+        nozzle: "F-theta 163mm",
+        thickness_mm: 2.0,
+        base_speed_20w: 1200.0,
+        peak_pct: 25,
+        freq_hz: 50_000,
+        kerf_mm: 0.04,
+    },
+    NonMetalExampleSpec {
+        id: "7",
+        material: "Copper Foil Trim",
+        density_g_cm3: 8.96,
+        gas: "Air",
+        nozzle: "F-theta 163mm",
+        thickness_mm: 0.1,
+        base_speed_20w: 150.0,
+        peak_pct: 95,
+        freq_hz: 30_000,
+        kerf_mm: 0.03,
+    },
+    NonMetalExampleSpec {
+        id: "8",
+        material: "Coated Steel Plate Mark",
+        density_g_cm3: 7.85,
+        gas: "Air",
+        nozzle: "F-theta 163mm",
+        thickness_mm: 1.2,
+        base_speed_20w: 900.0,
+        peak_pct: 50,
+        freq_hz: 50_000,
+        kerf_mm: 0.03,
+    },
+    NonMetalExampleSpec {
+        id: "9",
+        material: "Cast Acrylic Surface Mark",
+        density_g_cm3: 1.18,
+        gas: "Air",
+        nozzle: "F-theta 163mm",
+        thickness_mm: 3.0,
+        base_speed_20w: 700.0,
+        peak_pct: 30,
+        freq_hz: 45_000,
+        kerf_mm: 0.04,
+    },
+];
+
+/// Build 9 machine-appropriate seeded example recipes tailored to `profile.driver_kind`,
+/// `profile.laser_source()`, and `profile.rated_power_w()`.
+pub fn example_recipes_for_profile(profile: &MachineProfile) -> Vec<(Technology, f64)> {
+    if profile.driver_kind.eq_ignore_ascii_case("fscut") {
+        return example_recipes();
+    }
+
+    let power_w = (profile.rated_power_w().round() as u32).max(1);
+    let source = profile.laser_source();
+
+    if source == LaserSourceKind::Fiber && !profile.driver_kind.eq_ignore_ascii_case("galvo") {
+        let power_scale = (profile.rated_power_w() / 1500.0).clamp(0.25, 4.0);
+        return example_recipes()
+            .into_iter()
+            .map(|(mut tech, density)| {
+                tech.key.power_w = power_w;
+                if let Some(spd) = tech.params.get("GP.CutSpeed").and_then(value_as_f64) {
+                    let scaled = ((spd * power_scale) * 10.0).round_ties_even() / 10.0;
+                    tech.params
+                        .insert("GP.CutSpeed".to_string(), json!(scaled.max(1.0)));
+                }
+                if !profile.has_height_follower() {
+                    tech.params.insert("GP.ManuType".to_string(), json!(0));
+                }
+                (tech, density)
+            })
+            .collect();
+    }
+
+    let is_galvo =
+        profile.driver_kind.eq_ignore_ascii_case("galvo") || source == LaserSourceKind::UvMopa;
+    let specs: &[NonMetalExampleSpec; 9] = if is_galvo {
+        GALVO_MARK_SPECS
+    } else {
+        BENCH_GANTRY_SPECS
+    };
+    let speed_scale = if is_galvo {
+        (profile.rated_power_w() / 30.0).clamp(0.5, 3.0)
+    } else {
+        (profile.rated_power_w() / 20.0).sqrt().clamp(0.6, 4.5)
+    };
+    let air_pressure = if profile.has_assist_gas() { 0.8 } else { 0.0 };
+
+    specs
+        .iter()
+        .map(|spec| {
+            let speed = ((spec.base_speed_20w * speed_scale) * 10.0).round_ties_even() / 10.0;
+            let mut params = IndexMap::new();
+            params.insert("GP.CutSpeed".to_string(), json!(speed.max(1.0)));
+            params.insert("GP.CutPeakCurrent".to_string(), json!(spec.peak_pct));
+            params.insert("GP.CutPower".to_string(), json!(100));
+            params.insert("GP.CutFreq".to_string(), json!(spec.freq_hz));
+            params.insert("GP.CutGasType".to_string(), json!(0)); // Air
+            params.insert("GP.CutAirPressure".to_string(), json!(air_pressure));
+            params.insert("GP.CutHeight".to_string(), json!(0.0));
+            params.insert("GP.CutFocusPos".to_string(), json!(0.0));
+            params.insert("GP.ManuType".to_string(), json!(0)); // No multi-stage capacitive pierce
+
+            let mut craft_defaults = IndexMap::new();
+            craft_defaults.insert(
+                "lead_in".to_string(),
+                json!({
+                    "kind": 0,
+                    "angle_deg": 90.0,
+                    "length": 0.0,
+                    "radius": 0.0,
+                    "at_corner": false,
+                }),
+            );
+            craft_defaults.insert(
+                "lead_out".to_string(),
+                json!({
+                    "kind": 0,
+                    "angle_deg": 90.0,
+                    "length": 0.0,
+                    "radius": 0.0,
+                    "at_corner": false,
+                }),
+            );
+            craft_defaults.insert("kerf_comp".to_string(), json!(0));
+            craft_defaults.insert("kerf_width".to_string(), json!(spec.kerf_mm));
+            craft_defaults.insert(
+                "micro_joint".to_string(),
+                json!({
+                    "kind": 0,
+                    "count": 0,
+                    "distance": 100.0,
+                    "length": 0.0,
+                    "min_size": 0.0,
+                }),
+            );
+
+            let tech = Technology {
+                id: spec.id.to_string(),
+                version: 1,
+                key: TechnologyKey {
+                    material: spec.material.to_string(),
+                    thickness_mm: spec.thickness_mm,
+                    gas: spec.gas.to_string(),
+                    nozzle: spec.nozzle.to_string(),
+                    power_w,
+                },
+                params,
+                craft_defaults,
+                note: EXAMPLE_NOTE.to_string(),
+                is_example: true,
+                verified: false,
+                author: "factory".to_string(),
+                timestamp_s: 0.0,
+            };
+            (tech, spec.density_g_cm3)
+        })
+        .collect()
+}
+
 fn quarantine_sqlite_file(path: &Path) {
     let mut bad_name = path.as_os_str().to_os_string();
     bad_name.push(".bad");
@@ -599,6 +964,19 @@ impl TechnologyStore {
             "file".to_string(),
             String::new(),
         )
+    }
+
+    /// Open `<data_dir>/technology/<profile.id>.sqlite3`, quarantining corrupt databases
+    /// to `<name>.bad` and seeding 9 machine-appropriate example recipes once per database.
+    pub fn open_for_machine_profile(
+        data_dir: &Path,
+        profile: &MachineProfile,
+    ) -> Result<Self, TechnologyError> {
+        let mut store = Self::open_for_profile_with_options(data_dir, &profile.id, false)?;
+        if store.meta("seeded_examples")?.is_none() {
+            store.seed_examples_for_profile(profile)?;
+        }
+        Ok(store)
     }
 
     /// Open `<data_dir>/technology/<profile_id>.sqlite3`, quarantining corrupt databases
@@ -810,6 +1188,28 @@ impl TechnologyStore {
     pub fn seed_examples(&mut self) -> Result<usize, TechnologyError> {
         let mut inserted = 0usize;
         for (tech, density) in example_recipes() {
+            if self.get(&tech.id)?.is_none() && self.find_by_key(&tech.key)?.is_none() {
+                self.save(&tech, true)?;
+                self.set_metadata(&tech.id, Some("example"), Some(density), None)?;
+                inserted += 1;
+            }
+        }
+        self.set_meta("seeded_examples", "1")?;
+        Ok(inserted)
+    }
+
+    /// Seed 9 machine-appropriate example recipes tailored to `profile` (`fscut` -> 9 fiber metal
+    /// recipes; `grblhal` / `ruida` / `galvo` -> 9 diode / CO2 / galvo recipes at
+    /// `profile.rated_power_w()`) and record `meta.seeded_examples = "1"`.
+    pub fn seed_examples_for_profile(
+        &mut self,
+        profile: &MachineProfile,
+    ) -> Result<usize, TechnologyError> {
+        if profile.driver_kind.eq_ignore_ascii_case("fscut") {
+            return self.seed_examples();
+        }
+        let mut inserted = 0usize;
+        for (tech, density) in example_recipes_for_profile(profile) {
             if self.get(&tech.id)?.is_none() && self.find_by_key(&tech.key)?.is_none() {
                 self.save(&tech, true)?;
                 self.set_metadata(&tech.id, Some("example"), Some(density), None)?;
@@ -2282,5 +2682,57 @@ mod tests {
             1
         );
         assert!(xml_store.generation() > xg0);
+    }
+
+    #[test]
+    fn open_for_machine_profile_seeds_nine_source_appropriate_recipes_per_driver() {
+        use rslaser_machine::api::EndpointUri;
+        let dir = tempdir().unwrap();
+
+        let fscut = MachineProfile::fscut_default("fscut-main", "Fiber 1.5kW", "10.1.1.168", 502);
+        let f_store = TechnologyStore::open_for_machine_profile(dir.path(), &fscut).unwrap();
+        let f_list = f_store.list().unwrap();
+        assert_eq!(f_list.len(), 9);
+        assert!(f_list.iter().any(|t| t.key.material.contains("Mild steel")));
+
+        let grbl = MachineProfile::grblhal_default(
+            "grbl-bench",
+            "Bench 20W Diode",
+            EndpointUri::serial_8n1("/dev/ttyUSB0", 115_200),
+        );
+        let g_store = TechnologyStore::open_for_machine_profile(dir.path(), &grbl).unwrap();
+        let g_list = g_store.list().unwrap();
+        assert_eq!(g_list.len(), 9);
+        assert!(
+            g_list
+                .iter()
+                .all(|t| t.key.power_w == 20 && t.key.gas == "Air")
+        );
+        assert!(g_list.iter().any(|t| t.key.material == "Birch Plywood"));
+        assert!(g_list.iter().any(|t| t.key.material == "Cast Acrylic"));
+        assert!(
+            g_list
+                .iter()
+                .any(|t| t.key.material == "Anodized Aluminium Mark")
+        );
+
+        let ruida =
+            MachineProfile::ruida_default("ruida-100", "Ruida 100W CO2", "192.168.1.50", 50200);
+        let r_store = TechnologyStore::open_for_machine_profile(dir.path(), &ruida).unwrap();
+        let r_list = r_store.list().unwrap();
+        assert_eq!(r_list.len(), 9);
+        assert!(r_list.iter().all(|t| t.key.power_w == 100));
+
+        let galvo = MachineProfile::galvo_default(
+            "galvo-30",
+            "Galvo MOPA 30W",
+            EndpointUri::Sim {
+                instance_id: "glv".into(),
+            },
+        );
+        let v_store = TechnologyStore::open_for_machine_profile(dir.path(), &galvo).unwrap();
+        let v_list = v_store.list().unwrap();
+        assert_eq!(v_list.len(), 9);
+        assert!(v_list.iter().all(|t| t.key.power_w == 30));
     }
 }
